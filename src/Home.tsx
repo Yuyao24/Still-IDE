@@ -246,7 +246,6 @@ export default function Home(props: Props) {
                   if (event.key === 'Enter' && filtered[0] && !filtered[0].missing) void open(filtered[0].path)
                   if (event.key === 'ArrowDown') { event.preventDefault(); list.current?.querySelector<HTMLButtonElement>('.project-open')?.focus() }
                 }} />
-              {!searching && !filter && <kbd>{mod}+K</kbd>}
             </label>
             {!term && <span className="calm-sort">
               <button className={sort === 'recent' ? 'is-active' : ''} onClick={() => setSort('recent')}>Recent</button>

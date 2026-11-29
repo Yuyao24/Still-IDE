@@ -30,17 +30,33 @@ export function Overview(props: Props) {
   const strip = useRef<HTMLDivElement>(null)
   const files = props.cards.filter(card => card.kind !== 'tool')
   const tools = props.cards.filter(card => card.kind === 'tool')
-  // The file row scrolls sideways with an ordinary (vertical) wheel too.
+  // The other files scroll sideways beside the current one, gliding: a wheel (or a vertical swipe) eases
+  // toward where it's heading; a sideways trackpad swipe scrolls natively. The ends fade instead of cutting off.
+  const [edges, setEdges] = useState({ left: false, right: false })
   useEffect(() => {
     const row = strip.current
     if (!row) return
-    const wheel = (event: WheelEvent) => {
-      if (event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) || row.scrollWidth <= row.clientWidth) return
-      event.preventDefault()
-      row.scrollLeft += event.deltaY
+    let target = row.scrollLeft, frame = 0
+    const mark = () => setEdges({ left: row.scrollLeft > 2, right: row.scrollLeft < row.scrollWidth - row.clientWidth - 2 })
+    const glide = () => {
+      const gap = target - row.scrollLeft
+      if (Math.abs(gap) < 0.6) { row.scrollLeft = target; frame = 0; mark(); return }
+      row.scrollLeft += gap * 0.2
+      frame = requestAnimationFrame(glide)
     }
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || row.scrollWidth <= row.clientWidth) return
+      if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) { cancelAnimationFrame(frame); frame = 0; return }
+      event.preventDefault()
+      const step = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY
+      target = Math.max(0, Math.min(row.scrollWidth - row.clientWidth, (frame ? target : row.scrollLeft) + step))
+      if (!frame) frame = requestAnimationFrame(glide)
+    }
+    const scroll = () => { if (!frame) target = row.scrollLeft; mark() }
+    mark()
     row.addEventListener('wheel', wheel, { passive: false })
-    return () => row.removeEventListener('wheel', wheel)
+    row.addEventListener('scroll', scroll, { passive: true })
+    return () => { cancelAnimationFrame(frame); row.removeEventListener('wheel', wheel); row.removeEventListener('scroll', scroll) }
   }, [])
   // Choosing a window: it grows toward the screen while the rest fades, then the view switches.
   const [chosen, setChosen] = useState<string | null>(null)
@@ -116,15 +132,12 @@ export function Overview(props: Props) {
       <span>Click a window to open it · F fills the screen · Delete hides or shows · Esc returns</span>
     </div>
 
-    <div className="ov-rows" ref={grid}>
-      <section className="ov-row ov-row-files" aria-label="Open files">
-        <span className="ov-row-label">Open files</span>
-        <div className="ov-strip" ref={strip}>{files.map((card, index) => slot(card, index))}</div>
-      </section>
-      <section className="ov-row ov-row-tools" aria-label="Tools">
-        <span className="ov-row-label">Tools</span>
-        <div className="ov-tools">{tools.map((card, index) => slot(card, files.length + index))}</div>
-      </section>
+    <div className="ov-windows ov-desk" ref={grid}>
+      <div className="ov-files">
+        {files[0] && slot(files[0], 0)}
+        {files.length > 1 && <div className={'ov-strip' + (edges.left ? ' fade-left' : '') + (edges.right ? ' fade-right' : '')} ref={strip}>{files.slice(1).map((card, index) => slot(card, index + 1))}</div>}
+      </div>
+      <div className="ov-tools">{tools.map((card, index) => slot(card, files.length + index))}</div>
     </div>
 
     <nav className="ov-layouts" aria-label="Layouts">

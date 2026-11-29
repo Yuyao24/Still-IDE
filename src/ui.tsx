@@ -42,6 +42,12 @@ export interface MenuItem {
 export type MenuEntry = MenuItem | 'separator'
 
 /** A small popup menu anchored at a point. Arrow keys move, Enter chooses, → opens a submenu, ← and Escape go back. */
+/** An icon button whose icon turns once when clicked (a refresh you can see happen). */
+export function SpinButton({ glyph, label, onClick, disabled }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean }) {
+  const [turn, setTurn] = useState(0)
+  return <IconButton glyph={glyph} label={label} disabled={disabled} className={'spin-button' + (turn % 2 ? ' turn-a' : turn ? ' turn-b' : '')} onClick={() => { setTurn(value => value + 1); void Promise.resolve(onClick()).catch(() => {}) }} />
+}
+
 /** Whether a dialog, menu or palette matching `selector` is open, not counting the fading copy a
  *  closing one leaves behind for a moment (so shortcuts work straight after closing it). */
 export function overlayOpen(selector: string) {

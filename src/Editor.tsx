@@ -295,6 +295,8 @@ export interface EditorOptions {
   sticky?: boolean
   /** Columns to draw a line guide at (empty for none). */
   rulers?: number[]
+  /** Focus mode: keep the line being typed on (or moved to with the keyboard) in the middle. */
+  centerCaret?: boolean
   /** Show the language server's inlay hints. */
   inlayHints?: boolean
 }
@@ -336,6 +338,7 @@ function configure(options: EditorOptions, path: string): Extension {
     options.wrap ? EditorView.lineWrapping : [],
     options.lineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
     options.highlightLine ? highlightActiveLine() : [],
+    options.centerCaret ? centerCaret : [],
     // Off: suggestions only appear with Ctrl+Space. On: they appear while typing.
     completionFor(path, options.autocomplete),
     smartTyping(mode(path)?.name ?? '', { constructors: options.constructors !== false, docs: options.docTemplates !== false, fStrings: options.fStrings !== false, comments: options.continueComments === true, closeBrackets: options.closeBrackets !== false }),
@@ -403,6 +406,15 @@ function indentColumns(text: string, unit: number) {
   }
   return { column, blank: true }
 }
+/** Typewriter scrolling: typing, deleting and keyboard moves keep the caret's line in the middle. A
+ *  mouse click or scrolling doesn't; the next key brings the line back to the centre. */
+const centerCaret = EditorState.transactionExtender.of(transaction => {
+  if (!transaction.selection && !transaction.docChanged) return null
+  const keyboard = transaction.isUserEvent('input') || transaction.isUserEvent('delete') || transaction.isUserEvent('undo') || transaction.isUserEvent('redo') || transaction.isUserEvent('move')
+    || (transaction.isUserEvent('select') && !transaction.isUserEvent('select.pointer'))
+  return keyboard ? { effects: EditorView.scrollIntoView(transaction.newSelection.main.head, { y: 'center' }) } : null
+})
+
 /** Line guides: a thin vertical line at a column (80, 100, 120…), like other editors' rulers. */
 function lineGuides(columns: number[]) {
   return ViewPlugin.fromClass(class {
@@ -1153,7 +1165,7 @@ export default function Editor(props: Props) {
   useEffect(() => {
     view.current?.dispatch({ effects: configuration.reconfigure(configure(props.options, props.path)) })
   }, [options.wrap, options.lineNumbers, options.highlightLine, options.tabSize, options.autocomplete, options.occurrences, options.whitespace,
-    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join()])
+    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret])
 
   useEffect(() => {
     const editor = view.current

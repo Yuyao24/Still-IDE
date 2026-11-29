@@ -495,6 +495,16 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     return tidySuggestion(body.response ?? '', prefix, suffix)
   }
   if (!options.key) return ''
+  // DeepSeek can fill in the middle: the code after the caret goes along as `suffix`.
+  if (settings.provider === 'deepseek') {
+    const response = await fetchForAi('https://api.deepseek.com/beta/completions', {
+      method: 'POST', headers: compatHeaders('deepseek', options.key), signal: options.signal,
+      body: JSON.stringify({ model: settings.model || 'deepseek-chat', prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
+    })
+    if (!response.ok) throw await compatError('deepseek', response)
+    const body = await response.json() as { choices?: { text?: string }[] }
+    return tidySuggestion(body.choices?.[0]?.text ?? '', prefix, suffix)
+  }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
     const response = await fetchForAi(compatible[provider].base + '/chat/completions', {

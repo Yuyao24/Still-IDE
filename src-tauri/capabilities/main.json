@@ -10,6 +10,10 @@
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
+    "core:window:allow-maximize",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-maximized",
+    "core:window:allow-is-fullscreen",
     "core:window:allow-start-dragging",
     "core:webview:allow-set-webview-background-color",
     "core:window:allow-set-background-color",
@@ -30,6 +34,9 @@
         },
         {
           "url": "https://api.github.com/*"
+        },
+        {
+          "url": "https://github.com/login/*"
         },
         {
           "url": "https://models.github.ai/*"

@@ -42,8 +42,6 @@ import { SearchPanel } from './Search'
 import type { SettingsSection } from './SettingsView'
 import { useSettings } from './settings'
 import mark from './still.svg?inline'
-import { type Graph, buildGraph } from './graph'
-import { CanvasView, MiniCanvas } from './Canvas'
 import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
@@ -63,7 +61,7 @@ type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
 type DocView = 'edit' | 'split' | 'preview'
 type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind }
-type RightView = 'canvas' | 'chat'
+type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
 const defaultDocView = (kind: DocKind): DocView => kind === 'tex' || kind === 'svg' ? 'split' : kind === 'notebook' ? 'preview' : 'edit'
@@ -71,8 +69,8 @@ type Job = { id: string; kind: 'run' | 'git' | 'packages'; action: string; path?
 type Edit = { time: number; line: number }
 type Islands = { side: Side | null; graph: boolean; drawer: boolean }
 const layouts: { id: string; label: string; islands?: Islands }[] = [
-  { id: 'classic', label: 'Classic', islands: { side: 'explorer', graph: true, drawer: true } },
-  { id: 'code-graph', label: 'Code and canvas', islands: { side: null, graph: true, drawer: false } },
+  { id: 'classic', label: 'Classic', islands: { side: 'explorer', graph: false, drawer: true } },
+  { id: 'code-graph', label: 'Code and assistant', islands: { side: null, graph: true, drawer: false } },
   { id: 'review', label: 'Review', islands: { side: 'git', graph: false, drawer: true } },
   { id: 'writing', label: 'Writing', islands: { side: null, graph: false, drawer: false } },
   { id: 'focus', label: 'Focus' },
@@ -214,17 +212,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [remoteHost, setRemoteHost] = useState<SshHost | null>(null)
   const [searchFocus, setSearchFocus] = useState(0)
   const [shot, setShot] = useState<CodeCapture | null>(null)
-  // The right bar is one island with views: the canvas, the assistant, and a minimap of the file.
-  // Over SSH the canvas reads many files, so the bar starts hidden there.
+  // The right bar holds the assistant.
   const [rightOpen, setRightOpen] = useState(() => {
     const stored = localStorage.getItem('still.island.right')
-    if (stored) return stored === 'on' && (!workspace.remote || localStorage.getItem('still.island.rightView') !== 'canvas')
-    return localStorage.getItem('still.island.chat') === 'on' || (!workspace.remote && localStorage.getItem('still.island.graph') !== 'off' && window.innerWidth > 1180)
+    return stored === 'on' && localStorage.getItem('still.island.rightView') === 'chat'
   })
-  const [rightView, setRightView] = useState<RightView>(() => {
-    const stored = localStorage.getItem('still.island.rightView')
-    return stored === 'chat' || stored === 'canvas' ? stored : localStorage.getItem('still.island.chat') === 'on' ? 'chat' : 'canvas'
-  })
+  const rightView: RightView = 'chat'
   const [rightWidth, setRightWidth] = useState(() => Number(localStorage.getItem('still.island.rightWidth')) || 320)
   const [chatEverOpen, setChatEverOpen] = useState(false)
   // Where each pane's editor is scrolled, for the minimap and a side-by-side preview. Kept outside
@@ -238,7 +231,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
     }
   }, [])
-  const graphOpen = rightOpen && rightView === 'canvas'
+  // Layouts still call the right bar "graph" (it once held the canvas).
+  const graphOpen = rightOpen
   const [focusMode, setFocusMode] = useState(false)
   // How a source/preview split (LaTeX, Markdown, SVG) shares the pane, per file.
   const [docSplits, setDocSplits] = useState<Record<string, number>>(() => { try { return JSON.parse(localStorage.getItem('still.docSplits') || '{}') } catch { return {} } })
@@ -247,30 +241,31 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [focusMap, setFocusMap] = useState(false)
   useEffect(() => { if (!focusMode) setFocusMap(false) }, [focusMode])
   // The minimap slides in and out: kept mounted while it leaves, and shown a frame after it mounts.
-  const [mapLeaving, setMapLeaving] = useState(false)
-  const [mapEntered, setMapEntered] = useState(false)
   const mapWanted = focusMode ? focusMap : settings.minimap
+  // Still mounted while it slides out (true until the slide ends), and shown a couple of frames after mounting.
+  const [mapMounted, setMapMounted] = useState(mapWanted)
+  const [mapEntered, setMapEntered] = useState(mapWanted)
   useEffect(() => {
-    if (mapWanted) { setMapLeaving(false); const frame = requestAnimationFrame(() => requestAnimationFrame(() => setMapEntered(true))); return () => cancelAnimationFrame(frame) }
-    setMapEntered(false); setMapLeaving(true)
-    const timer = setTimeout(() => setMapLeaving(false), 240)
+    if (mapWanted) { setMapMounted(true); const frame = requestAnimationFrame(() => requestAnimationFrame(() => setMapEntered(true))); return () => cancelAnimationFrame(frame) }
+    setMapEntered(false)
+    const timer = setTimeout(() => setMapMounted(false), 280)
     return () => clearTimeout(timer)
   }, [mapWanted])
+  const mapLeaving = !mapWanted && mapMounted
   const [focusOutput, setFocusOutput] = useState(false)
   const chatOpen = rightOpen && rightView === 'chat'
   /** Shows a view in the right bar, or hides the bar when that view is already showing. */
   function toggleRight(view: RightView, open?: boolean) {
     const showing = rightOpen && rightView === view
     const next = open ?? !showing
-    if (next) { setRightView(view); setRightOpen(true); if (view === 'chat') setChatEverOpen(true) } else if (showing) setRightOpen(false)
+    if (next) { setRightOpen(true); if (view === 'chat') setChatEverOpen(true) } else if (showing) setRightOpen(false)
   }
-  function setGraphOpen(next: boolean | ((value: boolean) => boolean)) { toggleRight('canvas', typeof next === 'function' ? next(graphOpen) : next) }
+  function setGraphOpen(next: boolean | ((value: boolean) => boolean)) { toggleRight('chat', typeof next === 'function' ? next(graphOpen) : next) }
   function setChatOpen(next: boolean | ((value: boolean) => boolean)) { toggleRight('chat', typeof next === 'function' ? next(chatOpen) : next) }
   const [chatFocus, setChatFocus] = useState(0)
   const [maximized, setMaximized] = useState<'editor' | 'side' | 'terminal' | null>(null)
   const [resizing, setResizing] = useState(false)
   const [overview, setOverview] = useState(false)
-  const [graphView, setGraphView] = useState(false)
   // Fullscreen Files and Git (opened from the overview, like the journal and the canvas).
   const [fullView, setFullView] = useState<'files' | 'git' | 'history' | 'pulls' | 'graph' | 'merge' | null>(null)
   const [mergeFor, setMergeFor] = useState<string | null>(null)
@@ -294,15 +289,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const putDebug = (next: DebugSession | null) => { debugRef.current = next; setDebug(next) }
   const [filePreview, setFilePreview] = useState<{ path: string; text: string } | null>(null)
   const [gitPreview, setGitPreview] = useState<{ path: string; diff: Diff; staged: boolean } | null>(null)
-  const [graph, setGraph] = useState<Graph | null>(null)
-  const [graphError, setGraphError] = useState('')
   const [journalOpen, setJournalOpen] = useState(false)
   const [edits, setEdits] = useState<Record<string, Edit[]>>({})
   const [spaces, setSpaces] = useState<OverviewSpace[]>([])
   const [lastRun, setLastRun] = useState<{ path: string; code: number | null; time: number } | null>(null)
-  const graphWanted = useRef(false)
-  const graphBuild = useRef(0)
-  const graphTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const generation = useRef(0)
   const editor = useRef<EditorHandle | null>(null)
   const terminal = useRef<Xterm | null>(null)
@@ -406,22 +396,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return () => clearTimeout(timer)
   }, [active?.path, cursor.line])
 
-  async function loadGraph() {
-    graphWanted.current = true
-    const id = ++graphBuild.current
-    try {
-      const entries = await fs.files()
-      const open = new Map(latest.current.tabs.filter(tab => !tab.diff).map(tab => [tab.path, tab.contents]))
-      const result = await buildGraph(entries, path => open.has(path) ? Promise.resolve(open.get(path)!) : fs.read(path), remote ? 150 : 400)
-      if (id === graphBuild.current) { setGraph(result); setGraphError('') }
-    } catch (error) { if (id === graphBuild.current) setGraphError(errorText(error)) }
-  }
-  useEffect(() => { if ((graphOpen && !graphWanted.current) || graphView) void loadGraph() }, [graphOpen, graphView])
-  function staleGraph() {
-    if (!graphWanted.current) return
-    clearTimeout(graphTimer.current)
-    graphTimer.current = setTimeout(() => { void loadGraph() }, 900)
-  }
+
 
   useEffect(() => { localStorage.setItem('still.sidebar.width', String(sideWidth)) }, [sideWidth])
   // Coming back to the window: pick up files and Git changes made in other programs.
@@ -508,7 +483,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     try {
       await Promise.all(['', ...folders].map(path => directory(path, id)))
       if (!remote) { const result = await fs.files(); if (generation.current === id) setFiles(onlyLoose(result)) }
-      staleGraph()
     } catch (error) { if (generation.current === id) notify(error) }
   }
 
@@ -991,7 +965,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: current.path, text: 'Edited ' + fileName(current.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      staleGraph()
       if (!remote && !workspace.sample) void history.save(workspace.root, current.path, current.contents).catch(() => {})
       tellServers([{ path: current.path, type: 'changed' }])
       if (docKind(current.path) === 'tex') compileTex(current.path)
@@ -1306,7 +1279,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         ...sideItems.map(side => item(side.label, () => showSide(side.key), mod + '+' + side.keys, { checked: sidebar === side.key })),
         'separator',
         item('Right bar', () => setRightOpen(value => !value), undefined, { checked: showRight }),
-        item('Canvas', () => setGraphOpen(value => !value), mod + '+Shift+D', { checked: showGraph }),
         item('Assistant', toggleChat, mod + '+Shift+A', { checked: showChat }),
         item('Minimap', () => toggleMinimap(), mod + '+Shift+Y', { checked: mapWanted }),
         item('Terminal', () => drawerOpen ? setDrawerOpen(false) : showDrawer('terminal', true), mod + '+J', { checked: drawerOpen }),
@@ -1366,7 +1338,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       { label: 'Tools', items: [
         item('Create image of code', captureCode, undefined, { disabled: !active || Boolean(active.diff) }),
         item('Ask the assistant', () => { if (!chatOpen) toggleChat() }, mod + '+Shift+A'),
-        item('Open the canvas', () => setGraphView(true)),
         item('Journal', () => setJournalOpen(true)),
         item('Servers (SSH)…', () => showSide('remote')),
       ] },
@@ -1792,7 +1763,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     await launch('run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, env: runEnv[active.path] || null, dotenv: settings.loadDotEnv, memory }, { path: active.path })
   }
   // Language servers: one per language in use, started when a file of that language is open.
-  const [langServers, setLangServers] = useState<Record<string, LanguageServer | 'starting' | 'none'>>({})
+  const [langServers, setLangServers] = useState<Record<string, LanguageServer | 'starting' | 'none' | 'stopped'>>({})
   const [serverNonce, setServerNonce] = useState(0)
   const langServersRef = useRef(langServers)
   langServersRef.current = langServers
@@ -1821,9 +1792,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       const host = { root: workspace.root, remote: workspace.remote ?? null, open: async (path: string) => { await openRef.current(path) }, editFile: (path: string, edit: (text: string) => string) => editRef.current(path, edit), notify,
         read: async (path: string) => latest.current.tabs.find(tab => tab.path === path && !tab.diff)?.contents ?? fs.read(path) }
       void startServer(host, language, log => {
-        setLangServers(previous => ({ ...previous, [language]: 'none' }))
         // On a server with no language server installed, just carry on without one.
-        if (log.includes('NOSERVER')) return
+        if (log.includes('NOSERVER')) { setLangServers(previous => ({ ...previous, [language]: 'none' })); return }
+        // Otherwise it stopped: the status bar shows it, and clicking it starts it again.
+        langServersRef.current = { ...langServersRef.current, [language]: 'stopped' }
+        setLangServers(previous => ({ ...previous, [language]: 'stopped' }))
         const last = log.split('\n').map(line => line.trim()).filter(Boolean).at(-1)
         notify('The ' + language + ' language server stopped.' + (last ? ' ' + last.slice(0, 160) : '') + ' Click its name in the status bar to restart it.')
       }).then(server => {
@@ -1868,6 +1841,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const value = language ? langServers[language] : undefined
     return typeof value === 'object' ? value : null
   }
+  const serverName = (language: string) => ({ python: 'Python', java: 'Java', typescript: 'TypeScript', rust: 'Rust', go: 'Go', cpp: 'C/C++' } as Record<string, string>)[language] ?? language
   const activeServerLanguage = active && !active.diff && langServersOn ? lspLanguage(active.path)?.server : undefined
   const activeServer = activeServerLanguage ? langServers[activeServerLanguage] : undefined
 
@@ -2187,6 +2161,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   cursorLine.current = cursor.line
   function edited(tab: Tab, contents: string) {
     setTabs(previous => previous.map(item => item.id === tab.id ? { ...item, contents } : item))
+    // A save in the same moment (a notebook flushing on Ctrl+S) sees the new text at once.
+    latest.current.tabs = latest.current.tabs.map(item => item.id === tab.id ? { ...item, contents } : item)
     // One timeline mark per burst of typing: a new mark after a pause or a jump elsewhere in the file.
     const now = Date.now(), line = cursorLine.current
     setEdits(previous => {
@@ -2223,7 +2199,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       // Overview: Ctrl/Cmd+Alt+O. (Ctrl+Shift+↑ stays with the editor for selecting lines above.)
       if (event.altKey && !event.shiftKey && key === 'o') { event.preventDefault(); if (overview) closeOverview(); else openOverview(); return }
       if (event.altKey || !(['k', 'p', 's', 'w', 'b', 'j', 'o', 't', 'enter', 'tab', ',', '.', '\\'].includes(key) || shiftOnly)) return
-      if ((overview || graphView) && !['k', 'p', '.'].includes(key)) return
+      if (overview && !['k', 'p', '.'].includes(key)) return
       if (key === 'enter' && palette !== null) return
       // Ctrl+Enter in a text box (SQL, a commit message, the assistant) belongs to that box, not Run.
       if (key === 'enter' && (event.target as Element | null)?.closest?.('textarea, input, select')) return
@@ -2242,7 +2218,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (key === 'u' && event.shiftKey && !remote) showSide('packages', true)
       // In the editor Ctrl+Shift+R is Refactor; elsewhere it shows Servers.
       if (key === 'r' && event.shiftKey && !(event.target as Element | null)?.closest?.('.cm-editor')) showSide('remote', true)
-      if (key === 'd' && event.shiftKey) setGraphOpen(value => !value)
       if (key === 'y' && event.shiftKey) toggleMinimap()
       if (key === 'm' && event.shiftKey) toggleMaximize()
       if (key === 'a' && event.shiftKey) toggleChat()
@@ -2285,7 +2260,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   useEffect(() => {
     if (!focusMode && !maximized) return
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || overview || graphView || dialog || menu || palette !== null || shot) return
+      if (event.key !== 'Escape' || event.defaultPrevented || overview || dialog || menu || palette !== null || shot) return
       if ((event.target as Element | null)?.closest?.('.xterm, .modal-backdrop, .console-input')) return
       if (focusMode && focusOutput) { setFocusOutput(false); return }
       if (maximized) { setMaximized(null); return }
@@ -2319,7 +2294,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // close button would be) that opens it again.
   const [edge, setEdge] = useState<{ side: 'left' | 'right'; top: number } | null>(null)
   const edgeState = useRef({ left: false, right: false, blocked: false })
-  edgeState.current = { left: !sidebar, right: !(rightOpen && frame.width >= 900), blocked: focusMode || overview || graphView || Boolean(maximized) || Boolean(dialog) }
+  edgeState.current = { left: !sidebar, right: !(rightOpen && frame.width >= 900), blocked: focusMode || overview || Boolean(maximized) || Boolean(dialog) }
   useEffect(() => {
     const move = (event: MouseEvent) => {
       const state = edgeState.current
@@ -2404,7 +2379,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   function fullscreenIsland(key: string) {
     setOverview(false)
     setFocusMode(false)
-    if (key === 'graph') { setGraphView(true); return }
     if (key === 'journal') { setJournalOpen(true); return }
     if (key.startsWith('tab:')) { activate(key.slice(4)); toggleMaximize('editor'); return }
     if (key === 'editor') { toggleMaximize('editor'); return }
@@ -2420,8 +2394,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (key === 'editor') { requestAnimationFrame(() => editor.current?.focus()); return }
     if (key.startsWith('tab:')) { activate(key.slice(4)); return }
     if (key === 'journal') { setJournalOpen(true); return }
-    // Files, Git and the canvas open fullscreen from the overview.
-    if (key === 'graph') { setGraphView(true); return }
+    // Files and Git open fullscreen from the overview.
     if (key === 'explorer') { setFilePreview(null); setFullView('files'); return }
     if (key === 'git') { setGitPreview(null); void refreshLog(); setFullView('git'); return }
     if (key === 'terminal') { showDrawer('terminal', true); return }
@@ -2462,8 +2435,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     { id: 'focus', label: focusMode ? 'Leave focus mode' : 'Focus mode', shortcut: mod + '+.', icon: Maximize2, action: toggleFocus },
     ...(active ? [{ id: 'split', label: 'Split editor right', shortcut: mod + '+\\', icon: Columns2, action: () => splitRight() }, { id: 'split-down', label: 'Split editor down', icon: Rows2, action: () => splitRight(active, 'bottom') }] : []),
     ...(panes.length > 1 ? [{ id: 'close-pane', label: 'Close this pane', icon: X, action: () => closePane(focusedRef.current) }] : []),
-    { id: 'graph-view', label: 'Open the canvas', icon: Network, action: () => setGraphView(true) },
-    { id: 'graph-island', label: graphOpen ? 'Hide the canvas island' : 'Show the canvas island', icon: Network, action: () => setGraphOpen(value => !value) },
     { id: 'journal', label: 'Open journal', icon: BookOpen, action: () => setJournalOpen(true) },
     { id: 'chat', label: chatOpen ? 'Hide chat' : 'Chat with the assistant', shortcut: mod + '+Shift+A', icon: BookOpen, action: toggleChat },
     ...layouts.filter(item => item.islands).map(item => ({ id: 'layout-' + item.id, label: 'Layout: ' + item.label, icon: LayoutGrid, action: () => applyLayout(item.id) })),
@@ -2544,7 +2515,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const primary = panes.find(item => tabOf(item) === tab.id) === pane
     return {
       path: tab.path, text: tab.contents, memory: primary ? tab.memory : undefined, diff: tab.diff, initialLine: tab.line,
-      options: focusMode ? { ...optionsFor(tab), lineNumbers: false, highlightLine: true } : optionsFor(tab), diagnostics,
+      options: focusMode ? { ...optionsFor(tab), lineNumbers: false, highlightLine: true, centerCaret: settings.focusCenter } : optionsFor(tab), diagnostics,
       handle: (handle: EditorHandle | null) => paneHandle(pane, handle),
       onFocus: () => focusPane(pane),
       onViewport: (next: { top: number; height: number; lines: number; topLine: number }) => {
@@ -2631,7 +2602,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
-      <div className={'pane-body' + (mapped ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
+      {/* The editor makes room at once and the map slides into it; leaving, the map slides out first. */}
+      <div className={'pane-body' + (mappable && (mapped || mapLeaving) ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
         <Minimap path={tab.path} text={tab.diff?.after ?? tab.contents} viewports={viewports} pane={pane} onScroll={fraction => handles.current[pane]?.scrollTo(fraction)} />
         <button className="pane-map-close" onClick={event => { event.stopPropagation(); toggleMinimap() }} title={'Hide the minimap (' + mod + '+Shift+Y)'} aria-label="Hide the minimap"><Icon glyph={X} size={11} /></button>
       </div>}{tab ? paneContent(tab, pane) : <div className="pane-empty">
@@ -2644,7 +2616,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // On narrow windows the graph island steps aside on its own; the setting is kept for when there is room again.
   const showRight = rightOpen && frame.width >= 900
   const showChat = showRight && rightView === 'chat'
-  const showGraph = showRight && rightView === 'canvas'
+  const showGraph = false
   // The grid always has the same tracks (sidebar, editor, canvas, chat × editor, drawer); a hidden island's track
   // is 0px. Keeping the track count fixed lets the browser animate the widths, so islands slide in and out.
   const gap = frame.width <= 720 ? 12 : 20
@@ -2676,7 +2648,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     remote
       ? { key: 'remote', kind: 'tool', title: 'Servers', full: false, body: <span className="ov-list"><span>{workspace.hostName}</span><span>{workspace.root}</span></span> }
       : { key: 'git', kind: 'tool', title: 'Git', note: status.branch ?? undefined, full: false, body: <span className="ov-list"><span>{status.changes.length} {status.changes.length === 1 ? 'change' : 'changes'}</span>{status.changes.slice(0, 5).map(change => <span key={change.path}>{change.worktree === '?' ? 'new' : 'changed'} · {fileName(change.path)}</span>)}</span> },
-    { key: 'graph', kind: 'tool', title: 'Canvas', full: false, body: <span className="ov-dots" aria-hidden="true"><i /><i /><i /><i /><i /></span> },
     { key: 'terminal', kind: 'tool', title: 'Terminal', hidden: !drawerOpen, body: excerpt(output.map(entry => entry.text).join('\n').split('\n').filter(Boolean).slice(-5).join('\n') || (sessions.length ? sessions.length + (sessions.length === 1 ? ' session open' : ' sessions open') : 'No output yet'), 5) },
     { key: 'journal', kind: 'tool', title: 'Journal', full: false, body: <span className="ov-list">{projectEntries.length ? projectEntries.map(entry => <span key={entry.id}>{clock(entry.time)} {entry.text}</span>) : <span>Nothing noted yet</span>}</span> },
   ]
@@ -2745,7 +2716,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
             <button aria-pressed={drawerOpen} className={drawerOpen ? 'is-on' : ''} onClick={() => drawerOpen ? setDrawerOpen(false) : showDrawer('terminal', true)}
               data-tip={(drawerOpen ? 'Hide' : 'Show') + ' terminal and output · ' + mod + '+J'} aria-label="Terminal"><LayoutIcon part="bottom" on={drawerOpen} /></button>
             <button aria-pressed={showRight} className={showRight ? 'is-on' : ''} onClick={() => { if (focusMode) setFocusMode(false); setRightOpen(value => !value) }}
-              data-tip={(showRight ? 'Hide' : 'Show') + ' the right bar (canvas, assistant, minimap)'} aria-label="Right bar"><LayoutIcon part="right" on={showRight} /></button>
+              data-tip={(showRight ? 'Hide' : 'Show') + ' the assistant'} aria-label="Right bar"><LayoutIcon part="right" on={showRight} /></button>
             <span className="nav-rule" />
             <button onClick={toggleFocus} data-tip={'Focus: only the code · ' + mod + '+.'} aria-label="Focus"><LayoutIcon part="focus" on={false} /></button>
             <button onClick={openOverview} data-tip={'Overview · ' + mod + '+Alt+O'} aria-label="Overview"><LayoutIcon part="overview" on={false} /></button>
@@ -2890,14 +2861,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       <div className={'slot slot-right' + (showRight && !maximized ? ' is-open' : '')} aria-hidden={!showRight || undefined}>
       {rightMounted && <aside className="island right-island" style={{ width: rightTrack }} aria-label="Right bar" inert={!showRight || undefined}>
         <SplitGrip vertical value={-rightTrack} min={-Math.min(640, frame.width * 0.5)} max={-260} change={value => setRightWidth(Math.round(-value))} onActive={setResizing} />
-        <nav className="right-views" role="tablist" aria-label="Right bar">
-          {([['canvas', 'Canvas', Network], ['chat', 'Assistant', Sparkles]] as const).map(([key, label, glyph]) =>
-            <button key={key} role="tab" aria-selected={rightView === key} className={rightView === key ? 'is-active' : ''} onClick={() => toggleRight(key, true)}><Icon glyph={glyph} size={13} />{label}</button>)}
+        <nav className="right-views" aria-label="Right bar">
+          <span className="right-title is-active"><Icon glyph={Sparkles} size={13} />Assistant</span>
           <span className="flex-1" />
           <IconButton glyph={X} label="Hide the right bar" onClick={() => setRightOpen(false)} />
         </nav>
         <div className="right-body">
-          {rightView === 'canvas' && <MiniCanvas graph={graph} root={workspace.root} active={active && !active.diff ? active.path : undefined} onOpen={path => { void openFile(path) }} onExpand={() => setGraphView(true)} />}
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
             <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
               host={agentHost} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
@@ -3003,8 +2972,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       {active && <><span className="status-item">Ln {cursor.line}, Col {cursor.column}{cursor.selected ? ` (${cursor.selected} selected)` : ''}</span>
         <button className="status-item status-optional" onClick={() => onSettings('editor')} title="Indentation settings">Spaces: {tabSize}</button>
         <span className="status-item status-language">{active.binary === 'pdf' ? 'PDF' : active.binary === 'image' ? 'Image' : mode}</span>
-        {activeServerLanguage && activeServer && activeServer !== 'none' && <button className="status-item status-optional" title={typeof activeServer === 'object' ? activeServer.name + ' is running. Click to restart it.' : 'Starting the language server…'}
-          onClick={() => restartServer(activeServerLanguage)}><span className={'status-dot' + (activeServer === 'starting' ? ' busy' : '')} />{typeof activeServer === 'object' ? activeServer.name : 'Starting…'}</button>}</>}
+        {activeServerLanguage && activeServer && activeServer !== 'none' && <button className={'status-item' + (activeServer === 'stopped' ? ' status-stopped' : ' status-optional')}
+          title={typeof activeServer === 'object' ? activeServer.name + ' is running. Click to restart it.' : activeServer === 'stopped' ? 'The language server stopped. Click to start it again.' : 'Starting the language server…'}
+          onClick={() => restartServer(activeServerLanguage)}><span className={'status-dot' + (activeServer === 'starting' ? ' busy' : activeServer === 'stopped' ? ' is-stopped' : '')} />
+          {typeof activeServer === 'object' ? activeServer.name : activeServer === 'stopped' ? serverName(activeServerLanguage) + ' stopped · restart' : 'Starting…'}</button>}</>}
       {!remote && <button className="status-item" title="Show runtimes and packages" onClick={() => showSide('packages')}>
         <span className={'status-dot' + (!runtime ? ' inactive' : '')} />{!desktop ? 'Browser preview' : runtime ? runtime + (mode === 'Python' && (runtimes?.pythonVenv || isVirtual(packageState)) ? ' · .venv' : '') : runtimes ? runtimeMissing : 'Detecting runtimes…'}
       </button>}
@@ -3091,8 +3062,6 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         </> : <p className="full-empty">{status.changes.length ? 'Choose a change to see what is different.' : 'Nothing has changed since the last commit.'}</p>}
       </div>
     </FullView>}
-    {graphView && <CanvasView graph={graph} error={graphError} root={workspace.root} project={workspace.name} active={active && !active.diff ? active.path : undefined} changed={changedPaths}
-      onOpen={path => { setGraphView(false); void openFile(path) }} onClose={() => { setGraphView(false); requestAnimationFrame(() => editor.current?.focus()) }} />}
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
     {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}

@@ -104,11 +104,27 @@ export function Notebook({ text, path, rootPath, canRun, why, onChange }: { text
 
   // Edits are written back to the tab (as notebook JSON) a moment after they stop.
   const changed = useRef(false)
+  const pending = useRef<{ timer: ReturnType<typeof setTimeout>; book: Book } | null>(null)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
   useEffect(() => {
     if (!book || !changed.current) return
-    const timer = setTimeout(() => onChange(serialize(book)), 250)
+    const timer = setTimeout(() => { pending.current = null; onChange(serialize(book)) }, 250)
+    pending.current = { timer, book }
     return () => clearTimeout(timer)
   }, [book])
+  // Saving right after a run (or an edit) writes what's on screen: the waiting change goes to the tab first.
+  useEffect(() => {
+    const flush = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || !pending.current) return
+      clearTimeout(pending.current.timer)
+      const latestBook = pending.current.book
+      pending.current = null
+      onChangeRef.current(serialize(latestBook))
+    }
+    addEventListener('keydown', flush, true)
+    return () => removeEventListener('keydown', flush, true)
+  }, [])
   function update(next: (book: Book) => Book) { changed.current = true; setBook(previous => previous ? next(previous) : previous) }
   const setCell = (cellId: string, change: (cell: Cell) => Cell) => update(value => ({ ...value, cells: value.cells.map(cell => cell.id === cellId ? change(cell) : cell) }))
 

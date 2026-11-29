@@ -60,13 +60,29 @@ export default function App() {
     const window = getCurrentWindow()
     const color = getComputedStyle(document.documentElement).getPropertyValue('--editor').trim()
     const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color)
-    if (match) void window.setBackgroundColor([parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16), 255]).catch(() => {})
-  }, [theme])
+    // See-through windows keep a clear native background, so the desktop shows behind the panels.
+    if (match) void window.setBackgroundColor([parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16), settings.translucency > 0 ? 0 : 255]).catch(() => {})
+  }, [theme, settings.translucency > 0])
   useEffect(() => {
     if (!isTauri()) return
+    const window = getCurrentWindow()
+    // The window comes back the way it was left: maximized or fullscreen.
+    let saved: { maximized?: boolean; fullscreen?: boolean } = {}
+    try { saved = JSON.parse(localStorage.getItem('still.window') || '{}') } catch { /* storage unavailable */ }
+    const restore = saved.fullscreen ? window.setFullscreen(true) : saved.maximized ? window.maximize() : Promise.resolve()
     // Not requestAnimationFrame: a hidden page gets no frames, so it would never fire.
-    const timer = setTimeout(() => { void getCurrentWindow().show().catch(() => {}) }, 30)
-    return () => clearTimeout(timer)
+    const timer = setTimeout(() => { void restore.catch(() => {}).finally(() => { void window.show().catch(() => {}) }) }, 30)
+    let pending: ReturnType<typeof setTimeout> | undefined
+    const remember = () => {
+      clearTimeout(pending)
+      pending = setTimeout(() => {
+        void Promise.all([window.isMaximized(), window.isFullscreen()]).then(([maximized, fullscreen]) => {
+          try { localStorage.setItem('still.window', JSON.stringify({ maximized, fullscreen })) } catch { /* storage unavailable */ }
+        }).catch(() => {})
+      }, 250)
+    }
+    const stop = window.onResized(remember)
+    return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
     void loadSettings().then(async loaded => {

@@ -1,0 +1,19 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Still",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 760,
+        "minHeight": 500,
+        "decorations": false,
+        "transparent": true,
+        "center": true,
+        "visible": false,
+        "zoomHotkeysEnabled": true
+      }
+    ]
+  }
+}

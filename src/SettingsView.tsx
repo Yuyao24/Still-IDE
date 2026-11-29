@@ -315,7 +315,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
 
     <section className="settings-group">
       <h3>Motion</h3>
-      <Toggle label="Reduce motion" description="Islands, menus and the canvas appear without sliding or fading." checked={settings.reduceMotion} onChange={value => update({ reduceMotion: value })} />
+      <Toggle label="Reduce motion" description="Islands, menus and dialogs appear without sliding or fading." checked={settings.reduceMotion} onChange={value => update({ reduceMotion: value })} />
 
     </section>
   </>
@@ -393,6 +393,7 @@ function EditorSettings() {
           options={[{ value: 'line', label: 'Line' }, { value: 'block', label: 'Block' }, { value: 'underline', label: 'Underline' }]} /></div>
       <Toggle label="Blinking caret" checked={settings.cursorBlink} onChange={value => update({ cursorBlink: value })} />
       <Toggle label="Smooth caret" description="The caret glides to its new position instead of jumping." checked={settings.smoothCaret} onChange={value => update({ smoothCaret: value })} />
+      <Toggle label="Keep the current line centred in focus mode" description="As you type or move with the keys, the line stays in the middle of the screen. Scroll freely with the mouse; the next arrow key brings the line back." checked={settings.focusCenter} onChange={value => update({ focusCenter: value })} />
     </section>
     <section className="settings-group">
       <h3>Checks and changes</h3>
@@ -864,9 +865,17 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
 function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   const { settings, update } = useSettings()
   const provider = settings.aiCompleteProvider
+  // With a key saved for OpenAI, Gemini, DeepSeek or Kimi, list the models that key can use.
+  const [fetched, setFetched] = useState<{ provider: string; models: string[] } | null>(null)
+  useEffect(() => {
+    if (!isCompatible(provider) || provider === 'github') return
+    let live = true
+    void keys.get(provider).then(key => key ? compatModels(provider, key) : []).then(models => { if (live && models.length) setFetched({ provider, models }) }).catch(() => {})
+    return () => { live = false }
+  }, [provider])
   const choices = provider === 'anthropic' ? claudeModels.map(model => ({ id: model.id, label: model.label + (model.id.includes('haiku') ? ' (fastest)' : '') }))
     : provider === 'github' ? githubFallbackModels.map(model => ({ id: model.id, label: model.name + ' · ' + model.publisher }))
-    : isCompatible(provider) ? compatible[provider].models.map(name => ({ id: name, label: name }))
+    : isCompatible(provider) ? (fetched?.provider === provider ? fetched.models : compatible[provider].models).map(name => ({ id: name, label: name + (name === compatible[provider].fast ? ' (fast)' : '') }))
     : (ollama ?? []).map(name => ({ id: name, label: name }))
   return <section className="settings-group">
     <h3>Inline suggestions</h3>
@@ -885,6 +894,9 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
 }
 
 /** Signs git in to a GitHub account: commits carry that name and email, and pushes use the token. */
+/** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Projects). */
+const builtInGithubClientId = ''
+
 function GithubAccount() {
   const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
   const [draft, setDraft] = useState('')
@@ -893,8 +905,40 @@ function GithubAccount() {
   const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
   const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
-  async function signIn() {
-    const token = draft.trim()
+  const { settings, update } = useSettings()
+  const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
+  const cancelled = useRef(false)
+  useEffect(() => () => { cancelled.current = true }, [])
+  /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device. */
+  async function browserSignIn() {
+    const clientId = (settings.githubClientId || builtInGithubClientId).trim()
+    if (!clientId) return
+    setBusy(true); setMessage(''); cancelled.current = false
+    try {
+      const form = (body: Record<string, string>) => ({ method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })
+      const start = await fetchForAi('https://github.com/login/device/code', form({ client_id: clientId, scope: 'repo read:user user:email' }))
+      const code = await start.json() as { device_code?: string; user_code?: string; verification_uri?: string; interval?: number; expires_in?: number; error?: string; error_description?: string }
+      if (!start.ok || !code.device_code || !code.user_code) throw new Error(code.error_description || code.error || 'GitHub didn\'t start the sign-in (' + start.status + '). Check the Client ID and that Device Flow is enabled on the app.')
+      setDevice({ code: code.user_code, url: code.verification_uri ?? 'https://github.com/login/device' })
+      void navigator.clipboard.writeText(code.user_code).catch(() => {})
+      void invoke('open_external', { url: code.verification_uri ?? 'https://github.com/login/device' }).catch(() => {})
+      let wait = Math.max(5, code.interval ?? 5)
+      const until = Date.now() + (code.expires_in ?? 900) * 1000
+      while (!cancelled.current && Date.now() < until) {
+        await new Promise(done => setTimeout(done, wait * 1000))
+        if (cancelled.current) return
+        const poll = await fetchForAi('https://github.com/login/oauth/access_token', form({ client_id: clientId, device_code: code.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }))
+        const answer = await poll.json() as { access_token?: string; error?: string; error_description?: string; interval?: number }
+        if (answer.access_token) { setDevice(null); await signIn(answer.access_token); return }
+        if (answer.error === 'authorization_pending') continue
+        if (answer.error === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
+        throw new Error(answer.error === 'access_denied' ? 'Sign-in was cancelled on GitHub.' : answer.error === 'expired_token' ? 'The code expired. Try again.' : answer.error_description || answer.error || 'GitHub answered ' + poll.status + '.')
+      }
+      if (!cancelled.current) throw new Error('The code expired. Try again.')
+    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error)) } finally { setBusy(false) }
+  }
+  async function signIn(given?: string) {
+    const token = (given ?? draft).trim()
     if (!token) return
     setBusy(true); setMessage('')
     try {
@@ -917,7 +961,7 @@ function GithubAccount() {
       try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
       setDraft(''); setMessage('Signed in. New commits are made as ' + name + ' <' + email + '>, and pushes to GitHub use this token.')
       refresh()
-    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) } finally { setBusy(false) }
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally { setBusy(false) }
   }
   async function signOut() {
     setBusy(true)
@@ -931,13 +975,31 @@ function GithubAccount() {
     {account ? <div className="setting-row">
       <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
       <button className="text-btn" disabled={busy} onClick={() => { void signOut() }}>Sign out</button>
-    </div> : <form className="form-grid" onSubmit={event => { event.preventDefault(); void signIn() }}>
-      <label>Personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
-      <div className="flex items-center gap-2">
-        <button className="text-btn primary" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy ? 'Signing in…' : 'Sign in'}</button>
-        <span className="help">{desktop ? 'github.com → Settings → Developer settings → Fine-grained tokens: give it “Contents: read and write” on the repositories you push to.' : 'Available in the Still desktop app.'}</span>
+    </div> : <>
+      <div className="setting-row">
+        <span className="setting-text"><span>Sign in through the browser</span>
+          <small>{device ? <>Enter <b className="device-code">{device.code}</b> at <a className="about-link" href={device.url} onClick={event => { event.preventDefault(); void invoke('open_external', { url: device.url }).catch(() => {}) }}>{device.url.replace('https://', '')}</a> (it's copied). Waiting for GitHub…</>
+            : (settings.githubClientId || builtInGithubClientId) ? 'Opens github.com with a short code to approve; nothing to paste.' : 'Needs a GitHub OAuth app’s Client ID below (a one-time setup).'}</small></span>
+        {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false) }}>Cancel</button>
+          : <button className="text-btn primary" disabled={busy || !desktop || !(settings.githubClientId || builtInGithubClientId)} onClick={() => { void browserSignIn() }}>Sign in with GitHub</button>}
       </div>
-    </form>}
+      {!builtInGithubClientId && <details className="github-app-setup">
+        <summary>OAuth app for browser sign-in</summary>
+        <ol className="help">
+          <li>github.com → Settings → Developer settings → OAuth Apps → New OAuth App.</li>
+          <li>Any name (for example “Still”), homepage <code>https://github.com/Yuyao24/still-ide</code>, callback <code>http://127.0.0.1</code>.</li>
+          <li>After creating it, tick <b>Enable Device Flow</b> and save, then copy its Client ID here. No secret is needed.</li>
+        </ol>
+        <label className="form-grid">Client ID<input className="field" value={settings.githubClientId} onChange={event => update({ githubClientId: event.target.value.trim() })} placeholder="Ov23li…" spellCheck={false} autoComplete="off" /></label>
+      </details>}
+      <form className="form-grid mt-3" onSubmit={event => { event.preventDefault(); void signIn().catch(() => {}) }}>
+        <label>Or paste a personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
+        <div className="flex items-center gap-2">
+          <button className="text-btn" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy && !device ? 'Signing in…' : 'Sign in with token'}</button>
+          <span className="help">{desktop ? 'Fine-grained token with “Contents: read and write” on the repositories you push to.' : 'Available in the Still desktop app.'}</span>
+        </div>
+      </form>
+    </>}
     {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }

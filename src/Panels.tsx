@@ -4,7 +4,7 @@ import {
   GitBranch, GitCommitHorizontal, GitPullRequestArrow, History, Minus, Package, Plus, RefreshCw, Search, Server, Undo2, type LucideIcon,
 } from 'lucide-react'
 import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, history as gitHistory, parentPath } from './bridge'
-import { FileIcon, Icon, IconButton, useExitAnimation } from './ui'
+import { FileIcon, Icon, IconButton, SpinButton, useExitAnimation } from './ui'
 import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
 
 export interface SymbolItem { name: string; line: number; kind: 'class' | 'function' | 'heading' }
@@ -60,7 +60,8 @@ interface ExplorerProps {
 }
 
 export function Explorer(props: ExplorerProps) {
-  const [outline, setOutline] = useState(true)
+  // The outline starts folded away; one click opens it.
+  const [outline, setOutline] = useState(false)
   const [rootOpen, setRootOpen] = useState(true)
   useEffect(() => setRootOpen(true), [props.workspace?.root])
   const changes = useMemo(() => new Map(props.changes.changes.map(change => [change.path, change])), [props.changes])
@@ -143,7 +144,7 @@ export function Explorer(props: ExplorerProps) {
       <div className="flex items-center gap-0.5">
         <IconButton glyph={FilePlus2} label="New file" onClick={props.onNew} disabled={!props.workspace} />
         <IconButton glyph={FolderPlus} label="New folder" onClick={props.onNewFolder} disabled={!props.workspace || (!desktop && !props.workspace.remote)} />
-        <IconButton glyph={RefreshCw} label="Refresh files" onClick={props.onRefresh} disabled={!props.workspace} />
+        <SpinButton glyph={RefreshCw} label="Refresh files" onClick={props.onRefresh} disabled={!props.workspace} />
         <IconButton glyph={FolderOpen} label="Open another folder" onClick={props.onWorkspace} />
       </div>
     </div>
@@ -233,7 +234,7 @@ export function SourceControl(props: GitProps) {
     <div className="side-head"><h2 className="section-label">Source Control</h2>
       <div className="flex items-center gap-0.5">
         {props.status.branch && <IconButton glyph={GitPullRequestArrow} label="Fetch from remotes" disabled={props.busy} onClick={() => props.onAction('fetch')} />}
-        <IconButton glyph={RefreshCw} label="Refresh Git status" onClick={props.onRefresh} />
+        <SpinButton glyph={RefreshCw} label="Refresh Git status" onClick={props.onRefresh} />
       </div>
     </div>
     <div className="sidebar-content">
