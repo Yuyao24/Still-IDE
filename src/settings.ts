@@ -125,6 +125,8 @@ export interface Settings {
   backgroundTintStrength: number
   /** How much of the desktop (or the background picture) shows through the panels, 0–100. */
   translucency: number
+  /** How a see-through window blurs what's behind it (Windows): acrylic frosts the windows behind, mica tints with the wallpaper. */
+  translucencyStyle: 'acrylic' | 'mica'
   lintWithRuff: boolean
   /** Start Pyright, jdtls, typescript-language-server and others when they're installed. */
   languageServers: boolean
@@ -235,6 +237,7 @@ export const defaults: Settings = {
   backgroundTint: '#7c6f64',
   backgroundTintStrength: 0,
   translucency: 0,
+  translucencyStyle: 'acrylic',
   lintWithRuff: true,
   languageServers: true,
   customSnippets: [],
@@ -331,6 +334,7 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   const classes = document.documentElement.classList
   // A background picture, and a see-through window (the desktop and other windows show behind Still).
   const seeThrough = settings.translucency > 0 && Boolean((window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+  const frosted = seeThrough && windowBlurs()
   const backdrop = Boolean(settings.backgroundImage) || seeThrough
   classes.toggle('has-backdrop', backdrop)
   classes.toggle('has-picture', Boolean(settings.backgroundImage))
@@ -344,8 +348,11 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   root.setProperty('--backdrop-tint', settings.backgroundTint || '#000000')
   root.setProperty('--backdrop-tint-strength', String(Math.max(0, Math.min(100, settings.backgroundTintStrength)) / 100))
   if (backdrop) {
-    // Panels let the picture or the desktop through, as much as the slider says (never all the way, so text stays readable).
-    const alpha = Math.max(15, 100 - (seeThrough || settings.backgroundImage ? settings.translucency : 0))
+    // Soft, like frosted glass: even all the way up the panels keep a tint of their colour, so the slider
+    // runs from solid to translucent, never to clear. Over the system's blur (Windows, macOS) they can thin
+    // out further than over a sharp picture or an unblurred desktop.
+    const amount = seeThrough || settings.backgroundImage ? settings.translucency : 0
+    const alpha = Math.round(100 - amount * (frosted ? 0.6 : 0.5))
     for (const key of ['editor', 'panel', 'rail', 'bar', 'drawer'] as const) root.setProperty('--' + key, `color-mix(in srgb, ${resolved[key] ?? solid} ${alpha}%, transparent)`)
   }
   classes.toggle('smooth-caret', settings.smoothCaret)
@@ -356,6 +363,11 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   setCustomSnippets(settings.customSnippets)
   setSpellWords(Array.isArray(settings.spellWords) ? settings.spellWords : [])
   return theme
+}
+
+/** Whether the system blurs what's behind a see-through window (Windows acrylic or mica, macOS vibrancy). */
+export function windowBlurs() {
+  return /Windows|Macintosh|Mac OS X/.test(navigator.userAgent)
 }
 
 export interface SettingsContextValue {

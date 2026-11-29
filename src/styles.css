@@ -90,8 +90,11 @@ mark { background: var(--accent-fill); color: var(--ink); outline: 1px solid var
 .chrome-center { display: flex; min-width: 0; justify-content: center; }
 .chrome-actions { height: 100%; display: flex; gap: 6px; justify-content: flex-end; align-items: center; min-width: 0; }
 .brand { display: flex; align-items: center; gap: 8px; height: 28px; color: var(--ink); flex-shrink: 0; }
-.brand img { width: 18px; height: 18px; }
-:root[data-theme="dark"] .brand img { filter: invert(1) hue-rotate(180deg); }
+.still-mark { flex: none; --mark-soft: color-mix(in srgb, var(--ink) 30%, var(--editor-solid, var(--editor))); }
+.still-mark .mark-orbit { fill: none; stroke: var(--mark-soft); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.still-mark .mark-orbit.outer { opacity: .6; }
+.still-mark .mark-planet { fill: var(--ink); }
+.still-mark .mark-moon { fill: var(--mark-soft); }
 .brand-word { font-family: var(--font-mono); font-size: 13.5px; font-weight: 500; letter-spacing: 0; }
 .brand-word i { font-style: normal; font-weight: 400; color: var(--muted); }
 button.brand:hover .brand-word { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
@@ -221,7 +224,10 @@ button.crumb-symbol:hover { color: var(--ink); }
 .cm-fold-marker { display: inline-block; width: 5px; height: 5px; margin: 0 2px 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); opacity: .7; transition: opacity var(--fast) var(--ease), transform var(--fast) var(--ease); }
 .cm-fold-marker.open { transform: rotate(45deg); opacity: 0; }
 .cm-gutters:hover .cm-fold-marker.open { opacity: .55; }
-.reduce-motion *, .reduce-motion *::before, .reduce-motion *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; }
+.reduce-motion *:not(.cm-cursorLayer), .reduce-motion *::before, .reduce-motion *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; }
+/* Reduced motion still has a caret that blinks normally, and a still idle screen (no drifting code; the excerpt just shows). */
+.reduce-motion .idle-drift { display: none; }
+.reduce-motion .idle-excerpt { animation: none !important; opacity: 1; transform: none; }
 /* While a key repeats, the caret follows instantly so it never lags behind the real position. */
 .smooth-caret.caret-repeat .cm-cursorLayer .cm-cursor { transition: none; }
 
@@ -465,8 +471,9 @@ button.status-item:hover { color: var(--ink); }
 .idle-stats small { color: var(--muted); font-size: 12px; }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
-  .idle-drift pre, .idle-excerpt { animation: none !important; }
+  *:not(.cm-cursorLayer), *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+  .idle-drift { display: none; }
+  .idle-excerpt { animation: none !important; }
 }
 
 /* ---- Sidebar panels -------------------------------------------------------- */
@@ -820,11 +827,8 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 /* ---- Chat island --------------------------------------------------------------- */
 
 .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.chat-head { padding: 12px 12px 10px 20px; border-bottom: 1px solid var(--line); }
+
 .chat-head .under-tabs { gap: 16px; }
-.chat-head-actions { display: flex; gap: 2px; }
-.chat-head-actions button { padding: 3px 7px; font-size: 12px; color: var(--muted); }
-.chat-head-actions button:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .chat-list { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 8px; display: flex; flex-direction: column; gap: 16px; }
 .chat-empty { margin: auto 0; display: flex; flex-direction: column; gap: 14px; color: var(--muted); line-height: 1.6; }
 .chat-suggestions { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
@@ -1048,13 +1052,17 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .ov-files { display: flex; align-items: flex-start; gap: var(--ov-gap); min-width: 0; }
 .ov-files > .ov-slot { flex: 0 0 calc(var(--ov-col) * 2 + var(--ov-gap)); }
 .ov-files > .ov-slot .ov-window { aspect-ratio: 16 / 7.6; }
-.ov-strip { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: var(--ov-gap); overflow-x: auto; overflow-y: hidden; padding: 6px 30px 30px 6px; margin: -6px -30px -30px -6px; scrollbar-width: none; }
+.ov-desk { padding: 6px 6px 10px; margin: 0 -2px; }
+/* The strip reaches 6px past the column on each side, room for a lifted card, and ends with a real spacer
+   (not padding, which some engines leave out of what can be scrolled), so the last file always comes fully into view. */
+.ov-strip { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: var(--ov-gap); overflow-x: auto; overflow-y: hidden; padding: 6px 0 12px 6px; margin: -6px -6px -12px -6px; scrollbar-width: none; }
+.ov-strip::after { content: ''; flex: 0 0 6px; margin-left: calc(-1 * var(--ov-gap)); }
 .ov-strip::-webkit-scrollbar { display: none; }
-.ov-strip .ov-slot { flex: 0 0 calc((100% - 3 * var(--ov-gap) - 30px) / 3.3); display: flex; flex-direction: column; animation: ov-in 260ms var(--ease) both; }
+.ov-strip .ov-slot { flex: 0 0 calc((100% - 3 * var(--ov-gap) - 36px) / 3.3); display: flex; flex-direction: column; animation: ov-in 260ms var(--ease) both; }
 .ov-strip .ov-window { aspect-ratio: 16 / 10; height: auto; flex: none; }
-.ov-strip.fade-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 110px), transparent calc(100% - 24px)); mask-image: linear-gradient(to right, #000 calc(100% - 110px), transparent calc(100% - 24px)); }
+.ov-strip.fade-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 86px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 86px), transparent 100%); }
 .ov-strip.fade-left { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 70px); mask-image: linear-gradient(to right, transparent 0, #000 70px); }
-.ov-strip.fade-left.fade-right { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 70px, #000 calc(100% - 110px), transparent calc(100% - 24px)); mask-image: linear-gradient(to right, transparent 0, #000 70px, #000 calc(100% - 110px), transparent calc(100% - 24px)); }
+.ov-strip.fade-left.fade-right { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 70px, #000 calc(100% - 86px), transparent 100%); mask-image: linear-gradient(to right, transparent 0, #000 70px, #000 calc(100% - 86px), transparent 100%); }
 .ov-tools { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--ov-gap); }
 .ov-tools .ov-slot { display: flex; flex-direction: column; min-width: 0; animation: ov-in 260ms var(--ease) both; }
 .ov-tools .ov-window { aspect-ratio: 16 / 10; height: auto; flex: none; }
@@ -1734,3 +1742,25 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .github-app-setup { margin-top: 6px; }
 .github-app-setup summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
 .github-app-setup ol { margin: 4px 0 10px 18px; list-style: decimal; display: flex; flex-direction: column; gap: 4px; }
+
+/* Assistant header: model and New chat aligned on one row, Ask / Agent as a row of their own. */
+.chat-head { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px 0 20px; border-bottom: 0; position: relative; }
+.chat-head::after { content: ''; position: absolute; left: 20px; right: 14px; bottom: 0; height: 1px; background: var(--line); }
+.chat-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
+.chat-model { font-size: 12.5px; font-weight: 500; color: var(--ink); padding: 3px 0; }
+.chat-model:hover { text-decoration: underline; text-decoration-color: var(--dash); text-underline-offset: 3px; }
+.chat-new { font-size: 12px; color: var(--muted); padding: 3px 7px; margin-right: -7px; }
+.chat-new:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.chat-new:disabled { opacity: .5; }
+.chat-modes { display: flex; align-items: center; gap: 16px; }
+.chat-mode-note { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+
+/* Scrollbars fade out (and quickly in) instead of snapping. */
+.tree-scroll, .sidebar-content, .symbols-panel, .pdf-scroll, .image-view, .doc-preview, .console-scroll, .settings-scroll, .chat-list, .history-list, .tests-list, .dbg-scroll, .profile-body,
+.palette-results, .sheet-body, .db-tree, .db-results, .nb-cells, .ov-strip { transition: --bar 450ms ease; }
+.is-scrolling, .is-near-bar { transition-duration: 120ms; }
+/* Overview: flat cards (no shadows), and the screen itself never scrolls sideways. */
+.ov-windows { overflow-x: hidden; }
+.ov-window, .ov-window:hover, .ov-window:focus-visible { box-shadow: none; }
+.signing-key { margin: 2px 0 10px; }
+.signing-key .path-box { display: flex; align-items: center; gap: 6px; margin-top: 6px; }

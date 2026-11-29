@@ -681,3 +681,196 @@ pub async fn github_account_set(login: String, name: String, email: String, toke
 pub async fn github_account_clear() -> Result<()> {
     tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
 }
+
+// ---- Signed commits ----------------------------------------------------------------------------------
+// GitHub marks a commit Verified when it is signed with a key on the author's account. Still signs with an
+// SSH key of its own (~/.ssh/still_signing), which git uses through `gpg.format ssh`.
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Signing {
+    enabled: bool,
+    public_key: String,
+    /// What happened on GitHub when signing was turned on: added, already, no-token, no-permission or failed.
+    github: String,
+}
+
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+/// ssh-keygen: on the PATH, else where Windows and Git for Windows keep it.
+fn ssh_keygen() -> std::ffi::OsString {
+    if cfg!(windows) && !command("where", &home_dir()).arg("ssh-keygen").output().is_ok_and(|out| out.status.success()) {
+        for candidate in [r"C:\Windows\System32\OpenSSH\ssh-keygen.exe", r"C:\Program Files\Git\usr\bin\ssh-keygen.exe"] {
+            if Path::new(candidate).is_file() { return candidate.into() }
+        }
+    }
+    "ssh-keygen".into()
+}
+
+fn signing_key_text(key: &str) -> String {
+    let key = key.trim();
+    if let Some(literal) = key.strip_prefix("key::") { return literal.trim().to_string() }
+    if key.starts_with("ssh-") { return key.to_string() }
+    let path = match key.strip_prefix("~/") { Some(rest) => home_dir().join(rest), None => std::path::PathBuf::from(key) };
+    std::fs::read_to_string(path).map(|text| text.trim().to_string()).unwrap_or_default()
+}
+
+fn signing_now() -> Signing {
+    let key = global_value("user.signingkey");
+    let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
+    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new() }
+}
+
+/// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
+fn signing_enable() -> Result<String> {
+    let dir = home_dir().join(".ssh");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let private = dir.join("still_signing");
+    let public = dir.join("still_signing.pub");
+    if !private.is_file() {
+        check(command(ssh_keygen(), &dir).args(["-q", "-t", "ed25519", "-N", "", "-C", "Still commit signing", "-f"]).arg(&private).output().map_err(err)?)?;
+    } else if !public.is_file() {
+        let out = command(ssh_keygen(), &dir).args(["-y", "-f"]).arg(&private).output().map_err(err)?;
+        check(out.clone())?;
+        std::fs::write(&public, &out.stdout).map_err(err)?;
+    }
+    let key = std::fs::read_to_string(&public).map_err(err)?.trim().to_string();
+    if !key.starts_with("ssh-ed25519 ") { return Err("The signing key couldn't be read.".into()) }
+    let path = public.to_string_lossy().replace('\\', "/");
+    for (name, value) in [("gpg.format", "ssh"), ("user.signingkey", path.as_str()), ("commit.gpgsign", "true")] {
+        check(global_git().args(["config", "--global", name, value]).output().map_err(err)?)?;
+    }
+    Ok(key)
+}
+
+/// The token git keeps for github.com, without ever asking for one (no prompt, no sign-in window).
+fn github_token() -> Option<String> {
+    use std::io::Write;
+    let mut child = global_git().args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    child.stdin.take()?.write_all(b"protocol=https\nhost=github.com\n\n").ok()?;
+    let out = child.wait_with_output().ok().filter(|out| out.status.success())?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| line.strip_prefix("password=").map(str::to_string)).filter(|token| !token.is_empty())
+}
+
+/// Adds the public key to the account as a signing key. `api` is GitHub's API address (a stand-in in tests).
+fn upload_signing_key(api: &str, token: &str, key: &str, title: &str) -> String {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let response = agent.post(&format!("{api}/user/ssh_signing_keys"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "Still")
+        .send_json(serde_json::json!({ "title": title, "key": key }));
+    match response {
+        Ok(mut response) => {
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            match status {
+                200..=299 => "added".into(),
+                422 if body.contains("already") => "already".into(),
+                401 | 403 | 404 => "no-permission".into(),
+                _ => format!("failed: GitHub answered {status}"),
+            }
+        }
+        Err(error) => format!("failed: {error}"),
+    }
+}
+
+/// Whether git signs commits, and with which public key.
+#[tauri::command]
+pub async fn git_signing() -> Result<Signing> {
+    tauri::async_runtime::spawn_blocking(|| Ok(signing_now())).await.map_err(err)?
+}
+
+/// Turns commit signing on (making Still's key, and adding it to the GitHub account git is signed in to) or off.
+#[tauri::command]
+pub async fn git_signing_set(enable: bool, title: String) -> Result<Signing> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !enable {
+            check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().map_err(err)?)?;
+            return Ok(signing_now());
+        }
+        let key = signing_enable()?;
+        let github = match github_token() {
+            Some(token) => upload_signing_key("https://api.github.com", &token, &key, &title),
+            None => "no-token".into(),
+        };
+        Ok(Signing { github, ..signing_now() })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+
+    #[test]
+    fn signing_makes_a_key_configures_git_and_uploads() {
+        let home = std::env::temp_dir().join(format!("still-signing-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "USERPROFILE", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "GIT_CONFIG_COUNT"].iter().map(|key| (*key, std::env::var_os(key))).collect();
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("USERPROFILE");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::remove_var("GIT_CONFIG_GLOBAL");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("GIT_CONFIG_COUNT");
+        assert!(!signing_now().enabled);
+        let key = signing_enable().unwrap();
+        assert!(key.starts_with("ssh-ed25519 ") && key.ends_with("Still commit signing"));
+        let now = signing_now();
+        assert!(now.enabled);
+        assert_eq!(now.public_key, key);
+        // A second time keeps the same key.
+        assert_eq!(signing_enable().unwrap(), key);
+        // A commit made now is signed with it, and verifies against it.
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| { let out = global_git().current_dir(&repo).args(args).output().unwrap(); assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr)); String::from_utf8_lossy(&out.stdout).to_string() };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(home.join("allowed"), format!("test@example.com {key}\n")).unwrap();
+        git(&["config", "gpg.ssh.allowedSignersFile", &home.join("allowed").to_string_lossy()]);
+        git(&["commit", "-q", "--allow-empty", "-m", "signed"]);
+        assert_eq!(git(&["log", "-1", "--format=%G?"]).trim(), "G");
+        // Turning it off stops signing.
+        check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().unwrap()).unwrap();
+        assert!(!signing_now().enabled);
+
+        // The upload: a stand-in for GitHub's API answers as it would.
+        for (status, body, expected) in [(201, "{}", "added"), (422, r#"{"message":"key is already in use"}"#, "already"), (403, "{}", "no-permission")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap();
+                    request.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break }
+                    }
+                }
+                write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                String::from_utf8_lossy(&request).to_string()
+            });
+            let outcome = upload_signing_key(&format!("http://127.0.0.1:{port}"), "tok", &key, "Still");
+            let request = server.join().unwrap();
+            assert_eq!(outcome, expected);
+            assert!(request.starts_with("POST /user/ssh_signing_keys"));
+            assert!(request.contains("Bearer tok") || request.contains("bearer tok"));
+            assert!(request.contains("Still commit signing"));
+        }
+        std::fs::remove_dir_all(&home).ok();
+        for (key, value) in saved { match value { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) } }
+    }
+}

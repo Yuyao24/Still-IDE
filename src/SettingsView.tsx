@@ -134,17 +134,21 @@ function Slider({ label, description, value, onChange, unit = '%' }: { label: st
 
 /** Pictures are scaled down (longest side 1920px) and stored as JPEG, so settings stay small. */
 async function pictureFrom(file: File): Promise<string> {
-  const url = URL.createObjectURL(file)
-  try {
-    const image = new Image()
-    await new Promise((resolve, reject) => { image.onload = resolve; image.onerror = () => reject(new Error("That file isn't a picture Still can read.")); image.src = url })
-    const scale = Math.min(1, 1920 / Math.max(image.naturalWidth, image.naturalHeight))
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.round(image.naturalWidth * scale)
-    canvas.height = Math.round(image.naturalHeight * scale)
-    canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height)
-    return canvas.toDataURL('image/jpeg', 0.84)
-  } finally { URL.revokeObjectURL(url) }
+  // Read as a data: URL: the app's content policy loads pictures from data: URLs only, never blob: ones.
+  const url = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error("Still couldn't open that file."))
+    reader.readAsDataURL(file)
+  })
+  const image = new Image()
+  await new Promise((resolve, reject) => { image.onload = resolve; image.onerror = () => reject(new Error("That file isn't a picture Still can read (JPEG, PNG, WebP or GIF).")); image.src = url })
+  const scale = Math.min(1, 1920 / Math.max(image.naturalWidth, image.naturalHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(image.naturalWidth * scale)
+  canvas.height = Math.round(image.naturalHeight * scale)
+  canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height)
+  return canvas.toDataURL('image/jpeg', 0.84)
 }
 
 function Experimental({ notify }: { notify: (message: unknown) => void }) {
@@ -173,7 +177,9 @@ function Experimental({ notify }: { notify: (message: unknown) => void }) {
       </div>
       <Slider label="Tint strength" value={settings.backgroundTintStrength} onChange={value => update({ backgroundTintStrength: value })} />
     </>}
-    <Slider label="Window transparency" description={desktop ? 'Lets your wallpaper and the windows behind Still show through the whole app. Menus and dialogs stay solid so they are easy to read.' : 'Lets your wallpaper show through the whole app. Available in the Still desktop app.'} value={settings.translucency} onChange={value => update({ translucency: value })} />
+    <Slider label="Window transparency" description={desktop ? 'A soft, frosted see-through, like the transparency in Windows: what is behind Still shows through blurred, and even at 100% the panels keep a tint. Menus and dialogs stay solid so they are easy to read.' : 'Lets your wallpaper show through the whole app. Available in the Still desktop app.'} value={settings.translucency} onChange={value => update({ translucency: value })} />
+    {desktop && settings.translucency > 0 && navigator.userAgent.includes('Windows') && <div className="setting-row"><span className="setting-text"><span>Frost</span><small>Acrylic blurs the windows behind Still; Mica (Windows 11) tints with your wallpaper instead, softer still.</small></span>
+      <Segmented label="Frost" value={settings.translucencyStyle} onChange={value => update({ translucencyStyle: value })} options={[{ value: 'acrylic', label: 'Acrylic' }, { value: 'mica', label: 'Mica' }]} /></div>}
   </section>
 }
 
@@ -916,7 +922,7 @@ function GithubAccount() {
     setBusy(true); setMessage(''); cancelled.current = false
     try {
       const form = (body: Record<string, string>) => ({ method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })
-      const start = await fetchForAi('https://github.com/login/device/code', form({ client_id: clientId, scope: 'repo read:user user:email' }))
+      const start = await fetchForAi('https://github.com/login/device/code', form({ client_id: clientId, scope: 'repo read:user user:email write:ssh_signing_key' }))
       const code = await start.json() as { device_code?: string; user_code?: string; verification_uri?: string; interval?: number; expires_in?: number; error?: string; error_description?: string }
       if (!start.ok || !code.device_code || !code.user_code) throw new Error(code.error_description || code.error || 'GitHub didn\'t start the sign-in (' + start.status + '). Check the Client ID and that Device Flow is enabled on the app.')
       setDevice({ code: code.user_code, url: code.verification_uri ?? 'https://github.com/login/device' })
@@ -996,12 +1002,43 @@ function GithubAccount() {
         <label>Or paste a personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy && !device ? 'Signing in…' : 'Sign in with token'}</button>
-          <span className="help">{desktop ? 'Fine-grained token with “Contents: read and write” on the repositories you push to.' : 'Available in the Still desktop app.'}</span>
+          <span className="help">{desktop ? 'Fine-grained token with “Contents: read and write” on the repositories you push to (and “SSH signing keys: write” to sign commits).' : 'Available in the Still desktop app.'}</span>
         </div>
       </form>
     </>}
+    {desktop && <SignedCommits signedIn={Boolean(account)} />}
     {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
+}
+
+type Signing = { enabled: boolean; publicKey: string; github: string }
+
+/** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. */
+function SignedCommits({ signedIn }: { signedIn: boolean }) {
+  const [signing, setSigning] = useState<Signing | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => { void invoke<Signing>('git_signing').then(setSigning).catch(() => setSigning(null)) }, [])
+  async function turn(enable: boolean) {
+    setBusy(true); setError('')
+    try { setSigning(await invoke<Signing>('git_signing_set', { enable, title: 'Still' })) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
+  }
+  const outcome = signing?.github ?? ''
+  const manual = signing?.enabled && (outcome === 'no-token' || outcome === 'no-permission' || outcome.startsWith('failed'))
+  return <>
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (signedIn ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+      checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
+    {signing?.enabled && outcome === 'added' && <p className="help" role="status">Added to your GitHub account as a signing key. New commits show as Verified.</p>}
+    {signing?.enabled && outcome === 'already' && <p className="help" role="status">The key is already on your GitHub account. New commits show as Verified.</p>}
+    {manual && <div className="signing-key">
+      <p className="help">{outcome === 'no-permission' ? 'GitHub didn’t let Still add the key (the token needs “SSH signing keys: write”, or sign in through the browser again).' : outcome === 'no-token' ? 'Still isn’t signed in to GitHub, so add the key yourself.' : 'Couldn’t reach GitHub (' + outcome.replace('failed: ', '') + ').'}
+        {' '}On GitHub: Settings → SSH and GPG keys → New SSH key, with key type <b>Signing Key</b>, and paste:</p>
+      <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
+        <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).catch(() => {}) }}>Copy</button>
+        <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).catch(() => {}) }}>Open GitHub</button></div>
+    </div>}
+    {error && <p className="help" role="alert">{error}</p>}
+  </>
 }
 
 function UpdateCheck() {

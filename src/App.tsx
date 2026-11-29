@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { getCurrentWindow } from '@tauri-apps/api/window'
+import { Effect, EffectState, getCurrentWindow } from '@tauri-apps/api/window'
 import { CircleAlert, X } from 'lucide-react'
 import { type SshHost, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh } from './bridge'
 import Home, { type OpenOptions } from './Home'
@@ -9,7 +9,7 @@ import Ide from './Ide'
 import SettingsView, { type SettingsSection } from './SettingsView'
 import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
-import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
+import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings, windowBlurs } from './settings'
 import { findTheme } from './themes'
 import { Icon, IconButton } from './ui'
 
@@ -63,6 +63,21 @@ export default function App() {
     // See-through windows keep a clear native background, so the desktop shows behind the panels.
     if (match) void window.setBackgroundColor([parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16), settings.translucency > 0 ? 0 : 255]).catch(() => {})
   }, [theme, settings.translucency > 0])
+  // A see-through window is frosted by the system, as Windows does its own transparency: acrylic blurs the
+  // windows behind, mica tints with the wallpaper; macOS uses vibrancy. The window takes the theme's light or
+  // dark so the frost matches (and goes back to following the system once it's solid again).
+  useEffect(() => {
+    if (!isTauri()) return
+    const window = getCurrentWindow()
+    if (settings.translucency > 0 && windowBlurs()) {
+      const effects = settings.translucencyStyle === 'mica' ? [Effect.Mica, Effect.Acrylic, Effect.UnderWindowBackground] : [Effect.Acrylic, Effect.Mica, Effect.UnderWindowBackground]
+      void window.setEffects({ effects, state: EffectState.Active }).catch(() => {})
+      void window.setTheme(settings.followSystem ? null : theme.kind).catch(() => {})
+    } else {
+      void window.clearEffects().catch(() => {})
+      void window.setTheme(null).catch(() => {})
+    }
+  }, [settings.translucency > 0, settings.translucencyStyle, settings.followSystem, theme.kind])
   useEffect(() => {
     if (!isTauri()) return
     const window = getCurrentWindow()

@@ -41,7 +41,7 @@ import { HostDialog, OpenRemoteDialog, RemotePanel, blankHost } from './Remote'
 import { SearchPanel } from './Search'
 import type { SettingsSection } from './SettingsView'
 import { useSettings } from './settings'
-import mark from './still.svg?inline'
+import { StillMark } from './Mark'
 import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
@@ -128,11 +128,13 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [texBusy, setTexBusy] = useState<string[]>([])
   const [cursor, setCursor] = useState<Cursor>({ line: 1, column: 1 })
   // A single file opened on its own starts with just the editor.
-  const [sidebar, setSidebar] = useState<Side | null>(workspace.file ? null : 'explorer')
+  // Which bars are open carries over from the last project window (a single file opens without the sidebar).
+  const [bars] = useState(() => { try { return JSON.parse(localStorage.getItem('still.bars') || 'null') as { side: Side | null; drawer: boolean } | null } catch { return null } })
+  const [sidebar, setSidebar] = useState<Side | null>(workspace.file ? null : bars ? bars.side && (['explorer', 'search', 'git'].includes(bars.side) ? bars.side : 'explorer') : 'explorer')
   const [lastSide, setLastSide] = useState<Side>('explorer')
   const [sideWidth, setSideWidth] = useState(() => storedSize('still.sidebar.width', 240))
   const [drawer, setDrawer] = useState<Drawer>('output')
-  const [drawerOpen, setDrawerOpen] = useState(Boolean(workspace.sample) || remote)
+  const [drawerOpen, setDrawerOpen] = useState(bars ? bars.drawer : Boolean(workspace.sample) || remote)
   const [drawerHeight, setDrawerHeight] = useState(() => storedSize('still.drawer.height', 242))
   const [sessions, setSessions] = useState<TerminalSession[]>([])
   const [activeSession, setActiveSession] = useState('')
@@ -380,6 +382,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       localStorage.setItem('still.island.rightWidth', String(rightWidth))
     } catch { /* storage is optional */ }
   }, [rightOpen, rightView, rightWidth])
+  useEffect(() => {
+    if (workspace.file) return
+    try { localStorage.setItem('still.bars', JSON.stringify({ side: sidebar, drawer: drawerOpen })) } catch { /* storage is optional */ }
+  }, [sidebar, drawerOpen])
   useEffect(() => { if (chatOpen) setChatEverOpen(true) }, [chatOpen])
 
   // Count active minutes for today's numbers on the idle screen.
@@ -2602,8 +2608,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
-      {/* The editor makes room at once and the map slides into it; leaving, the map slides out first. */}
-      <div className={'pane-body' + (mappable && (mapped || mapLeaving) ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
+      {/* The editor makes room at once and the map slides into it; leaving, the editor fills back in at once
+          (the current line's highlight with it) and the map slides away over it. */}
+      <div className={'pane-body' + (mappable && mapped ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
         <Minimap path={tab.path} text={tab.diff?.after ?? tab.contents} viewports={viewports} pane={pane} onScroll={fraction => handles.current[pane]?.scrollTo(fraction)} />
         <button className="pane-map-close" onClick={event => { event.stopPropagation(); toggleMinimap() }} title={'Hide the minimap (' + mod + '+Shift+Y)'} aria-label="Hide the minimap"><Icon glyph={X} size={11} /></button>
       </div>}{tab ? paneContent(tab, pane) : <div className="pane-empty">
@@ -2691,7 +2698,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>
         : <>
-          <button className={'brand' + (menu?.items === mainMenuItems.current ? ' is-open' : '')} onClick={event => { void openMainMenu(event.currentTarget) }} title="Menu" aria-haspopup="menu"><img src={mark} alt="" /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></button>
+          <button className={'brand' + (menu?.items === mainMenuItems.current ? ' is-open' : '')} onClick={event => { void openMainMenu(event.currentTarget) }} title="Menu" aria-haspopup="menu"><StillMark /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></button>
           <span className="chrome-slash">/</span>
           <button className="chrome-project" onClick={event => {
             const box = event.currentTarget.getBoundingClientRect()

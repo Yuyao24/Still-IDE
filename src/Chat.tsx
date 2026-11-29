@@ -152,16 +152,17 @@ export function Chat({ settings, host, projectKey, onSettings, onClose, focusKey
   const file = host.activeFile
 
   return <div className="chat">
-    <div className="island-head chat-head">
-      <nav className="under-tabs small" aria-label="Chat mode">
+    {/* The model and New chat on one line; Ask or Agent beneath it. (The bar's X closes the assistant.) */}
+    <div className="chat-head">
+      <div className="chat-head-row">
+        <button className="chat-model" onClick={onSettings} title="Change the model in Settings → AI">{modelName}</button>
+        <button className="chat-new" onClick={() => { setTurns([]); claude.current = []; ollama.current = []; github.current = [] }} disabled={busy || !turns.length}>New chat</button>
+      </div>
+      <nav className="under-tabs small chat-modes" aria-label="Chat mode">
         <button className={mode === 'ask' ? 'is-active' : ''} aria-pressed={mode === 'ask'} onClick={() => setMode('ask')} title="Answers questions; reads files but never changes them">Ask</button>
         <button className={mode === 'agent' ? 'is-active' : ''} aria-pressed={mode === 'agent'} onClick={() => setMode('agent')} title="Can edit files and run commands, each with your approval">Agent</button>
+        <span className="chat-mode-note">{mode === 'ask' ? 'Reads, never changes' : 'Edits and runs, with your OK'}</span>
       </nav>
-      <span className="chat-head-actions">
-        <button onClick={onSettings} title="AI settings">{modelName}</button>
-        <button onClick={() => { setTurns([]); claude.current = []; ollama.current = []; github.current = [] }} disabled={busy || !turns.length}>New chat</button>
-        <button onClick={onClose} aria-label="Hide chat">Hide</button>
-      </span>
     </div>
     <div className="chat-list" ref={list} aria-live="polite">
       {!turns.length && <div className="chat-empty">

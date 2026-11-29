@@ -177,6 +177,8 @@ fn main() {
             backup::shell_integration,
             git::git_graph,
             git::git_identity,
+            git::git_signing,
+            git::git_signing_set,
             git::github_account_set,
             git::github_account_clear,
             git::git_commit_detail,

@@ -39,9 +39,14 @@ export function Overview(props: Props) {
     let target = row.scrollLeft, frame = 0
     const mark = () => setEdges({ left: row.scrollLeft > 2, right: row.scrollLeft < row.scrollWidth - row.clientWidth - 2 })
     const glide = () => {
-      const gap = target - row.scrollLeft
-      if (Math.abs(gap) < 0.6) { row.scrollLeft = target; frame = 0; mark(); return }
-      row.scrollLeft += gap * 0.2
+      const gap = target - row.scrollLeft, before = row.scrollLeft
+      if (Math.abs(gap) < 1.5) { row.scrollLeft = target; frame = 0; mark(); return }
+      // Ease, but always by at least a whole pixel: engines that keep scroll positions in whole pixels would
+      // otherwise drop the last sub-pixel steps and stop a few pixels short, the last file still under the fade.
+      const step = gap * 0.2
+      row.scrollLeft += Math.sign(step) * Math.max(1, Math.abs(step))
+      // At an end the strip can't move further (rounding can leave the target a pixel past it): stop there.
+      if (row.scrollLeft === before) { target = before; frame = 0; mark(); return }
       frame = requestAnimationFrame(glide)
     }
     const wheel = (event: WheelEvent) => {

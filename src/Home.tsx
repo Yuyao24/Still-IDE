@@ -7,7 +7,7 @@ import {
 } from './bridge'
 import { ConnectDialog, HostDialog, OpenRemoteDialog } from './Remote'
 import { useSettings } from './settings'
-import mark from './still.svg?inline'
+import { StillMark } from './Mark'
 import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
@@ -195,7 +195,7 @@ export default function Home(props: Props) {
 
   return <div className="app home-app">
     <TitleBar onError={props.notify}
-      left={<span className="brand"><img src={mark} alt="" /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></span>}
+      left={<span className="brand"><StillMark /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></span>}
       right={<>
         <IconButton glyph={theme.kind === 'dark' ? Sun : Moon} label={theme.kind === 'dark' ? 'Light theme' : 'Dark theme'} onClick={props.onToggleTheme} />
         <button className="quiet-link" onClick={() => props.onSettings()}>Settings</button>
