@@ -10,7 +10,19 @@ import { invoke } from '@tauri-apps/api/core'
 import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { desktop } from './bridge'
 
-export type Provider = 'anthropic' | 'ollama' | 'github'
+export type Provider = 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+/** Providers that need a saved key or token. */
+export type KeyedProvider = Exclude<Provider, 'ollama'>
+/** Providers that speak the OpenAI chat-completions API (with tools). */
+export type CompatibleProvider = 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string; noTools?: RegExp }> = {
+  github: { label: 'GitHub Models', base: 'https://models.github.ai/inference', keyName: 'GitHub token', placeholder: 'github_pat_…', where: 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.', models: ['openai/gpt-4.1', 'openai/gpt-4.1-mini'], fast: 'openai/gpt-4.1-mini', noTools: /deepseek|llama|codestral|phi-|mistral-small/i },
+  openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'], fast: 'gpt-4.1-mini' },
+  gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'], fast: 'gemini-2.5-flash-lite' },
+  deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-chat', 'deepseek-reasoner'], fast: 'deepseek-chat', noTools: /reasoner/i },
+  kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.moonshot.ai → API keys.', models: ['kimi-k2-turbo-preview', 'kimi-k2-0905-preview', 'moonshot-v1-32k'], fast: 'kimi-k2-turbo-preview' },
+}
+export const isCompatible = (provider: Provider): provider is CompatibleProvider => provider in compatible
 export type Mode = 'ask' | 'agent'
 export const claudeModels = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
@@ -18,7 +30,9 @@ export const claudeModels = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
 ]
 
-export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; githubModel: string; autoApproveEdits: boolean }
+export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; githubModel: string; autoApproveEdits: boolean
+  /** The chosen model for OpenAI, Gemini, DeepSeek and Kimi. */
+  compatModels?: Partial<Record<CompatibleProvider, string>> }
 
 /** What the assistant can do in the open project. The Chat island supplies it. */
 export interface AgentHost {
@@ -339,6 +353,27 @@ export async function githubModels(token: string): Promise<GithubModel[]> {
     .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
 }
 
+/** The models an OpenAI-compatible provider offers this key (GET /models). */
+export async function compatModels(provider: CompatibleProvider, key: string): Promise<string[]> {
+  if (provider === 'github') return (await githubModels(key)).map(model => model.id)
+  const response = await fetchForAi(compatible[provider].base + '/models', { headers: compatHeaders(provider, key) })
+  if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
+  if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
+  const body = await response.json() as { data?: { id: string }[] }
+  return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
+}
+const compatHeaders = (provider: CompatibleProvider, key: string) => provider === 'github' ? githubHeaders(key) : { authorization: 'Bearer ' + key, 'content-type': 'application/json' }
+async function compatError(provider: CompatibleProvider, response: Response) {
+  if (provider === 'github') return githubError(response)
+  let detail = ''
+  try { const body = await response.json() as { error?: { message?: string } } | { error?: { message?: string } }[]; detail = (Array.isArray(body) ? body[0] : body)?.error?.message ?? '' } catch { /* not JSON */ }
+  const name = compatible[provider].label
+  if (response.status === 401 || response.status === 403) return new Error(name + ' rejected the key. Check it in Settings → AI.' + (detail ? ' (' + detail + ')' : ''))
+  if (response.status === 402) return new Error(name + ': the account has no credit left.' + (detail ? ' (' + detail + ')' : ''))
+  if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + (detail ? ' (' + detail + ')' : ''))
+  return new Error(name + ' answered ' + response.status + (detail ? ': ' + detail : ''))
+}
+
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
 
 async function githubError(response: Response) {
@@ -350,20 +385,21 @@ async function githubError(response: Response) {
   return new Error('GitHub Models answered ' + response.status + (detail ? ': ' + detail : ''))
 }
 
-/** One reply from a GitHub model, with tools when the model supports them. Returns the updated conversation. */
-export async function askGithub(options: { token: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean }): Promise<ChatMessage[]> {
-  const { settings, host, events } = options
-  if (!settings.githubModel) throw new Error('Choose a GitHub model in Settings → AI.')
+/** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
+ *  when the model supports them. Returns the updated conversation. */
+export async function askCompatible(options: { provider: CompatibleProvider; key: string; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean }): Promise<ChatMessage[]> {
+  const { host, events, provider, model } = options
+  if (!model) throw new Error('Choose a ' + compatible[provider].label + ' model in Settings → AI.')
   const specs = options.tools ? toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes) : []
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: ChatMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + contextNote(host) })
   for (let round = 0; round < 16; round++) {
-    const response = await fetchForAi(githubApi + '/inference/chat/completions', {
-      method: 'POST', headers: githubHeaders(options.token), signal: options.signal,
-      body: JSON.stringify({ model: settings.githubModel, messages, stream: true, ...(tools.length ? { tools } : {}) }),
+    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
+      body: JSON.stringify({ model, messages, stream: true, ...(tools.length ? { tools } : {}) }),
     })
-    if (!response.ok || !response.body) throw await githubError(response)
+    if (!response.ok || !response.body) throw await compatError(provider, response)
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = '', content = ''
@@ -381,7 +417,7 @@ export async function askGithub(options: { token: string; settings: AiSettings; 
         if (data === '[DONE]') { finished = true; break }
         let chunk: { choices?: { delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
         try { chunk = JSON.parse(data) } catch { continue }
-        if (chunk.error) throw new Error(chunk.error.message ?? 'GitHub Models returned an error.')
+        if (chunk.error) throw new Error(chunk.error.message ?? compatible[provider].label + ' returned an error.')
         const delta = chunk.choices?.[0]?.delta
         if (!delta) continue
         if (delta.reasoning_content) events.thinking(delta.reasoning_content)
@@ -417,6 +453,10 @@ export async function askGithub(options: { token: string; settings: AiSettings; 
   }
   return messages
 }
+
+/** GitHub Models (kept for callers that still use the older name). */
+export const askGithub = (options: { token: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean }) =>
+  askCompatible({ ...options, provider: 'github', key: options.token, model: options.settings.githubModel })
 
 // ---- Inline suggestions (ghost text) -----------------------------------------------------
 
@@ -455,12 +495,13 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     return tidySuggestion(body.response ?? '', prefix, suffix)
   }
   if (!options.key) return ''
-  if (settings.provider === 'github') {
-    const response = await fetchForAi(githubApi + '/inference/chat/completions', {
-      method: 'POST', headers: githubHeaders(options.key), signal: options.signal,
-      body: JSON.stringify({ model: settings.githubModel || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
+  if (isCompatible(settings.provider)) {
+    const provider = settings.provider
+    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
+      body: JSON.stringify({ model: (provider === 'github' ? settings.githubModel : '') || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
-    if (!response.ok) throw await githubError(response)
+    if (!response.ok) throw await compatError(provider, response)
     const body = await response.json() as { choices?: { message?: { content?: string } }[] }
     return tidySuggestion(body.choices?.[0]?.message?.content ?? '', prefix, suffix)
   }
@@ -482,11 +523,11 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
 
 // ---- Keys ----------------------------------------------------------------------------
 
-/** Saved keys: the Anthropic API key and the GitHub token, in the system keychain. */
+/** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. */
 export const keys = {
-  status: async (provider: 'anthropic' | 'github' = 'anthropic') => desktop ? invoke<boolean>('ai_key_status', { provider }) : Boolean(sessionStorage.getItem('still.' + provider + '-key')),
-  get: async (provider: 'anthropic' | 'github' = 'anthropic') => desktop ? invoke<string | null>('ai_key_get', { provider }) : sessionStorage.getItem('still.' + provider + '-key'),
-  set: async (key: string | null, provider: 'anthropic' | 'github' = 'anthropic') => {
+  status: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<boolean>('ai_key_status', { provider }) : Boolean(sessionStorage.getItem('still.' + provider + '-key')),
+  get: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<string | null>('ai_key_get', { provider }) : sessionStorage.getItem('still.' + provider + '-key'),
+  set: async (key: string | null, provider: KeyedProvider = 'anthropic') => {
     if (desktop) await invoke('ai_key_set', { provider, key })
     else if (key) sessionStorage.setItem('still.' + provider + '-key', key); else sessionStorage.removeItem('still.' + provider + '-key')
   },

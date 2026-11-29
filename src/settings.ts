@@ -33,7 +33,9 @@ export interface Settings {
   journal: boolean
   autocomplete: boolean
   autoUpdate: boolean
-  aiProvider: 'anthropic' | 'ollama' | 'github'
+  aiProvider: 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+  /** The chosen chat model for OpenAI, Gemini, DeepSeek and Kimi. */
+  compatModels: Partial<Record<'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github', string>>
   aiModel: string
   aiEffort: 'low' | 'medium' | 'high'
   ollamaUrl: string
@@ -41,9 +43,13 @@ export interface Settings {
   aiAutoApprove: boolean
   githubModel: string
   aiComplete: boolean
-  aiCompleteProvider: 'anthropic' | 'ollama' | 'github'
+  aiCompleteProvider: 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
   aiCompleteModel: string
+  /** Legacy: one syntax palette for both kinds. */
   syntaxTheme: string
+  /** The code colours for dark and for light themes ('' = the editor theme's own). */
+  syntaxDark: string
+  syntaxLight: string
   cursorStyle: 'line' | 'block' | 'underline'
   cursorBlink: boolean
   occurrences: boolean
@@ -59,6 +65,8 @@ export interface Settings {
   reduceMotion: boolean
   autoHideTopBar: boolean
   settingsVersion: number
+  /** Shown on Home: “Good morning, Name.” (empty: no name). */
+  userName: string
   newProjectReadme: boolean
   newProjectRequirements: boolean
   openOnStart: 'last' | 'readme'
@@ -151,6 +159,7 @@ export const defaults: Settings = {
   autocomplete: true,
   autoUpdate: true,
   aiProvider: 'anthropic',
+  compatModels: {},
   aiModel: 'claude-opus-5-5',
   aiEffort: 'medium',
   ollamaUrl: 'http://localhost:11434',
@@ -161,6 +170,8 @@ export const defaults: Settings = {
   aiCompleteProvider: 'anthropic',
   aiCompleteModel: 'claude-opus-5-5',
   syntaxTheme: '',
+  syntaxDark: '',
+  syntaxLight: '',
   cursorStyle: 'line',
   cursorBlink: true,
   occurrences: true,
@@ -175,13 +186,14 @@ export const defaults: Settings = {
   finalNewline: false,
   reduceMotion: false,
   autoHideTopBar: false,
-  settingsVersion: 2,
+  settingsVersion: 3,
+  userName: '',
   newProjectReadme: true,
   newProjectRequirements: true,
   openOnStart: 'last',
   formatOnSave: false,
   minimap: false,
-  lineGuide: 0,
+  lineGuide: -1,
   javaFormatStyle: 'google',
   pythonLineLength: 88,
   pythonIndent: 4,
@@ -242,7 +254,10 @@ function merge(value: unknown): Settings {
   const merged = { ...defaults, ...stored }
   // Version 2: word suggestions became smart and on by default; AI completion is its own setting.
   if (!stored.settingsVersion || stored.settingsVersion < 2) { merged.autocomplete = true; merged.settingsVersion = 2 }
+  // Version 3: the line guide is on by default (at the formatter's line length).
+  if (merged.settingsVersion < 3) { if (!merged.lineGuide) merged.lineGuide = -1; merged.settingsVersion = 3 }
   if (!Array.isArray(merged.customThemes)) merged.customThemes = []
+  if (!merged.compatModels || typeof merged.compatModels !== 'object') merged.compatModels = {}
   if (!Array.isArray(merged.spellWords)) merged.spellWords = []
   return merged
 }
@@ -282,9 +297,17 @@ export function activeTheme(settings: Settings, systemDark: boolean): Theme {
 
 /** The theme whose code colours are used, when it isn't the editor theme itself. Only themes of the same kind (light or dark) apply. */
 export function syntaxThemeFor(settings: Settings, theme: Theme): Theme | null {
-  if (!settings.syntaxTheme || settings.syntaxTheme === theme.id) return null
-  const found = [...presets, ...settings.customThemes].find(item => item.id === settings.syntaxTheme)
+  const id = syntaxIdFor(settings, theme.kind)
+  if (!id || id === theme.id) return null
+  const found = [...presets, ...settings.customThemes].find(item => item.id === id)
   return found && found.kind === theme.kind ? found : null
+}
+/** The chosen code-colour theme for dark or light ('' = follow the editor theme). */
+export function syntaxIdFor(settings: Settings, kind: 'dark' | 'light'): string {
+  const own = kind === 'dark' ? settings.syntaxDark : settings.syntaxLight
+  if (own) return own
+  const legacy = settings.syntaxTheme && [...presets, ...settings.customThemes].find(item => item.id === settings.syntaxTheme)
+  return legacy && legacy.kind === kind ? legacy.id : ''
 }
 
 export function applySettings(settings: Settings, systemDark: boolean) {

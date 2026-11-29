@@ -143,7 +143,15 @@ export default function App() {
     const target = theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme
     const fallback = theme.kind === 'dark' ? 'still-light' : 'still-dark'
     const chosen = findTheme(target, settings.customThemes)
-    update({ followSystem: false, theme: chosen.kind !== theme.kind ? chosen.id : fallback })
+    const apply = () => update({ followSystem: false, theme: chosen.kind !== theme.kind ? chosen.id : fallback })
+    // Light ⇄ dark fades instead of snapping: a cross-fade where the web view can do one, else the colours ease over.
+    const root = document.documentElement
+    if (root.classList.contains('reduce-motion')) { apply(); return }
+    const view = (document as Document & { startViewTransition?: (callback: () => Promise<void>) => unknown }).startViewTransition
+    if (view) { view.call(document, () => new Promise<void>(resolve => { apply(); setTimeout(resolve, 60) })); return }
+    root.classList.add('theme-fading')
+    apply()
+    setTimeout(() => root.classList.remove('theme-fading'), 480)
   }, [theme, settings, update])
 
   const openRemote = useCallback(async (host: SshHost, path: string) => {

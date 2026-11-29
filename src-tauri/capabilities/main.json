@@ -35,6 +35,18 @@
           "url": "https://models.github.ai/*"
         },
         {
+          "url": "https://api.openai.com/*"
+        },
+        {
+          "url": "https://generativelanguage.googleapis.com/*"
+        },
+        {
+          "url": "https://api.deepseek.com/*"
+        },
+        {
+          "url": "https://api.moonshot.ai/*"
+        },
+        {
           "url": "http://localhost:*/*"
         },
         {

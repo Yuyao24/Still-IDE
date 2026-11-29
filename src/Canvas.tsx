@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useExitAnimation } from './ui'
 import { type Graph, type GraphNode, layout } from './graph'
 import { highlightToHtml } from './Editor'
 
@@ -139,6 +140,8 @@ function dotGrid(camera: { x: number; y: number; k: number }) {
 export function CanvasView({ graph, error, root, project, active, changed, onOpen, onClose }: ViewProps) {
   const [scope, setScope] = useState<Scope>('all')
   const [saved, setSaved] = useState(() => load(root))
+  const exitRoot = useRef<HTMLDivElement>(null)
+  useExitAnimation(exitRoot)
   // One camera drives everything (cards, links, the dot grid and the minimap), so they always move together.
   const [camera, setCameraNow] = useState<Camera>({ x: 0, y: 0, k: .8 })
   const [selected, setSelected] = useState<string | null>(active ?? null)
@@ -305,7 +308,7 @@ export function CanvasView({ graph, error, root, project, active, changed, onOpe
   } : null
   const mapScale = mapBounds ? Math.min(176 / (mapBounds.maxX - mapBounds.minX), 108 / (mapBounds.maxY - mapBounds.minY)) : 1
 
-  return <div className="graph-view canvas-view" role="dialog" aria-label="Project canvas">
+  return <div ref={exitRoot} className="graph-view canvas-view" role="dialog" aria-label="Project canvas">
     <header className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>Canvas</span>
       <nav className="under-tabs" aria-label="What the canvas shows">

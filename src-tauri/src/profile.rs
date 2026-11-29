@@ -98,7 +98,7 @@ finally:
     snapshot = tracemalloc.take_snapshot()
     current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    snapshot = snapshot.filter_traces([tracemalloc.Filter(False, tracemalloc.__file__), tracemalloc.Filter(False, '<frozen *>'), tracemalloc.Filter(False, runpy.__file__)])
+    snapshot = snapshot.filter_traces([tracemalloc.Filter(False, tracemalloc.__file__), tracemalloc.Filter(False, '<frozen *>'), tracemalloc.Filter(False, '<string>'), tracemalloc.Filter(False, '<*>'), tracemalloc.Filter(False, runpy.__file__)])
     top = []
     stats = snapshot.statistics('lineno')
     # The project's own lines first, then the rest.

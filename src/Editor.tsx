@@ -159,7 +159,7 @@ const look = EditorView.theme({
   '.cm-sticky-line': { position: 'relative', zIndex: '1', display: 'flex', alignItems: 'center', cursor: 'pointer', whiteSpace: 'pre', overflow: 'hidden', background: 'var(--editor-solid, var(--editor))' },
   '.cm-sticky-line:last-child': { zIndex: '0' },
   '.cm-rulers': { position: 'absolute', top: '0', left: '0', width: '0', pointerEvents: 'none', zIndex: '0' },
-  '.cm-ruler': { position: 'absolute', top: '0', bottom: '0', width: '0', borderLeft: '1px solid color-mix(in srgb, var(--ink) 9%, transparent)' },
+  '.cm-ruler': { position: 'absolute', top: '0', bottom: '0', width: '0', borderLeft: '1px solid color-mix(in srgb, var(--ink) 13%, transparent)' },
   '.cm-sticky-line:hover': { background: 'var(--hover)' },
   '.cm-sticky-number': { flex: 'none', boxSizing: 'border-box', width: 'var(--sticky-left)', paddingRight: '26px', textAlign: 'right', color: 'var(--muted)', fontSize: '0.86em' },
   '.cm-sticky-code': { paddingLeft: '14px', overflow: 'hidden', textOverflow: 'ellipsis' },

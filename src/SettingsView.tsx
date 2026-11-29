@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Check, Code2, Copy, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft } from 'lucide-react'
@@ -5,12 +6,12 @@ import { type AppPaths, type PlanItem, type ShellOption, type SshOverview, deskt
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
-import { editorFonts, useSettings } from './settings'
+import { editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
-import { type GithubModel, claudeModels, githubFallbackModels, githubModels, keys, ollamaModels } from './ai'
+import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, fetchForAi, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
-import { Icon, IconButton, Segmented, Toggle } from './ui'
+import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -31,6 +32,8 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
 }) {
   const [query, setQuery] = useState('')
   const body = useRef<HTMLDivElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
+  useExitAnimation(backdrop)
   const [matches, setMatches] = useState<number | null>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -66,7 +69,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
     setMatches(count)
   })
   const shown = term ? sections : sections.filter(item => item.id === section)
-  return <div className="modal-backdrop settings-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className="modal-backdrop settings-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section className="settings" role="dialog" aria-modal="true" aria-label="Settings" onKeyDown={event => {
       if (event.key === 'Escape' && !(event.target instanceof HTMLInputElement && event.target.type === 'color')) {
         event.stopPropagation()
@@ -92,7 +95,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
             {item.id === 'formatting' && <FormattingSettings />}
             {item.id === 'ai' && <AiSettingsView />}
             {item.id === 'terminal' && <TerminalSettings />}
-            {item.id === 'projects' && <><ProjectSettings notify={notify} /><LaunchSettings notify={notify} /></>}
+            {item.id === 'projects' && <><ProjectSettings notify={notify} /><GithubAccount /><LaunchSettings notify={notify} /></>}
             {item.id === 'remote' && <ServerSettings notify={notify} />}
             {item.id === 'shortcuts' && <><KeySettings /><Shortcuts /></>}
             {item.id === 'about' && <About notify={notify} />}
@@ -179,13 +182,20 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
   const [importing, setImporting] = useState(false)
   const [importText, setImportText] = useState('')
   const all = [...presets, ...settings.customThemes]
+  // A new theme keeps the code colours you had: the previous theme of that kind is pinned as the
+  // syntax palette unless one was already chosen ("Match …" under Syntax colours follows the theme again).
   const chooseTheme = (id: string) => {
     const picked = all.find(item => item.id === id)
     if (!picked) return
-    if (settings.followSystem) update(picked.kind === 'dark' ? { darkTheme: id } : { lightTheme: id })
-    else update({ theme: id })
+    const previous = settings.followSystem ? (picked.kind === 'dark' ? settings.darkTheme : settings.lightTheme) : theme.kind === picked.kind ? theme.id : ''
+    const key = picked.kind === 'dark' ? 'syntaxDark' as const : 'syntaxLight' as const
+    const pin = !syntaxIdFor(settings, picked.kind) && previous && previous !== id ? { [key]: previous } : {}
+    if (settings.followSystem) update({ ...(picked.kind === 'dark' ? { darkTheme: id } : { lightTheme: id }), ...pin })
+    else update({ theme: id, ...pin })
   }
   const activeId = theme.id
+  const syntaxId = syntaxIdFor(settings, theme.kind)
+  const syntaxKey = theme.kind === 'dark' ? 'syntaxDark' as const : 'syntaxLight' as const
 
   function editColor(key: keyof ThemeColors, value: string) {
     if (theme.custom) {
@@ -223,6 +233,11 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
 
   return <>
     <section className="settings-group">
+      <h3>You</h3>
+      <div className="setting-row"><span className="setting-text"><span>Your name</span><small>Home greets you with it: “Good morning, Ada.” Leave it empty for no name.</small></span>
+        <input className="field" style={{ width: 200 }} value={settings.userName} onChange={event => update({ userName: event.target.value.slice(0, 40) })} placeholder="Optional" aria-label="Your name" spellCheck={false} /></div>
+    </section>
+    <section className="settings-group">
       <div className="settings-group-head"><h3>Theme</h3>
         <div className="flex gap-1">
           <button className="text-btn" onClick={() => setImporting(value => !value)}><Icon glyph={Import} size={13} />Import</button>
@@ -253,8 +268,8 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       <div className="settings-group-head"><h3>Syntax colours</h3></div>
       <p className="help mb-3">Colour the code with another theme's palette while keeping {theme.name} for everything else. Only {theme.kind} palettes are offered, so code stays readable.</p>
       <div className="theme-grid syntax-grid">
-        <SyntaxSwatch label={'Match ' + theme.name} theme={theme} active={!settings.syntaxTheme || settings.syntaxTheme === theme.id || !all.some(item => item.id === settings.syntaxTheme && item.kind === theme.kind)} onClick={() => update({ syntaxTheme: '' })} />
-        {all.filter(item => item.kind === theme.kind && item.id !== theme.id).map(item => <SyntaxSwatch key={item.id} label={item.name} theme={item} background={resolved.editor} active={settings.syntaxTheme === item.id} onClick={() => update({ syntaxTheme: item.id })} />)}
+        <SyntaxSwatch label={'Match ' + theme.name} theme={theme} active={!syntaxId || syntaxId === theme.id || !all.some(item => item.id === syntaxId && item.kind === theme.kind)} onClick={() => update({ [syntaxKey]: '', syntaxTheme: '' })} />
+        {all.filter(item => item.kind === theme.kind && item.id !== theme.id).map(item => <SyntaxSwatch key={item.id} label={item.name} theme={item} background={resolved.editor} active={syntaxId === item.id} onClick={() => update({ [syntaxKey]: item.id, syntaxTheme: '' })} />)}
       </div>
     </section>
 
@@ -739,8 +754,10 @@ function AiSettingsView() {
   return <>
     <section className="settings-group">
       <h3>Assistant</h3>
-      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude runs on Anthropic's servers with your API key. GitHub Models gives your GitHub account access to GPT, Llama, DeepSeek, Mistral and others. Ollama runs a model on this computer.</small></span>
-        <Segmented label="Provider" value={settings.aiProvider} onChange={value => update({ aiProvider: value })} options={[{ value: 'anthropic', label: 'Claude' }, { value: 'github', label: 'GitHub' }, { value: 'ollama', label: 'Ollama' }]} /></div>
+      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude, OpenAI, Gemini, DeepSeek and Kimi run on their makers' servers with your API key. GitHub Models gives your GitHub account access to GPT, Llama, DeepSeek and others. Ollama runs a model on this computer.</small></span>
+        <select className="field" style={{ width: 200 }} aria-label="Provider" value={settings.aiProvider} onChange={event => update({ aiProvider: event.target.value as typeof settings.aiProvider })}>
+          {providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+        </select></div>
       <Toggle label="Apply the agent's file edits without asking" description="Off: every edit shows a diff to approve. Commands always ask first." checked={settings.aiAutoApprove} onChange={value => update({ aiAutoApprove: value })} />
     </section>
     {settings.aiProvider === 'anthropic' && <section className="settings-group">
@@ -763,6 +780,7 @@ function AiSettingsView() {
       <p className="help">Requests go straight from Still to Anthropic with your key and are billed to your account. The key is kept in your system's keychain, not in Still's settings file.</p>
     </section>}
     {settings.aiProvider === 'github' && <GithubSettings />}
+    {isCompatible(settings.aiProvider) && settings.aiProvider !== 'github' && <CompatibleSettings key={settings.aiProvider} provider={settings.aiProvider} />}
     <InlineSuggestionSettings ollama={models} />
     {settings.aiProvider === 'ollama' && <section className="settings-group">
       <h3>Ollama</h3>
@@ -807,23 +825,120 @@ function GithubSettings() {
   </section>
 }
 
+const providerChoices = [{ value: 'anthropic', label: 'Claude (Anthropic)' }, { value: 'openai', label: 'OpenAI' }, { value: 'gemini', label: 'Gemini (Google)' }, { value: 'deepseek', label: 'DeepSeek' },
+  { value: 'kimi', label: 'Kimi (Moonshot)' }, { value: 'github', label: 'GitHub Models' }, { value: 'ollama', label: 'Ollama (this computer)' }] as const
+
+/** A key and a model for OpenAI, Gemini, DeepSeek or Kimi (all speak the same chat API). */
+function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider, 'github'> }) {
+  const { settings, update } = useSettings()
+  const info = compatible[provider]
+  const [hasKey, setHasKey] = useState<boolean | null>(null)
+  const [draft, setDraft] = useState('')
+  const [message, setMessage] = useState('')
+  const [models, setModels] = useState<string[]>(info.models)
+  const model = settings.compatModels[provider] || info.models[0]
+  const load = () => { void keys.get(provider).then(key => key ? compatModels(provider, key).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
+  useEffect(() => { void keys.status(provider).then(value => { setHasKey(value); if (value) load() }).catch(() => setHasKey(false)) }, [provider])
+  return <section className="settings-group">
+    <h3>{info.label}</h3>
+    <form className="form-grid" onSubmit={event => {
+      event.preventDefault()
+      void keys.set(draft.trim(), provider).then(() => { setDraft(''); setHasKey(true); setMessage('Saved in the system keychain.'); load() }).catch(error => setMessage(String(error)))
+    }}>
+      <label>{info.keyName}<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
+      <div className="flex items-center gap-2">
+        <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
+        {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null, provider).then(() => { setHasKey(false); setMessage('Key removed.') }) }}>Remove key</button>}
+        <span className="help">{message || (hasKey ? 'A key is saved.' : 'Create one at ' + info.where)}</span>
+      </div>
+    </form>
+    <div className="setting-row"><span className="setting-text"><span>Model</span><small>{hasKey ? 'The models this key can use.' : 'Save a key to see every model it can use.'}</small></span>
+      <select className="field" style={{ width: 240 }} value={model} onChange={event => update({ compatModels: { ...settings.compatModels, [provider]: event.target.value } })}>
+        {!models.includes(model) && <option value={model}>{model}</option>}
+        {models.map(item => <option key={item} value={item}>{item}</option>)}
+      </select></div>
+    <p className="help">Requests go straight from Still to {info.label} with your key and are billed to your account. The key is kept in your system's keychain, not in Still's settings file.</p>
+  </section>
+}
+
 function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   const { settings, update } = useSettings()
   const provider = settings.aiCompleteProvider
   const choices = provider === 'anthropic' ? claudeModels.map(model => ({ id: model.id, label: model.label + (model.id.includes('haiku') ? ' (fastest)' : '') }))
     : provider === 'github' ? githubFallbackModels.map(model => ({ id: model.id, label: model.name + ' · ' + model.publisher }))
+    : isCompatible(provider) ? compatible[provider].models.map(name => ({ id: name, label: name }))
     : (ollama ?? []).map(name => ({ id: name, label: name }))
   return <section className="settings-group">
     <h3>Inline suggestions</h3>
     <Toggle label="Suggest code as you type (AI)" description="Grey text appears after the caret, from a whole line to a whole function. Tab accepts it, Esc dismisses it. Word suggestions work without this." checked={settings.aiComplete} onChange={value => update({ aiComplete: value })} />
     <div className="setting-row"><span className="setting-text"><span>Suggestions come from</span><small>Uses the key or token saved above. Ollama works offline; coding models such as qwen2.5-coder fill in the middle of code best.</small></span>
-      <Segmented label="Suggestion provider" value={provider} onChange={value => update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-opus-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : (ollama?.[0] ?? '') })}
-        options={[{ value: 'anthropic', label: 'Claude' }, { value: 'github', label: 'GitHub' }, { value: 'ollama', label: 'Ollama' }]} /></div>
+      <select className="field" style={{ width: 200 }} aria-label="Suggestion provider" value={provider} onChange={event => {
+        const value = event.target.value as typeof provider
+        update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
+      }}>{providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></div>
     <div className="setting-row"><span className="setting-text"><span>Suggestion model</span><small>Smaller models answer faster, which matters more here than in chat.</small></span>
       <select className="field" style={{ width: 240 }} value={settings.aiCompleteModel} onChange={event => update({ aiCompleteModel: event.target.value })}>
         {!choices.some(choice => choice.id === settings.aiCompleteModel) && <option value={settings.aiCompleteModel}>{settings.aiCompleteModel || 'Choose a model'}</option>}
         {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
       </select></div>
+  </section>
+}
+
+/** Signs git in to a GitHub account: commits carry that name and email, and pushes use the token. */
+function GithubAccount() {
+  const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
+  const [draft, setDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
+  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
+  useEffect(refresh, [])
+  async function signIn() {
+    const token = draft.trim()
+    if (!token) return
+    setBusy(true); setMessage('')
+    try {
+      const headers = { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' }
+      const response = await fetchForAi('https://api.github.com/user', { headers })
+      if (response.status === 401) throw new Error('GitHub rejected that token.')
+      if (!response.ok) throw new Error('GitHub answered ' + response.status + '.')
+      const user = await response.json() as { login: string; id: number; name: string | null; email: string | null }
+      // The address commits are made with: the account's public email, else its private GitHub noreply address.
+      let email = user.email ?? ''
+      if (!email) {
+        const emails = await fetchForAi('https://api.github.com/user/emails', { headers }).then(r => r.ok ? r.json() as Promise<{ email: string; primary: boolean; verified: boolean; visibility: string | null }[]> : []).catch(() => [])
+        email = emails.find(item => item.primary && item.verified && item.visibility !== 'private')?.email ?? ''
+      }
+      if (!email) email = user.id + '+' + user.login + '@users.noreply.github.com'
+      const name = user.name || user.login
+      await invoke('github_account_set', { login: user.login, name, email, token })
+      const signed = { login: user.login, name, email }
+      setAccount(signed)
+      try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
+      setDraft(''); setMessage('Signed in. New commits are made as ' + name + ' <' + email + '>, and pushes to GitHub use this token.')
+      refresh()
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) } finally { setBusy(false) }
+  }
+  async function signOut() {
+    setBusy(true)
+    try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
+    catch (error) { setMessage(String(error)) } finally { setBusy(false) }
+  }
+  return <section className="settings-group">
+    <h3>GitHub account</h3>
+    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub and pushes don't ask for a password.
+      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
+    {account ? <div className="setting-row">
+      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
+      <button className="text-btn" disabled={busy} onClick={() => { void signOut() }}>Sign out</button>
+    </div> : <form className="form-grid" onSubmit={event => { event.preventDefault(); void signIn() }}>
+      <label>Personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
+      <div className="flex items-center gap-2">
+        <button className="text-btn primary" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        <span className="help">{desktop ? 'github.com → Settings → Developer settings → Fine-grained tokens: give it “Contents: read and write” on the repositories you push to.' : 'Available in the Still desktop app.'}</span>
+      </div>
+    </form>}
+    {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }
 
@@ -845,6 +960,8 @@ function UpdateCheck() {
   </div>
 }
 
+const repository = 'https://github.com/Yuyao24/still-ide'
+
 function About({ notify }: { notify: (message: unknown) => void }) {
   const [paths, setPaths] = useState<AppPaths | null>(null)
   const [plan, setPlan] = useState<PlanItem[] | null>(null)
@@ -864,6 +981,11 @@ function About({ notify }: { notify: (message: unknown) => void }) {
     <section className="settings-group">
       <h3>Still {paths?.version ?? ''}</h3>
       <p className="help">A keyboard-centric editor for Python, Java and more, built with Tauri, Rust and React.</p>
+      <p className="help mt-2"><a className="about-link" href={repository} onClick={event => {
+        event.preventDefault()
+        if (desktop) void invoke('open_external', { url: repository }).catch(notify)
+        else window.open(repository, '_blank', 'noopener')
+      }}>Still on GitHub ↗</a> · source code, releases and issues</p>
       {desktop && <UpdateCheck />}
       {paths && <>
         <p className="settings-caption mt-4">Still keeps its own data here</p>

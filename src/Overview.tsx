@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { overlayOpen } from './ui'
 
 export interface OverviewCard { key: string; title: string; note?: string; wide?: boolean; hidden?: boolean; current?: boolean; full?: boolean; fullLabel?: string; body: ReactNode; code?: string; kind?: 'file' | 'tool' }
 export interface OverviewSpace { id: string; label: string; kind: 'home' | 'project' | 'server'; current?: boolean; preview?: string[] }
@@ -18,11 +19,29 @@ interface Props {
   onLayout: (id: string) => void
   onSaveLayout: () => void
   onClose: () => void
+  /** Plays the closing animation (the parent unmounts the overview when it's done). */
+  closing?: boolean
 }
 
-/** Everything in the workspace at once, like a desk seen from above. */
+/** Everything in the workspace at once, like a desk seen from above: the open files in a row (the one
+ *  you're in largest, the rest scrolling sideways), and the tools in a row beneath. */
 export function Overview(props: Props) {
   const grid = useRef<HTMLDivElement>(null)
+  const strip = useRef<HTMLDivElement>(null)
+  const files = props.cards.filter(card => card.kind !== 'tool')
+  const tools = props.cards.filter(card => card.kind === 'tool')
+  // The file row scrolls sideways with an ordinary (vertical) wheel too.
+  useEffect(() => {
+    const row = strip.current
+    if (!row) return
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) || row.scrollWidth <= row.clientWidth) return
+      event.preventDefault()
+      row.scrollLeft += event.deltaY
+    }
+    row.addEventListener('wheel', wheel, { passive: false })
+    return () => row.removeEventListener('wheel', wheel)
+  }, [])
   // Choosing a window: it grows toward the screen while the rest fades, then the view switches.
   const [chosen, setChosen] = useState<string | null>(null)
   const choose = (key: string, action: (key: string) => void) => {
@@ -36,7 +55,7 @@ export function Overview(props: Props) {
   }, [])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (document.querySelector('.modal-backdrop, .menu')) return
+      if (overlayOpen('.modal-backdrop, .menu')) return
       if (event.key === 'Escape' || ((event.ctrlKey || event.metaKey) && event.key === 'ArrowDown')) { event.preventDefault(); event.stopPropagation(); props.onClose() }
     }
     addEventListener('keydown', key, true)
@@ -65,7 +84,20 @@ export function Overview(props: Props) {
     best?.focus()
   }
 
-  return <div className={'overview' + (chosen ? ' is-leaving' : '')} role="dialog" aria-label="Overview">
+  function slot(card: OverviewCard, index: number) {
+    return <div key={card.key} className={'ov-slot' + (card.wide ? ' wide' : '') + (chosen === card.key ? ' is-chosen' : chosen ? ' is-fading' : '')} style={{ animationDelay: 30 + Math.min(index, 10) * 24 + 'ms' }}>
+      <button className={'ov-card ov-window' + (card.kind === 'file' ? ' is-file' : ' is-tool') + (card.hidden ? ' is-hidden' : '') + (card.current ? ' is-current' : '')}
+        onClick={() => choose(card.key, props.onJump)} onKeyDown={event => move(event, card.key)}
+        aria-label={card.title + (card.hidden ? ', hidden' : '') + '. Enter to open, F to fill the window.'}>
+        <span className="ov-card-head"><b>{card.title}</b><span>{card.hidden ? 'hidden' : card.note}</span></span>
+        <span className="ov-card-body">{card.code !== undefined ? <pre dangerouslySetInnerHTML={{ __html: card.code }} /> : card.body}</span>
+      </button>
+      <span className="ov-label">{card.title}</span>
+      {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>{card.fullLabel ?? 'Fullscreen'}</button>}
+    </div>
+  }
+
+  return <div className={'overview' + (chosen ? ' is-leaving' : '') + (props.closing ? ' is-closing' : '')} role="dialog" aria-label="Overview">
     <nav className="ov-spaces" aria-label="Workspaces">
       {props.spaces.map((space, index) => <button key={space.id} className={'ov-space' + (space.current ? ' is-current' : '')} style={{ animationDelay: index * 20 + 'ms' }}
         aria-current={space.current ? 'page' : undefined} onClick={() => space.current ? props.onClose() : props.onSpace(space.id)}>
@@ -84,17 +116,15 @@ export function Overview(props: Props) {
       <span>Click a window to open it · F fills the screen · Delete hides or shows · Esc returns</span>
     </div>
 
-    <div className="ov-grid ov-windows" ref={grid}>
-      {props.cards.map((card, index) => <div key={card.key} className={'ov-slot' + (card.wide ? ' wide' : '') + (chosen === card.key ? ' is-chosen' : chosen ? ' is-fading' : '')} style={{ animationDelay: 30 + index * 26 + 'ms' }}>
-        <button className={'ov-card ov-window' + (card.kind === 'file' ? ' is-file' : ' is-tool') + (card.hidden ? ' is-hidden' : '') + (card.current ? ' is-current' : '')}
-          onClick={() => choose(card.key, props.onJump)} onKeyDown={event => move(event, card.key)}
-          aria-label={card.title + (card.hidden ? ', hidden' : '') + '. Enter to open, F to fill the window.'}>
-          <span className="ov-card-head"><b>{card.title}</b><span>{card.hidden ? 'hidden' : card.note}</span></span>
-          <span className="ov-card-body">{card.code !== undefined ? <pre dangerouslySetInnerHTML={{ __html: card.code }} /> : card.body}</span>
-        </button>
-        <span className="ov-label">{card.title}</span>
-        {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>{card.fullLabel ?? 'Fullscreen'}</button>}
-      </div>)}
+    <div className="ov-rows" ref={grid}>
+      <section className="ov-row ov-row-files" aria-label="Open files">
+        <span className="ov-row-label">Open files</span>
+        <div className="ov-strip" ref={strip}>{files.map((card, index) => slot(card, index))}</div>
+      </section>
+      <section className="ov-row ov-row-tools" aria-label="Tools">
+        <span className="ov-row-label">Tools</span>
+        <div className="ov-tools">{tools.map((card, index) => slot(card, files.length + index))}</div>
+      </section>
     </div>
 
     <nav className="ov-layouts" aria-label="Layouts">

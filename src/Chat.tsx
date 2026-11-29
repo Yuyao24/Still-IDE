@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, askClaude, askGithub, askOllama, explain, githubFallbackModels, keys } from './ai'
+import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, askClaude, askCompatible, askOllama, compatible, explain, githubFallbackModels, isCompatible, keys } from './ai'
 import { renderMarkdown } from './Preview'
 import { mod } from './bridge'
 
@@ -79,11 +79,14 @@ export function Chat({ settings, host, projectKey, onSettings, onClose, focusKey
   const list = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
 
-  const keyed = settings.provider === 'anthropic' || settings.provider === 'github'
-  useEffect(() => { if (settings.provider === 'ollama') { setHasKey(true); return } void keys.status(settings.provider).then(setHasKey).catch(() => setHasKey(false)) }, [settings.provider, focusKey])
+  const keyed = settings.provider !== 'ollama'
+  useEffect(() => { const provider = settings.provider; if (provider === 'ollama') { setHasKey(true); return } void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) }, [settings.provider, focusKey])
+  // The model for an OpenAI-compatible provider: its saved choice, or its first suggestion.
+  const compatModel = isCompatible(settings.provider) ? (settings.provider === 'github' ? settings.githubModel : settings.compatModels?.[settings.provider] || compatible[settings.provider].models[0]) : ''
   useEffect(() => { try { localStorage.setItem('still.chat.mode', mode) } catch { /* ignore */ } }, [mode])
   useEffect(() => { box.current?.focus() }, [focusKey])
   useEffect(() => { setTurns([]); claude.current = []; ollama.current = []; github.current = [] }, [projectKey])
+  useEffect(() => { github.current = [] }, [settings.provider])
   useEffect(() => { const node = list.current; if (node && node.scrollHeight - node.scrollTop - node.clientHeight < 160) node.scrollTop = node.scrollHeight }, [turns])
 
   const update = (id: string, change: (turn: Turn) => Turn) => setTurns(previous => previous.map(turn => turn.id === id ? change(turn) : turn))
@@ -120,11 +123,13 @@ export function Chat({ settings, host, projectKey, onSettings, onClose, focusKey
         const apiKey = await keys.get()
         if (!apiKey) throw new Error('Add your Anthropic API key in Settings → AI.')
         claude.current = await askClaude({ apiKey, settings, mode, history: claude.current, prompt, host: agentHost, events, signal: controller.signal })
-      } else if (settings.provider === 'github') {
-        const token = await keys.get('github')
-        if (!token) throw new Error('Add a GitHub token in Settings → AI.')
-        const tools = !githubFallbackModels.some(model => model.id === settings.githubModel && !model.tools) && !/deepseek|llama|codestral|phi-|mistral-small/i.test(settings.githubModel)
-        github.current = await askGithub({ token, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools })
+      } else if (isCompatible(settings.provider)) {
+        const provider = settings.provider
+        const key = await keys.get(provider)
+        if (!key) throw new Error('Add a ' + compatible[provider].keyName + ' in Settings → AI.')
+        const noTools = compatible[provider].noTools
+        const tools = !(provider === 'github' && githubFallbackModels.some(model => model.id === compatModel && !model.tools)) && !(noTools && noTools.test(compatModel))
+        github.current = await askCompatible({ provider, key, model: compatModel, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools })
       } else {
         ollama.current = await askOllama({ settings, mode, history: ollama.current, prompt, host: agentHost, events, signal: controller.signal })
       }
@@ -143,7 +148,7 @@ export function Chat({ settings, host, projectKey, onSettings, onClose, focusKey
   }
 
   const modelName = settings.provider === 'anthropic' ? settings.model.replace('claude-', '').replace(/-(\d)-(\d)$/, ' $1.$2').replace(/^./, c => c.toUpperCase())
-    : settings.provider === 'github' ? (settings.githubModel.split('/').at(-1) || 'GitHub Models') : settings.ollamaModel || 'Ollama'
+    : isCompatible(settings.provider) ? (compatModel.split('/').at(-1) || compatible[settings.provider].label) : settings.ollamaModel || 'Ollama'
   const file = host.activeFile
 
   return <div className="chat">
@@ -161,7 +166,7 @@ export function Chat({ settings, host, projectKey, onSettings, onClose, focusKey
     <div className="chat-list" ref={list} aria-live="polite">
       {!turns.length && <div className="chat-empty">
         {keyed && hasKey === false ? <>
-          <p>{settings.provider === 'github' ? 'Connect GitHub Models with a GitHub token to chat with GPT, Llama, DeepSeek and more about this project.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
+          <p>{settings.provider === 'github' ? 'Connect GitHub Models with a GitHub token to chat with GPT, Llama, DeepSeek and more about this project.' : isCompatible(settings.provider) ? 'Connect ' + compatible[settings.provider].label + ' with your API key to chat about this project and let the agent make changes.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
           <button className="text-btn primary" onClick={onSettings}>{settings.provider === 'github' ? 'Add GitHub token' : 'Add API key'}</button>
         </> : <>
           <p>{mode === 'agent' ? 'Ask for a change. The agent reads the code, then shows each edit and command for you to approve.' : 'Ask about this project. Answers can read your files but never change them.'}</p>

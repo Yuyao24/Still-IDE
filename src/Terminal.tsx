@@ -14,6 +14,8 @@ function colors(theme: Theme) {
   }
 }
 
+const inactiveCursor = (cursor: 'block' | 'bar' | 'underline') => cursor === 'block' ? 'outline' as const : cursor
+
 export interface TerminalSession { id: string; label: string; ssh?: string; remotePath?: string; exited?: boolean; /** A shell in the project's dev container. */ container?: boolean }
 
 interface Props {
@@ -51,7 +53,8 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     const settings = initial.current
     const terminal = new Xterm({
       fontFamily: settings.fontFamily + ', "JetBrains Mono Variable", Consolas, monospace', fontSize: settings.fontSize, lineHeight: 1.2,
-      cursorStyle: settings.cursor, cursorBlink: true, theme: colors(settings.theme), scrollback: settings.scrollback, allowProposedApi: false,
+      // The chosen shape also while the terminal isn't focused (xterm would otherwise draw an outlined box for all three).
+      cursorStyle: settings.cursor, cursorInactiveStyle: inactiveCursor(settings.cursor), cursorBlink: true, theme: colors(settings.theme), scrollback: settings.scrollback, allowProposedApi: false,
       macOptionIsMeta: true,
     })
     const fit = new FitAddon()
@@ -124,6 +127,7 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     terminal.options.fontSize = fontSize
     terminal.options.fontFamily = fontFamily + ', "JetBrains Mono Variable", Consolas, monospace'
     terminal.options.cursorStyle = cursor
+    terminal.options.cursorInactiveStyle = inactiveCursor(cursor)
     terminal.options.scrollback = scrollback
     try { fitter.current?.fit() } catch { /* hidden */ }
   }, [theme, fontSize, fontFamily, cursor, scrollback])

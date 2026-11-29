@@ -43,7 +43,7 @@ const laneColors = ['var(--accent)', 'var(--green)', 'var(--amber)', 'var(--viol
 const ROW = 28, GAP = 14
 const x = (index: number) => 10 + index * GAP
 
-function Lanes({ row, width }: { row: Row; width: number }) {
+export function Lanes({ row, width }: { row: Row; width: number }) {
   const middle = ROW / 2
   const color = (index: number) => laneColors[index % laneColors.length]
   const lines: React.ReactNode[] = []
@@ -67,7 +67,7 @@ function Lanes({ row, width }: { row: Row; width: number }) {
   </svg>
 }
 
-function RefLabel({ name }: { name: string }) {
+export function RefLabel({ name }: { name: string }) {
   const head = name.startsWith('HEAD -> ')
   const label = head ? name.slice(8) : name.replace(/^tag: /, '')
   const kind = name.startsWith('tag: ') ? 'is-tag' : label.includes('/') ? 'is-remote' : 'is-branch'

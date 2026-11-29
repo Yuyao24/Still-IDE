@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { findClassRange, setClassSource } from './completion'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { Terminal as Xterm } from '@xterm/xterm'
 import {
-  Check, Circle, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
+  Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
   FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, House, Moon, Package,  Pencil, Play, Plus,
   RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, Sun, TerminalSquare, Trash2, WrapText, X,
   Camera, Eye, PenLine, LayoutGrid, Maximize2, Minimize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
@@ -19,7 +19,7 @@ import {
 import Editor, { defaultIndent, highlightToHtml, language, refactorHook, type CodeCapture, type Cursor, type EditorHandle, type EditorMemory, type EditorOptions, type LiveIssue } from './Editor'
 import CodeShot from './CodeShot'
 import { Preview, docKind, type DocKind } from './Preview'
-import { ImageView, PdfView, SvgView, TexPreview, binaryKind, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
+import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
 import { Minimap } from './Minimap'
 import { RunConfigDialog } from './RunConfig'
 import { Notebook } from './Notebook'
@@ -48,7 +48,7 @@ import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
 import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as LanguageServer } from './lsp'
-import { type AgentHost, explain, keys, suggestCode } from './ai'
+import { compatible, type AgentHost, explain, keys, suggestCode } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
@@ -57,7 +57,7 @@ import Terminal, { type TerminalSession } from './Terminal'
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
-import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useSlider, type MenuEntry, type MenuItem, type MenuState } from './ui'
+import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
@@ -123,6 +123,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [paneTabs, setPaneTabsState] = useState<Record<string, string | null>>({})
   const [focused, setFocused] = useState('p1')
   const [tabDrag, setTabDrag] = useState<TabDrag | null>(null)
+  // A file dragged from the tree over an editor: where it would open.
+  const [fileDrag, setFileDrag] = useState<{ name: string; x: number; y: number; target: Extract<DropTarget, { kind: 'pane' }> } | null>(null)
   const [binaries, setBinaries] = useState<Record<string, Uint8Array>>({})
   const [texResults, setTexResults] = useState<Record<string, TexResult>>({})
   const [texBusy, setTexBusy] = useState<string[]>([])
@@ -238,6 +240,22 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }, [])
   const graphOpen = rightOpen && rightView === 'canvas'
   const [focusMode, setFocusMode] = useState(false)
+  // How a source/preview split (LaTeX, Markdown, SVG) shares the pane, per file.
+  const [docSplits, setDocSplits] = useState<Record<string, number>>(() => { try { return JSON.parse(localStorage.getItem('still.docSplits') || '{}') } catch { return {} } })
+  useEffect(() => { try { localStorage.setItem('still.docSplits', JSON.stringify(docSplits)) } catch { /* storage unavailable */ } }, [docSplits])
+  // Focus mode hides the minimap unless it's asked for there (Ctrl+Shift+Y); leaving focus mode forgets that.
+  const [focusMap, setFocusMap] = useState(false)
+  useEffect(() => { if (!focusMode) setFocusMap(false) }, [focusMode])
+  // The minimap slides in and out: kept mounted while it leaves, and shown a frame after it mounts.
+  const [mapLeaving, setMapLeaving] = useState(false)
+  const [mapEntered, setMapEntered] = useState(false)
+  const mapWanted = focusMode ? focusMap : settings.minimap
+  useEffect(() => {
+    if (mapWanted) { setMapLeaving(false); const frame = requestAnimationFrame(() => requestAnimationFrame(() => setMapEntered(true))); return () => cancelAnimationFrame(frame) }
+    setMapEntered(false); setMapLeaving(true)
+    const timer = setTimeout(() => setMapLeaving(false), 240)
+    return () => clearTimeout(timer)
+  }, [mapWanted])
   const [focusOutput, setFocusOutput] = useState(false)
   const chatOpen = rightOpen && rightView === 'chat'
   /** Shows a view in the right bar, or hides the bar when that view is already showing. */
@@ -728,6 +746,26 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     focusPane(id)
     requestAnimationFrame(() => requestAnimationFrame(() => handles.current[id]?.focus()))
   }
+  /** Opens a file dragged from the tree in a new split beside (or above, below) the pane it was dropped on. */
+  async function openFileAt(path: string, pane: string, zone: Exclude<DropZone, 'center'>) {
+    if (!latest.current.tabs.some(tab => tab.id === path) || !(latest.current.selected || panes.length > 1)) {
+      if (!latest.current.selected && panes.length <= 1) { await openFile(path); return }
+      const binary = binaryKind(path)
+      const contents = binary ? '' : await fs.read(path).catch(error => { notify(error); return null })
+      if (contents === null) return
+      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, ''), binary } : fileTab(path, contents)])
+      expandParents(path)
+    }
+    placeTab(path, pane, zone)
+  }
+  function treeDrag(entry: Entry | null, x: number, y: number) {
+    const target = entry ? dropTarget(x, y) : null
+    setFileDrag(entry && target?.kind === 'pane' ? { name: entry.name, x, y, target } : null)
+  }
+  function treeDrop(entry: Entry, x: number, y: number) {
+    const target = dropTarget(x, y)
+    if (target?.kind === 'pane' && target.zone !== 'center') void openFileAt(entry.path, target.pane, target.zone)
+  }
   function closePane(pane: string) {
     const next = removePane(layoutRef.current, pane)
     if (!next) return
@@ -910,6 +948,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
 
   function closeTabs(close: Tab[]) {
+    for (const tab of close) forgetViewer(tab.path)
     const ids = new Set(close.map(tab => tab.id))
     const current = latest.current.tabs
     const index = current.findIndex(item => item.id === latest.current.selected)
@@ -1135,7 +1174,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (provider !== 'ollama' && suggestKey.current?.provider !== provider) suggestKey.current = { provider, key: await keys.get(provider).catch(() => null) }
     const key = provider === 'ollama' ? null : suggestKey.current?.key ?? null
     if (provider !== 'ollama' && !key) {
-      if (!suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions need ' + (provider === 'github' ? 'a GitHub token' : 'an Anthropic API key') + ' in Settings → AI.') }
+      if (!suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions need ' + (provider === 'anthropic' ? 'an Anthropic API key' : 'a ' + compatible[provider].keyName) + ' in Settings → AI.') }
       return ''
     }
     try {
@@ -1269,7 +1308,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         item('Right bar', () => setRightOpen(value => !value), undefined, { checked: showRight }),
         item('Canvas', () => setGraphOpen(value => !value), mod + '+Shift+D', { checked: showGraph }),
         item('Assistant', toggleChat, mod + '+Shift+A', { checked: showChat }),
-        item('Minimap', () => toggleMinimap(), mod + '+Shift+Y', { checked: settings.minimap }),
+        item('Minimap', () => toggleMinimap(), mod + '+Shift+Y', { checked: mapWanted }),
         item('Terminal', () => drawerOpen ? setDrawerOpen(false) : showDrawer('terminal', true), mod + '+J', { checked: drawerOpen }),
         'separator',
         item('Split editor right', () => splitRight(), mod + '+\\', { disabled: !active }),
@@ -1451,7 +1490,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const byCombo = new Map(Object.entries(bindings(settings.keymap, settings.keybindings)).map(([action, combo]) => [combo, action]))
     if (!byCombo.size) return
     const handle = (event: KeyboardEvent) => {
-      if (event.repeat || document.querySelector('.modal-backdrop, .settings-backdrop, .palette') || (event.target as Element | null)?.closest?.('.key-recorder, .nb')) return
+      if (event.repeat || overlayOpen('.modal-backdrop, .settings-backdrop, .palette') || (event.target as Element | null)?.closest?.('.key-recorder, .nb')) return
       const combo = comboOf(event)
       const action = combo ? byCombo.get(combo) : undefined
       if (!action || !keyHandlersRef.current[action]) return
@@ -1929,10 +1968,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // F5 debug / continue, Shift+F5 stop, F9 breakpoint, F10 step over, F11 step into, Shift+F11 step out.
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
-      if (event.shiftKey && event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyF' && !document.querySelector('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void formatDocument(); return }
-      if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && event.key === 'Enter' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !document.querySelector('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void showQuickFixes(); return }
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === 'KeyR' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !document.querySelector('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); event.stopImmediatePropagation(); void showRefactors(); return }
-      if (!/^F(5|9|10|11)$/.test(event.key) || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('.modal-backdrop, .settings-backdrop')) return
+      if (event.shiftKey && event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyF' && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void formatDocument(); return }
+      if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && event.key === 'Enter' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void showQuickFixes(); return }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === 'KeyR' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); event.stopImmediatePropagation(); void showRefactors(); return }
+      if (!/^F(5|9|10|11)$/.test(event.key) || event.ctrlKey || event.metaKey || event.altKey || overlayOpen('.modal-backdrop, .settings-backdrop')) return
       event.preventDefault()
       const current = debugRef.current
       if (event.key === 'F5') { if (event.shiftKey) debugCommand('stop'); else if (current) debugCommand('continue'); else void startDebug() }
@@ -2168,7 +2207,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || dialog || menu) return
-      if (document.querySelector('.settings-backdrop, .sheet')) return
+      if (overlayOpen('.settings-backdrop, .sheet')) return
       const key = event.key.toLowerCase()
       const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y'].includes(key)
       // Plain Ctrl/Cmd+F outside the editor would open the web view's own find bar; send it to the editor instead.
@@ -2182,7 +2221,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         return
       }
       // Overview: Ctrl/Cmd+Alt+O. (Ctrl+Shift+↑ stays with the editor for selecting lines above.)
-      if (event.altKey && !event.shiftKey && key === 'o') { event.preventDefault(); if (overview) setOverview(false); else openOverview(); return }
+      if (event.altKey && !event.shiftKey && key === 'o') { event.preventDefault(); if (overview) closeOverview(); else openOverview(); return }
       if (event.altKey || !(['k', 'p', 's', 'w', 'b', 'j', 'o', 't', 'enter', 'tab', ',', '.', '\\'].includes(key) || shiftOnly)) return
       if ((overview || graphView) && !['k', 'p', '.'].includes(key)) return
       if (key === 'enter' && palette !== null) return
@@ -2225,8 +2264,19 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return () => document.removeEventListener('keydown', handle, true)
   })
 
-  // When the focus output opens or closes, keep the line you are on in view.
+  // Entering focus mode: centre the line you're on in the very first frames, while the editor is still
+  // fading in, so nothing jumps once it's visible. (The editor re-measures for the larger text first.)
+  useLayoutEffect(() => {
+    if (!focusMode) return
+    editor.current?.reveal()
+    const frame = requestAnimationFrame(() => { editor.current?.reveal(); requestAnimationFrame(() => editor.current?.reveal()) })
+    return () => cancelAnimationFrame(frame)
+  }, [focusMode])
+  // When the focus output opens or closes, keep the line you are on in view (after its slide).
+  const outputShown = useRef(focusOutput)
   useEffect(() => {
+    if (outputShown.current === focusOutput) return
+    outputShown.current = focusOutput
     if (!focusMode) return
     const id = setTimeout(() => editor.current?.reveal(), 260)
     return () => clearTimeout(id)
@@ -2239,6 +2289,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if ((event.target as Element | null)?.closest?.('.xterm, .modal-backdrop, .console-input')) return
       if (focusMode && focusOutput) { setFocusOutput(false); return }
       if (maximized) { setMaximized(null); return }
+      if (focusMode) { leaveFocus(); return }
       setFocusMode(false)
     }
     addEventListener('keydown', escape)
@@ -2250,7 +2301,42 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     setChatOpen(value => { if (!value) setChatFocus(count => count + 1); return !value })
   }
 
+  // Leaving focus mode fades the page out briefly, then the islands come back in.
+  const [focusLeaving, setFocusLeaving] = useState(false)
+  const [unfocusing, setUnfocusing] = useState(false)
+  const focusTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  function leaveFocus() {
+    if (!focusMode || focusLeaving) return
+    setFocusLeaving(true)
+    focusTimer.current = setTimeout(() => {
+      setFocusLeaving(false); setFocusMode(false); setFocusOutput(false); setUnfocusing(true)
+      focusTimer.current = setTimeout(() => setUnfocusing(false), 420)
+      requestAnimationFrame(() => editor.current?.focus())
+    }, 150)
+  }
+  useEffect(() => () => clearTimeout(focusTimer.current), [])
+  // With a sidebar closed, the pointer at that edge of the window shows an arrow (where the sidebar's
+  // close button would be) that opens it again.
+  const [edge, setEdge] = useState<{ side: 'left' | 'right'; top: number } | null>(null)
+  const edgeState = useRef({ left: false, right: false, blocked: false })
+  edgeState.current = { left: !sidebar, right: !(rightOpen && frame.width >= 900), blocked: focusMode || overview || graphView || Boolean(maximized) || Boolean(dialog) }
+  useEffect(() => {
+    const move = (event: MouseEvent) => {
+      const state = edgeState.current
+      const bench = document.querySelector('.bench')?.getBoundingClientRect()
+      const side = state.blocked || !bench || event.clientY < bench.top || event.clientY > bench.bottom ? null
+        : event.clientX < 22 && state.left ? 'left' : event.clientX > innerWidth - 22 && state.right ? 'right' : null
+      // Keep it while the pointer is on the arrow itself.
+      if (!side && (event.target as Element | null)?.closest?.('.edge-open')) return
+      setEdge(previous => side ? (previous?.side === side ? previous : { side, top: bench!.top + 25 }) : null)
+    }
+    const leave = () => setEdge(null)
+    addEventListener('mousemove', move)
+    document.documentElement.addEventListener('mouseleave', leave)
+    return () => { removeEventListener('mousemove', move); document.documentElement.removeEventListener('mouseleave', leave) }
+  }, [])
   function toggleFocus() {
+    if (focusMode) { leaveFocus(); return }
     setFocusMode(value => !value)
     setFocusOutput(false)
     setMaximized(null)
@@ -2270,6 +2356,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     setMaximized(target)
   }
 
+  // Closing the overview plays its animation first.
+  const [overviewClosing, setOverviewClosing] = useState(false)
+  const closingTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  function closeOverview() {
+    if (overviewClosing) return
+    setOverviewClosing(true)
+    closingTimer.current = setTimeout(() => { setOverview(false); setOverviewClosing(false); requestAnimationFrame(() => editor.current?.focus()) }, 170)
+  }
+  useEffect(() => () => clearTimeout(closingTimer.current), [])
   function openOverview() {
     setOverview(true)
     if (!desktop) { setSpaces([{ id: 'home', label: 'Home', kind: 'home' }, { id: 'current', label: workspace.name, kind: remote ? 'server' : 'project', current: true }]); return }
@@ -2349,7 +2444,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       ...(active && !active.diff && conflictCount(active.contents) ? [{ id: 'merge', label: 'Git: resolve conflicts in the merge editor', icon: GitBranch, action: () => { setMergeFor(active.id); setFullView('merge') } }] : []),
     ] : []),
     { id: 'run-config', label: 'Run configuration…', icon: Play, action: askArguments },
-    { id: 'minimap', label: settings.minimap ? 'Hide the minimap' : 'Show the minimap', shortcut: mod + '+Shift+Y', icon: AlignLeft, action: toggleMinimap },
+    { id: 'minimap', label: mapWanted ? 'Hide the minimap' : 'Show the minimap', shortcut: mod + '+Shift+Y', icon: AlignLeft, action: toggleMinimap },
     { id: 'sticky', label: settings.stickyScroll ? 'Toggle sticky header (on)' : 'Toggle sticky header (off)', icon: AlignLeft, action: () => update({ stickyScroll: !settings.stickyScroll }) },
     ...(active && !active.diff && !active.binary ? [
       { id: 'refactor', label: 'Refactor…', icon: Wand2, action: () => { void showRefactors() } },
@@ -2490,15 +2585,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   const editorProps = active && !active.binary ? paneProps(active, focused) : null
   function previewFor(kind: DocKind, tab: Tab, pane: string, split = false) {
-    if (kind === 'tex') return <TexPreview text={tab.contents} result={texResults[tab.path] ?? null} compiling={texBusy.includes(tab.path)}
+    if (kind === 'tex') return <TexPreview memory={tab.path + '#pdf'} text={tab.contents} result={texResults[tab.path] ?? null} compiling={texBusy.includes(tab.path)}
       onJump={line => { focusPane(pane); requestAnimationFrame(() => handles.current[pane]?.jump(line)) }} />
-    if (kind === 'svg') return <SvgView text={tab.contents} />
+    if (kind === 'svg') return <SvgView text={tab.contents} memory={tab.path + '#svg'} />
     if (split) return <FollowingPreview viewports={viewports} pane={pane} text={tab.contents} kind={kind} onLink={openLink}
       onJumpLine={line => { focusPane(pane); requestAnimationFrame(() => handles.current[pane]?.jump(line)) }} />
     return <Preview text={tab.contents} kind={kind} onLink={openLink} />
   }
   function paneContent(tab: Tab, pane: string) {
-    if (tab.binary === 'pdf') return <PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} />
+    if (tab.binary === 'pdf') return <PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} />
     if (tab.binary === 'image') return <ImageView data={binaries[tab.path] ?? null} path={tab.path} />
     const props = paneProps(tab, pane)
     const kind = tab.diff ? null : docKind(tab.path)
@@ -2506,25 +2601,39 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (!kind || view === 'edit') return <Editor {...props} />
     if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={text => edited(tab, text)} />
-    return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')}>
+    const share = docSplits[tab.path] ?? 0.5
+    return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
       <div className="doc-pane doc-pane-preview">{previewFor(kind, tab, pane, view === 'split')}</div>
+      {view === 'split' && <div className="doc-divider" style={{ left: `calc(${share * 100}% - 4px)` }} role="separator" aria-orientation="vertical" aria-label="Drag to share the space between the source and the preview"
+        title="Drag to resize · double-click to split evenly" onDoubleClick={() => setDocSplits(previous => ({ ...previous, [tab.path]: 0.5 }))}
+        onPointerDown={event => {
+          const box = (event.currentTarget.parentElement as HTMLElement).getBoundingClientRect()
+          const target = event.currentTarget
+          target.setPointerCapture(event.pointerId)
+          target.classList.add('is-dragging')
+          const move = (next: PointerEvent) => setDocSplits(previous => ({ ...previous, [tab.path]: Math.max(0.15, Math.min(0.85, (next.clientX - box.left) / box.width)) }))
+          const up = () => { target.classList.remove('is-dragging'); target.removeEventListener('pointermove', move); target.removeEventListener('pointerup', up) }
+          target.addEventListener('pointermove', move)
+          target.addEventListener('pointerup', up)
+        }} />}
     </div>
   }
-  function toggleMinimap() { update({ minimap: !settings.minimap }) }
+  function toggleMinimap() { if (focusMode) setFocusMap(value => !value); else update({ minimap: !settings.minimap }) }
   function renderPane(pane: string) {
     const tab = tabs.find(item => item.id === tabOf(pane))
     const many = panes.length > 1
     // The map sits beside a plain code editor (not previews, PDFs or notebooks).
-    const mapped = Boolean(settings.minimap && tab && !tab.binary && (tab.diff || !docKind(tab.path) || (tab.view ?? defaultDocView(docKind(tab.path)!)) === 'edit'))
+    const mappable = Boolean(tab && !tab.binary && (tab.diff || !docKind(tab.path) || (tab.view ?? defaultDocView(docKind(tab.path)!)) === 'edit'))
+    const mapped = mappable && mapWanted
     return <div key={pane} data-pane={pane} className={'pane' + (pane === focused ? ' is-current' : '') + (many ? ' has-head' : '')} onMouseDown={() => focusPane(pane)}>
       {many && <div className="pane-head">
         <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
-      <div className={'pane-body' + (mapped ? ' with-map' : '')}>{mapped && tab && <div className="pane-map">
+      <div className={'pane-body' + (mapped ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
         <Minimap path={tab.path} text={tab.diff?.after ?? tab.contents} viewports={viewports} pane={pane} onScroll={fraction => handles.current[pane]?.scrollTo(fraction)} />
-        <button className="pane-map-close" onClick={event => { event.stopPropagation(); update({ minimap: false }) }} title={'Hide the minimap (' + mod + '+Shift+Y)'} aria-label="Hide the minimap"><Icon glyph={X} size={11} /></button>
+        <button className="pane-map-close" onClick={event => { event.stopPropagation(); toggleMinimap() }} title={'Hide the minimap (' + mod + '+Shift+Y)'} aria-label="Hide the minimap"><Icon glyph={X} size={11} /></button>
       </div>}{tab ? paneContent(tab, pane) : <div className="pane-empty">
         <p>Drag a tab here, or choose a file.</p>
         <div className="pane-empty-list">{tabs.filter(item => !item.diff).slice(0, 8).map(item => <button key={item.id} onClick={() => placeTab(item.id, pane, 'center')}>{fileName(item.path)}<span>{parentPath(item.path)}</span></button>)}</div>
@@ -2558,7 +2667,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const excerpt = (text: string, count: number) => <pre>{text.split('\n').slice(0, count).join('\n')}</pre>
   const cards: OverviewCard[] = [
     // Every open file is a window, the one you're in first and larger.
-    ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).slice(0, 9).map(tab => ({
+    ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
       key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
       wide: tab.id === selected, current: tab.id === selected, code: codeOf(tab.path, tab.diff ? tab.diff.after : tab.contents), body: null,
     })),
@@ -2606,12 +2715,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
-  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
+  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
     <TitleBar onError={notify} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>
         : <>
-          <button className={'brand' + (menu?.items === mainMenuItems.current ? ' is-open' : '')} onClick={event => { void openMainMenu(event.currentTarget) }} title="Menu" aria-haspopup="menu"><img src={mark} alt="" /><span className="brand-word">Still</span></button>
+          <button className={'brand' + (menu?.items === mainMenuItems.current ? ' is-open' : '')} onClick={event => { void openMainMenu(event.currentTarget) }} title="Menu" aria-haspopup="menu"><img src={mark} alt="" /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></button>
           <span className="chrome-slash">/</span>
           <button className="chrome-project" onClick={event => {
             const box = event.currentTarget.getBoundingClientRect()
@@ -2643,7 +2752,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           </nav>
           <IconButton glyph={Settings2} label={'Settings (' + mod + '+,)'} onClick={() => onSettings()} />
           {remote ? <span className="chrome-branch"><Icon glyph={Server} size={12} />{workspace.hostName}</span>
-            : <button className="chrome-branch" onClick={event => { void branchMenu(event) }} title="Switch branch">{status.branch ?? 'No branch'}</button>}
+            : status.branch ? <button className="chrome-branch" onClick={event => { void branchMenu(event) }} title="Switch branch">{status.branch}</button> : null}
           {debugButton}
           {runButton}
         </>} />
@@ -2660,7 +2769,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       </div>
     </aside>}
 
-    <div className={'bench' + (resizing ? ' is-resizing' : '') + (maximized ? ' max-' + maximized : '') + (focusMode && focusOutput ? ' with-output' : '') + (maximized === 'editor' || (!sidebar && !showGraph && !drawerOpen && !showChat) ? ' solo' : '')} style={{ gridTemplateColumns: focusMode ? undefined : columns, gridTemplateRows: focusMode ? undefined : rows }}>
+    {edge && <button className={'edge-open is-' + edge.side} style={{ top: edge.top }} onClick={() => { if (edge.side === 'left') showSide(lastSide); else setRightOpen(true); setEdge(null) }}
+      aria-label={edge.side === 'left' ? 'Show the sidebar (' + mod + '+B)' : 'Show the right bar'} title={edge.side === 'left' ? 'Show the sidebar (' + mod + '+B)' : 'Show the right bar'}>
+      <Icon glyph={edge.side === 'left' ? ChevronRight : ChevronLeft} size={14} />
+    </button>}
+    <div className={'bench' + (resizing ? ' is-resizing' : '') + (unfocusing ? ' is-unfocusing' : '') + (maximized ? ' max-' + maximized : '') + (focusMode && focusOutput ? ' with-output' : '') + (maximized === 'editor' || (!sidebar && !showGraph && !drawerOpen && !showChat) ? ' solo' : '')} style={{ gridTemplateColumns: focusMode ? undefined : columns, gridTemplateRows: focusMode ? undefined : rows }}>
       <div className={'slot slot-side' + (sidebar ? ' is-open' : '')} aria-hidden={!sidebar || undefined}>
       {sideMounted && <aside className="island side tall" style={{ width: maximized === 'side' ? undefined : workspaceWidth }} aria-label={sideItems.find(item => item.key === shownSide)?.label + ' island'} inert={!sidebar || undefined}>
         <nav className="side-views" role="tablist" aria-label="Sidebar views">
@@ -2675,12 +2788,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         {shownSide === 'explorer' && <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={active?.path} coverage={coveragePercents} changes={status} symbols={symbols}
           onOpen={path => { void openFile(path) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
           onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
-          onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} />}
+          onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />}
         {shownSide === 'search' && <SearchPanel search={fs.search} remote={remote} focusKey={searchFocus} seed={searchSeed} onOpen={(path, line, column, length) => jumpTo({ path, line, column, length })} />}
         {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
           onDiff={(change, index) => { void openDiff(change, index) }} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} />}
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
         {shownSide === 'packages' && <PackagesPanel key={workspace.root} state={packageState} busy={Boolean(job)} onOpen={path => { void openFile(path) }}
           onSearch={api.search} onAction={packageAction} onRefresh={() => { void refreshPackages() }} />}
         {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={() => { void refreshServers() }} {...remoteActions}
@@ -2752,6 +2865,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
             {tabDrag.target?.kind === 'strip' && <div className="drop-caret" style={{ left: tabDrag.target.left - 1, top: tabDrag.target.top, height: tabDrag.target.height }} />}
             <div className="tab-ghost" style={{ transform: `translate(${tabDrag.x + 14}px, ${tabDrag.y + 12}px)` }}>{fileName(tabs.find(tab => tab.id === tabDrag.tab)?.path ?? '')}</div>
           </div>}
+          {fileDrag && <div className="tab-drag-layer" aria-hidden="true">
+            <div className="drop-preview" style={{ left: fileDrag.target.box.left, top: fileDrag.target.box.top, width: fileDrag.target.box.width, height: fileDrag.target.box.height }}>
+              <i style={active || panes.length > 1 ? zoneBox(fileDrag.target.zone) : zoneBox('center')} />
+            </div>
+          </div>}
           {active || panes.length > 1 ? <PaneGrid layout={layout} renderPane={renderPane} onLayout={setLayout} onResizing={setResizing} /> : <div className="empty-editor" data-pane={focused}>
             <div className="empty-inner">
               <p className="empty-title">{workspace.name}</p>
@@ -2781,7 +2899,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <div className="right-body">
           {rightView === 'canvas' && <MiniCanvas graph={graph} root={workspace.root} active={active && !active.diff ? active.path : undefined} onOpen={path => { void openFile(path) }} onExpand={() => setGraphView(true)} />}
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
-            <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove }}
+            <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
               host={agentHost} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
           </div>}
         </div>
@@ -2871,7 +2989,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       </span>
     </footer> : <footer className="status" aria-label="Workspace status">
       {remote ? <button className="status-item" onClick={() => showSide('remote')} title="Connected over SSH">{host ? (host.user ? host.user + '@' : '') + (host.address || host.host) : workspace.hostName}</button>
-        : <button className="status-item" onClick={() => showSide('git')} title="Show source control">{status.branch ?? 'No branch'}{status.changes.length > 0 && <span className="status-amber"> · {status.changes.length} changed</span>}</button>}
+        : status.branch ? <button className="status-item" onClick={() => showSide('git')} title="Show source control">{status.branch}{status.changes.length > 0 && <span className="status-amber"> · {status.changes.length} changed</span>}</button> : null}
       <button className="status-item" onClick={() => showDrawer('problems')} aria-label={problemCount + ' errors and ' + warningCount + ' warnings'}>
         {problemCount} {problemCount === 1 ? 'error' : 'errors'} · {warningCount} {warningCount === 1 ? 'warning' : 'warnings'}
       </button>
@@ -2893,7 +3011,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     </footer>}
 
     {overview && <Overview title={workspace.name} cards={cards} spaces={spaces} layouts={[...layouts, ...(savedLayout() ? [{ id: 'custom', label: 'Saved' }] : [])]} layout={currentLayout}
-      onJump={jumpIsland} onToggle={toggleIsland} onFullscreen={fullscreenIsland} onClose={() => { setOverview(false); requestAnimationFrame(() => editor.current?.focus()) }}
+      onJump={jumpIsland} onToggle={toggleIsland} onFullscreen={fullscreenIsland} onClose={closeOverview} closing={overviewClosing}
       onSpace={id => { setOverview(false); if (id === 'home') goHome(); else leave(() => { void home.open(id).then(onSwitch).catch(notify) }, 'Switch project?') }}
       onNewSpace={() => { setOverview(false); chooseFolder() }}
       onLayout={id => applyLayout(id)}
@@ -2931,7 +3049,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={filePreview?.path ?? active?.path} changes={status} symbols={[]}
           onOpen={path => { void fs.read(path).then(text => setFilePreview({ path, text })).catch(notify) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
           onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
-          onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} />
+          onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />
       </div>
       <div className="full-main">
         {filePreview ? <>
@@ -2963,7 +3081,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           onDiff={(change, index) => { void api.diff(workspace.root, change, index).then(diff => setGitPreview({ path: change.path, diff, staged: index })).catch(notify) }}
           onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} />
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
       </div>
       <div className="full-main">
         {gitPreview ? <>
@@ -3020,15 +3138,17 @@ function FollowingPreview({ viewports, pane, ...props }: { viewports: Viewports;
 }
 
 function FullView({ title, project, onClose, children }: { title: string; project: string; onClose: () => void; children: React.ReactNode }) {
+  const root = useRef<HTMLDivElement>(null)
+  useExitAnimation(root)
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.modal-backdrop, .menu, .cm-panels')) return
+      if (event.key !== 'Escape' || event.defaultPrevented || overlayOpen('.modal-backdrop, .menu, .cm-panels')) return
       event.preventDefault(); onClose()
     }
     addEventListener('keydown', key)
     return () => removeEventListener('keydown', key)
   }, [onClose])
-  return <div className="graph-view full-view" role="dialog" aria-label={title}>
+  return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title}>
     <header className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>{title}</span>
       <button className="quiet-link" onClick={onClose}>Esc to return</button>

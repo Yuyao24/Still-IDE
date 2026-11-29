@@ -616,3 +616,68 @@ pub async fn git_commit_detail(root_path: String, hash: String) -> Result<Commit
     .await
     .map_err(err)?
 }
+
+#[derive(Serialize)]
+pub struct GitIdentity {
+    name: String,
+    email: String,
+    helper: String,
+}
+
+fn global_git() -> Command {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let mut command = command("git", &home);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+fn global_value(key: &str) -> String {
+    global_git().args(["config", "--global", "--get", key]).output().ok().filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// Who commits are made as (git's global user.name and user.email), and which credential helper keeps passwords.
+#[tauri::command]
+pub async fn git_identity() -> Result<GitIdentity> {
+    tauri::async_runtime::spawn_blocking(|| Ok(GitIdentity { name: global_value("user.name"), email: global_value("user.email"), helper: global_value("credential.helper") }))
+        .await
+        .map_err(err)?
+}
+
+fn credential(action: &str, input: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = global_git().args(["credential", action]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(err)?;
+    child.stdin.take().ok_or("Couldn't talk to git.")?.write_all(input.as_bytes()).map_err(err)?;
+    check(child.wait_with_output().map_err(err)?)?;
+    Ok(())
+}
+
+/// Signs git in to a GitHub account: commits are made with this name and email, and pushes to
+/// github.com use the token, which git's own credential helper keeps (the system's credential store).
+#[tauri::command]
+pub async fn github_account_set(login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
+        check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
+        check(global_git().args(["config", "--global", "user.email", email.trim()]).output().map_err(err)?)?;
+        if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+            if token.contains('\n') || login.contains('\n') { return Err("That token doesn't look right.".into()) }
+            // Without a helper git keeps nothing: use the system's usual one.
+            if global_value("credential.helper").is_empty() {
+                let helper = if cfg!(windows) { "manager" } else if cfg!(target_os = "macos") { "osxkeychain" } else { "store" };
+                check(global_git().args(["config", "--global", "credential.helper", helper]).output().map_err(err)?)?;
+            }
+            credential("reject", "protocol=https\nhost=github.com\n\n").ok();
+            credential("approve", &format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Forgets the GitHub password or token git keeps (the commit name and email stay as they are).
+#[tauri::command]
+pub async fn github_account_clear() -> Result<()> {
+    tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
+}

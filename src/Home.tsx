@@ -11,7 +11,7 @@ import mark from './still.svg?inline'
 import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
-import { Icon, IconButton, Menu, Modal, Toggle, relativeTime, type MenuEntry, type MenuState } from './ui'
+import { Icon, IconButton, Menu, Modal, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
 
 export interface OpenOptions { venv?: boolean; file?: string; line?: number }
 
@@ -38,6 +38,7 @@ export default function Home(props: Props) {
   const [servers, setServers] = useState<SshOverview | null>(null)
   const [homeDir, setHomeDir] = useState('')
   const [filter, setFilter] = useState('')
+  const [searching, setSearching] = useState(false)
   const [sort, setSort] = useState<'recent' | 'name'>(() => localStorage.getItem('still.home.sort') === 'name' ? 'name' : 'recent')
   const [creating, setCreating] = useState(false)
   const [cloning, setCloning] = useState(false)
@@ -100,7 +101,7 @@ export default function Home(props: Props) {
 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
-      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || document.querySelector('.modal-backdrop')) return
+      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || overlayOpen('.modal-backdrop')) return
       const meta = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
       if (meta && key === 'n') { event.preventDefault(); setCreating(true) }
@@ -158,9 +159,9 @@ export default function Home(props: Props) {
     rows[Math.max(0, Math.min(rows.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus()
   }
 
-  function row(project: ProjectSummary) {
-    const when = project.lastOpened ? relativeTime(project.lastOpened) : project.modified ? 'edited ' + relativeTime(project.modified).toLowerCase() : ''
-    return <div key={project.path} className={'calm-row' + (project.missing ? ' missing' : '')} onContextMenu={event => showMenu(event, projectMenu(project))}>
+  function card(project: ProjectSummary) {
+    const when = project.lastOpened ? relativeTime(project.lastOpened).toLowerCase() : project.modified ? 'edited ' + relativeTime(project.modified).toLowerCase() : ''
+    return <div key={project.path} className={'proj-card calm-row' + (project.missing ? ' missing' : '')} onContextMenu={event => showMenu(event, projectMenu(project))}>
       <button className="project-open" onClick={() => { if (!project.missing) void open(project.path) }} disabled={project.missing} title={project.path} onKeyDown={rowKey}>
         <span className="calm-name">{project.name}{project.pinned && <Icon glyph={Pin} size={11} className="project-pin" />}</span>
         <span className="calm-meta">{project.missing ? 'Missing' : [project.location === 'external' ? 'elsewhere' : '', project.languages.slice(0, 2).join(', '), when].filter(Boolean).join(' · ')}</span>
@@ -180,11 +181,11 @@ export default function Home(props: Props) {
     return () => { live = false }
   }, [latest?.path])
   const todays = entries.filter(entry => sameDay(entry.time, Date.now())).slice(-3).reverse()
-  const fileRow = (item: RecentFile) => {
+  const fileCard = (item: RecentFile) => {
     const parts = item.path.split(/[\\/]/)
-    return <div key={item.path} className="calm-row">
+    return <div key={item.path} className="proj-card calm-row is-file">
       <button className="project-open" onClick={() => { void openLoose(item.path) }} title={item.path} onKeyDown={rowKey}>
-        <span className="calm-name">{parts.at(-1)}</span>
+        <span className="calm-name"><span className="proj-kind">File</span>{parts.at(-1)}</span>
         <span className="calm-meta">{[shortPath(parts.slice(0, -1).join(item.path.includes('\\') ? '\\' : '/'), homeDir), relativeTime(item.time).toLowerCase()].filter(Boolean).join(' · ')}</span>
       </button>
       <IconButton glyph={X} label={'Remove ' + parts.at(-1) + ' from recent files'} className="row-action" onClick={() => { recentFiles.remove(item.path); setLoose(recentFiles.list()) }} />
@@ -194,17 +195,8 @@ export default function Home(props: Props) {
 
   return <div className="app home-app">
     <TitleBar onError={props.notify}
-      left={<span className="brand"><img src={mark} alt="" /><span className="brand-word">Still</span></span>}
+      left={<span className="brand"><img src={mark} alt="" /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></span>}
       right={<>
-        <label className="paper-search">
-          <input ref={filterInput} value={filter} onChange={event => setFilter(event.target.value)} placeholder="Search" aria-label="Search projects" spellCheck={false}
-            onKeyDown={event => {
-              if (event.key === 'Escape') { setFilter(''); event.currentTarget.blur() }
-              if (event.key === 'Enter' && filtered[0] && !filtered[0].missing) void open(filtered[0].path)
-              if (event.key === 'ArrowDown') { event.preventDefault(); list.current?.querySelector<HTMLButtonElement>('.project-open')?.focus() }
-            }} />
-          {!filter && <kbd>{mod}+K</kbd>}
-        </label>
         <IconButton glyph={theme.kind === 'dark' ? Sun : Moon} label={theme.kind === 'dark' ? 'Light theme' : 'Dark theme'} onClick={props.onToggleTheme} />
         <button className="quiet-link" onClick={() => props.onSettings()}>Settings</button>
       </>} />
@@ -212,7 +204,7 @@ export default function Home(props: Props) {
     <main className="home" onKeyDown={rowKey}>
       <div className="paper">
         <header className="paper-hero">
-          <h1>{greeting()}.</h1>
+          <h1>{greeting()}{settings.userName.trim() ? ', ' + settings.userName.trim() : ''}.</h1>
           <p>Pick up where you left off, or start something new.</p>
           <div className="paper-actions">
             <button className="paper-btn primary" onClick={() => setCreating(true)} title={'New project (' + mod + '+N)'}>New project</button>
@@ -234,7 +226,7 @@ export default function Home(props: Props) {
           </div>
         </section>}
 
-        {latest && !term && <section className="calm-continue">
+        {latest && <section className="calm-continue">
           <button onClick={() => { void open(latest.path, resume ?? undefined) }} onContextMenu={event => showMenu(event, projectMenu(latest))}>
             <span className="calm-label">Continue</span>
             <b>{latest.name}</b>
@@ -242,38 +234,42 @@ export default function Home(props: Props) {
           </button>
         </section>}
 
-        <section className="calm-grid">
-          <div ref={list} className="calm-projects">
-            <div className="calm-head">
-              <h2>{term ? 'Matching projects' : 'Projects'}</h2>
-              {!term && <span className="calm-sort">
-                <button className={sort === 'recent' ? 'is-active' : ''} onClick={() => setSort('recent')}>Recent</button>
-                <button className={sort === 'name' ? 'is-active' : ''} onClick={() => setSort('name')}>Name</button>
-              </span>}
-            </div>
-            <div className="calm-list">
-              {(showAll || term ? filtered : filtered.slice(0, 7)).map(row)}
-              {state && !filtered.length && <p className="calm-quiet">
-                {term ? <>No projects match “{filter}”.</> : <>No projects yet. <button className="link" onClick={() => setCreating(true)}>Create one</button>, or try the Orbit Lab sample from New project.</>}
-              </p>}
-            </div>
-            {!term && filtered.length > 7 && <button className="calm-more" onClick={() => setShowAll(value => !value)}>{showAll ? 'Fewer' : 'All ' + filtered.length + ' projects'}</button>}
+        {/* Projects: the line beside the heading is the search box; it drops into place as you type. */}
+        <section className="home-projects">
+          <div className={'proj-head' + (searching || filter ? ' is-searching' : '')}>
+            <h2 onClick={() => filterInput.current?.focus()}>{term ? 'Matching' : 'Projects'}</h2>
+            <label className="proj-search" title={'Search projects (' + mod + '+K)'}>
+              <input ref={filterInput} value={filter} onChange={event => setFilter(event.target.value)} aria-label="Search projects" spellCheck={false}
+                onFocus={() => setSearching(true)} onBlur={() => setSearching(false)}
+                onKeyDown={event => {
+                  if (event.key === 'Escape') { setFilter(''); event.currentTarget.blur() }
+                  if (event.key === 'Enter' && filtered[0] && !filtered[0].missing) void open(filtered[0].path)
+                  if (event.key === 'ArrowDown') { event.preventDefault(); list.current?.querySelector<HTMLButtonElement>('.project-open')?.focus() }
+                }} />
+              {!searching && !filter && <kbd>{mod}+K</kbd>}
+            </label>
+            {!term && <span className="calm-sort">
+              <button className={sort === 'recent' ? 'is-active' : ''} onClick={() => setSort('recent')}>Recent</button>
+              <button className={sort === 'name' ? 'is-active' : ''} onClick={() => setSort('name')}>Name</button>
+            </span>}
+          </div>
+          <div ref={list} className="proj-grid">
+            {(showAll || term ? filtered : filtered.slice(0, 9)).map(card)}
+            {files.slice(0, term ? 6 : 3).map(fileCard)}
+          </div>
+          {state && !filtered.length && !files.length && <p className="calm-quiet">
+            {term ? <>Nothing matches “{filter}”. Press Enter to keep typing, or Esc to clear.</> : <>No projects yet. <button className="link" onClick={() => setCreating(true)}>Create one</button>, or try the Orbit Lab sample from New project.</>}
+          </p>}
+          <div className="proj-foot">
             {state?.projectsRoot && !term && <button className="calm-root" onClick={event => showMenu(event, [
               { label: 'Change projects folder…', icon: FolderOpen, action: () => { void chooseRoot() } },
               { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(state.projectsRoot!).catch(props.notify) } },
             ], true)} title={state.projectsRoot}>{shortPath(state.projectsRoot, homeDir)}</button>}
-            {files.length > 0 && <>
-              <div className="calm-head calm-files-head"><h2>Files</h2></div>
-              <div className="calm-list">{files.slice(0, 5).map(fileRow)}</div>
-            </>}
+            {!term && filtered.length > 9 && <button className="calm-more" onClick={() => setShowAll(value => !value)}>{showAll ? 'Fewer' : 'All ' + filtered.length + ' projects'}</button>}
+            <span className="proj-foot-gap" />
+            {todays.length > 0 && !term && <span className="proj-today" title={todays.map(entry => clock(entry.time) + ' ' + entryText(entry)).join('\n')}>Today: {entryText(todays[0])}</span>}
+            <button className="calm-more" onClick={() => setJournal(true)}>Journal</button>
           </div>
-          {!term && <div className="calm-journal">
-            <div className="calm-head"><h2>Today</h2></div>
-            {todays.map(entry => <button key={entry.id} className="calm-entry" onClick={() => { void open(entry.root, entry.path ? { path: entry.path, line: 1, time: entry.time } : undefined) }} title={entry.project}>
-              <time>{clock(entry.time)}</time><span>{entryText(entry)}</span>
-            </button>)}
-            <button className="calm-more" onClick={() => setJournal(true)}>Open journal</button>
-          </div>}
         </section>
       </div>
     </main>

@@ -92,7 +92,8 @@ mark { background: var(--accent-fill); color: var(--ink); outline: 1px solid var
 .brand { display: flex; align-items: center; gap: 8px; height: 28px; color: var(--ink); flex-shrink: 0; }
 .brand img { width: 18px; height: 18px; }
 :root[data-theme="dark"] .brand img { filter: invert(1) hue-rotate(180deg); }
-.brand-word { font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+.brand-word { font-family: var(--font-mono); font-size: 13.5px; font-weight: 500; letter-spacing: 0; }
+.brand-word i { font-style: normal; font-weight: 400; color: var(--muted); }
 button.brand:hover .brand-word { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
 .chrome-slash { color: var(--faint); }
 .chrome-project { display: flex; align-items: center; gap: 6px; min-width: 0; height: 28px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
@@ -310,6 +311,11 @@ button.status-item:hover { color: var(--ink); }
 .is-focus .cm-editor:not(.cm-focused) .cm-line { opacity: .6; }
 .is-focus .cm-foldGutter, .is-focus .cm-gutter-lint { display: none !important; }
 @keyframes focus-in { from { opacity: 0; transform: translateY(8px); } }
+.app.focus-leaving .island.main { animation: focus-out 150ms var(--ease) forwards; }
+.app.focus-leaving .focus-ghost, .app.focus-leaving .focus-edits, .app.focus-leaving .focus-output { animation: exit-fade 150ms var(--ease) forwards; }
+@keyframes focus-out { to { opacity: 0; transform: translateY(6px); } }
+.bench.is-unfocusing .island { animation: island-in 300ms var(--ease) both; }
+.bench.is-unfocusing > .slot > .island { animation: island-in 300ms var(--ease) 40ms both; }
 .focus-path { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .focus-path i { font-style: normal; color: var(--faint); margin: 0 7px; }
 .focus-path b { color: var(--ink); font-weight: 500; }
@@ -658,7 +664,9 @@ select.field { padding-block: 5px; }
 /* ---- Home (Paper) ------------------------------------------------------------ */
 /* Home: a small clear column on a faint dot grid. The column has no outline; its edge just fades the dots out. Sizes follow the window height so it fits 16:9, 16:10 and 3:2 screens alike. */
 .home { --home-gap: clamp(22px, 4.6vh, 48px); overflow: auto; display: flex; flex-direction: column; padding: clamp(16px, 5vh, 64px) 24px; background-color: var(--editor); background-image: radial-gradient(color-mix(in srgb, var(--muted) 17%, transparent) .9px, transparent 1.1px); background-size: 22px 22px; background-attachment: local; }
-.paper { width: 100%; max-width: clamp(600px, 50vw, 720px); margin: auto; padding: clamp(18px, 3vh, 32px) 36px; background: var(--editor); box-shadow: 0 0 36px 30px var(--editor); display: flex; flex-direction: column; gap: var(--home-gap); animation: rise 260ms var(--ease); }
+.paper { position: relative; width: 100%; max-width: clamp(620px, 52vw, 760px); margin: auto; padding: clamp(18px, 3vh, 32px) 36px; display: flex; flex-direction: column; gap: var(--home-gap); animation: rise 260ms var(--ease); isolation: isolate; }
+/* The dot grid fades out softly behind the page instead of stopping at an edge. */
+.paper::before { content: ''; position: absolute; inset: -90px -150px; z-index: -1; pointer-events: none; background: radial-gradient(closest-side, var(--editor) 62%, color-mix(in srgb, var(--editor) 70%, transparent) 80%, transparent 100%); }
 .paper-hero h1 { font-size: clamp(26px, 3.4vh, 32px); font-weight: 600; letter-spacing: -.03em; line-height: 1.1; }
 .paper-hero p { margin-top: 8px; font-size: 14px; color: var(--muted); }
 .paper-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: clamp(14px, 2.4vh, 22px); }
@@ -769,6 +777,11 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .doc-split.preview-only { grid-template-columns: minmax(0, 1fr); }
 .doc-pane { position: relative; min-width: 0; min-height: 0; }
 .doc-pane + .doc-pane { border-left: 1px solid var(--line); }
+.doc-divider { position: absolute; top: 0; bottom: 0; width: 9px; z-index: 4; cursor: col-resize; touch-action: none; }
+.doc-divider::after { content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 1px; background: transparent; transition: background var(--fast) var(--ease); }
+.doc-divider:hover::after, .doc-divider.is-dragging::after { background: var(--ink); }
+.pdf-tools { transition: opacity 260ms var(--ease), transform 260ms var(--ease); }
+.pdf-tools.is-idle { opacity: 0; transform: translateY(4px); pointer-events: none; }
 .doc-preview { position: absolute; inset: 0; overflow: auto; padding: 44px 48px 64px; background: var(--editor); }
 .doc-body { max-width: 72ch; margin: 0 auto; color: var(--ink); font-size: 15px; line-height: 1.75; overflow-wrap: break-word; }
 .doc-text { white-space: pre-wrap; font-family: var(--font-sans); }
@@ -1080,6 +1093,25 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .ov-slot.is-chosen .ov-window { transform: scale(1.12); transition: transform 190ms var(--ease); border-color: var(--ink); }
 .ov-slot.is-fading { opacity: 0; transform: scale(.96); transition: opacity 170ms var(--ease), transform 170ms var(--ease); }
 .overview.is-leaving { animation: none; opacity: .0; transition: opacity 190ms var(--ease) 40ms; }
+.overview.is-closing { animation: ov-close 180ms var(--ease) forwards; pointer-events: none; }
+.overview.is-closing .ov-slot { animation: ov-out 170ms var(--ease) forwards; }
+@keyframes ov-close { to { opacity: 0; transform: scale(1.012); } }
+@keyframes ov-out { to { opacity: 0; transform: scale(.96) translateY(6px); } }
+/* Rows: the open files (scrolling sideways, the current one largest), then the tools. */
+.ov-rows { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: safe center; gap: 22px; overflow-y: auto; padding: 0 16px 28px; margin: 0 -16px -28px; }
+.ov-row { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ov-row-label { font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.ov-strip { display: flex; align-items: flex-end; gap: 24px; overflow-x: auto; overflow-y: hidden; padding: 8px 20px 30px; margin: 0 -16px -24px; scroll-snap-type: x proximity; scrollbar-width: thin; }
+.ov-strip .ov-slot { flex: none; width: clamp(190px, min(19vw, (100vh - 470px) * 0.85), 300px); display: flex; flex-direction: column; animation: ov-in 260ms var(--ease) both; scroll-snap-align: start; }
+.ov-strip .ov-slot.wide { width: clamp(300px, min(38vw, (100vh - 470px) * 1.45), 620px); }
+.ov-strip .ov-window { aspect-ratio: 16 / 10; height: auto; flex: none; }
+.ov-tools { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 22px; padding: 0 4px; }
+.ov-tools .ov-slot { display: flex; flex-direction: column; min-width: 0; animation: ov-in 260ms var(--ease) both; }
+.ov-tools .ov-window { aspect-ratio: 16 / 8; height: auto; flex: none; max-height: max(112px, calc((100vh - 600px) * .65)); }
+.ov-rows .ov-label { display: none; }
+.ov-rows .ov-full { bottom: 12px; }
+.overview .ov-thumb { height: 72px; }
+
 
 /* Fullscreen Files and Git */
 .full-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 0; padding: 0 24px 24px; }
@@ -1574,7 +1606,10 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 
 /* The minimap: its own strip beside each editor, separate from the right bar */
 .pane-body.with-map > .editor-host, .pane-body.with-map > .doc-split { right: 92px; }
-.pane-map { position: absolute; top: 0; bottom: 0; right: 0; width: 92px; border-left: 1px solid var(--line); background: var(--editor); animation: fade var(--fast) var(--ease); }
+.pane-map { position: absolute; top: 0; bottom: 0; right: 0; width: 92px; border-left: 1px solid var(--line); background: var(--editor); opacity: 0; transform: translateX(24px); pointer-events: none; transition: opacity 200ms var(--ease), transform 220ms var(--ease); }
+.pane-map.is-shown { opacity: 1; transform: none; pointer-events: auto; }
+.pane-body > .editor-host, .pane-body > .doc-split { transition: right 220ms var(--ease); }
+.reduce-motion .pane-map, .reduce-motion .pane-body > .editor-host, .reduce-motion .pane-body > .doc-split { transition: none; }
 .pane-map .minimap { position: absolute; inset: 0; }
 .pane-map-close { position: absolute; top: 6px; right: 6px; width: 18px; height: 18px; display: grid; place-items: center; color: var(--muted); background: var(--editor); border: 1px solid var(--line); opacity: 0; transition: opacity var(--fast) var(--ease); z-index: 2; }
 .pane-map:hover .pane-map-close, .pane-map-close:focus-visible { opacity: 1; }
@@ -1636,3 +1671,95 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .db-cell-input { width: 100%; min-width: 120px; height: 24px; padding: 0 11px; font: 12px var(--font-mono); color: var(--ink); background: var(--editor); border: 1px solid var(--ink); outline: none; }
 .memory-table .memory-code { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary); }
 .memory-bar { display: inline-block; height: 6px; margin-right: 8px; vertical-align: middle; background: color-mix(in srgb, var(--ink) 28%, transparent); }
+
+/* Closing animations (useExitAnimation leaves a copy that plays these). */
+.exit-wrap { display: contents; }
+.is-exiting { animation: exit-fade 170ms var(--ease) forwards !important; }
+.is-exiting .sheet, .is-exiting .palette, .is-exiting .settings, .is-exiting.settings { animation: exit-drop 170ms var(--ease) forwards !important; }
+.menu.is-exiting { animation: exit-fade 120ms var(--ease) forwards !important; }
+@keyframes exit-fade { to { opacity: 0; } }
+@keyframes exit-drop { to { opacity: 0; transform: translateY(6px); } }
+
+/* The arrow at a window edge that brings a closed sidebar back. */
+.edge-open { position: fixed; z-index: 30; width: 22px; height: 30px; margin-top: -15px; display: grid; place-items: center; color: var(--muted); background: var(--editor); border: 1px solid var(--line); animation: edge-in 160ms var(--ease); }
+.edge-open.is-left { left: 4px; }
+.edge-open.is-right { right: 4px; }
+.edge-open:hover { color: var(--ink); border-color: var(--dash); }
+@keyframes edge-in { from { opacity: 0; transform: translateX(var(--edge-from, -4px)); } }
+.edge-open.is-right { --edge-from: 4px; }
+
+/* The Git sidebar's history as a tree: branch lines beside each commit. */
+.commit-tree { display: flex; flex-direction: column; margin-top: 4px; }
+.tree-commit { display: flex; align-items: center; gap: 6px; min-width: 0; height: 28px; text-align: left; color: var(--ink); }
+.tree-commit:hover .tree-commit-text > span:first-child { text-decoration: underline; text-decoration-color: var(--dash); text-underline-offset: 3px; }
+.tree-commit .graph-lanes { overflow: hidden; }
+.tree-commit-text { flex: 1; min-width: 0; line-height: 28px; }
+.tree-commit-when { flex: none; color: var(--muted); font-size: 11px; }
+.tree-commit .graph-ref { font-size: 10px; line-height: 14px; }
+
+.about-link { color: var(--ink); text-decoration: underline; text-decoration-color: var(--dash); text-underline-offset: 3px; }
+.about-link:hover { text-decoration-color: var(--ink); }
+
+/* ---- Home (M2): projects as a grid; the line beside the heading is the search box ---- */
+.home-projects { display: flex; flex-direction: column; gap: 12px; }
+.proj-head { display: flex; align-items: center; gap: 14px; min-height: 28px; }
+.proj-head h2 { font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; font-weight: 500; color: var(--muted); cursor: text; white-space: nowrap; }
+.proj-search { position: relative; flex: 1; min-width: 60px; height: 28px; display: flex; align-items: center; cursor: text; }
+/* The rule: centred on the heading at rest, it drops to underline the text while you search. */
+.proj-search::after { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--line); transition: top 220ms var(--ease), background-color 220ms var(--ease); pointer-events: none; }
+.proj-head.is-searching .proj-search::after { top: calc(100% - 1px); background: var(--ink); }
+.proj-search input { position: relative; z-index: 1; width: 100%; height: 100%; padding: 0 2px; background: transparent; outline: none; border: 0; color: var(--ink); font-size: 14px; opacity: 0; transform: translateY(4px); transition: opacity 180ms var(--ease) 40ms, transform 220ms var(--ease); }
+.proj-head.is-searching .proj-search input { opacity: 1; transform: none; }
+.proj-search kbd { position: absolute; right: 0; top: 50%; z-index: 1; transform: translateY(-50%); background: var(--editor); padding: 0 5px; }
+.proj-head .calm-sort { flex: none; }
+.proj-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px 22px; margin: 0 -8px; }
+.proj-card { margin: 0; align-items: flex-start; position: relative; }
+.proj-card .project-open { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 3px; padding: 9px 8px 10px; }
+.proj-card .calm-name { font-size: 17px; font-weight: 400; letter-spacing: -.01em; max-width: 100%; }
+.proj-card .calm-meta { font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.proj-card .row-action { position: absolute; right: 2px; top: 8px; }
+.proj-kind { margin-right: 8px; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); vertical-align: 2px; }
+.proj-foot { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; }
+.proj-foot .calm-root, .proj-foot .calm-more { margin-top: 0; }
+.proj-foot-gap { flex: 1; }
+.proj-today { color: var(--muted); font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .proj-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Switching light and dark fades (see App.toggleTheme). */
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 380ms; animation-timing-function: var(--ease); }
+.theme-fading, .theme-fading *, .theme-fading *::before, .theme-fading *::after { transition: background-color 380ms var(--ease), color 380ms var(--ease), border-color 380ms var(--ease), fill 380ms var(--ease), stroke 380ms var(--ease) !important; }
+
+/* ---- Floating surfaces: hairlines stop short of the edges (menus, palette, dialogs, settings) ---- */
+.menu { padding: 5px; }
+.menu-item { padding: 0 10px; }
+.menu-separator { margin: 5px 10px; }
+.palette-input, .sheet-head, .settings-head { border-bottom: 0; position: relative; }
+.palette-footer { border-top: 0; position: relative; }
+.palette-input::after, .sheet-head::after, .settings-head::after, .palette-footer::before { content: ''; position: absolute; height: 1px; background: var(--line); pointer-events: none; }
+.palette-input::after { left: 13px; right: 13px; bottom: 0; }
+.palette-footer::before { left: 12px; right: 12px; top: 0; }
+.sheet-head::after { left: 22px; right: 22px; bottom: 0; }
+.settings-head::after { left: 28px; right: 28px; bottom: 0; }
+.settings-nav { border-right: 0; position: relative; }
+.settings-nav::after { content: ''; position: absolute; right: 0; top: 18px; bottom: 18px; width: 1px; background: var(--line); pointer-events: none; }
+
+/* Profiler: Time / Memory as quiet tabs, content aligned with the drawer's tabs. */
+.prof-head { padding: 0 14px 0 28px; gap: 14px; }
+.prof-modes { display: flex; gap: 16px; flex: none; }
+.prof-modes button { height: 26px; padding: 0; color: var(--muted); border-bottom: 1px solid transparent; transition: color var(--fast) var(--ease), border-color var(--base) var(--ease); }
+.prof-modes button:hover:not(:disabled) { color: var(--ink); }
+.prof-modes button.is-active { color: var(--ink); border-bottom-color: var(--ink); }
+.prof-modes button:disabled { opacity: .6; }
+.prof-head .dbg-status { margin-left: 4px; flex: 1; }
+.prof-run { flex: none; }
+.profile .profile-body { padding: 4px 28px 16px; }
+.profile .tests-empty { padding: 12px 28px; }
+.memory-table td:first-child { white-space: nowrap; }
+
+/* Every drawer panel starts where the drawer's tab labels start, and stops short of the right edge. */
+.drawer .dbg-bar { padding: 0 24px 0 30px; }
+.drawer .tests-bar { flex-wrap: nowrap; min-width: 0; }
+.drawer .tests-bar .dbg-status { flex: 1; }
+.drawer-body > .dbg-empty { padding-left: 40px; padding-right: 24px; }
+.drawer .prof-head { padding-left: 28px; }
+.drawer .dbg-scroll { padding-left: 28px; }

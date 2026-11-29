@@ -90,27 +90,14 @@ function setSizes(layout: PaneLayout, path: number[], sizes: number[]): PaneLayo
   return { ...layout, children: layout.children.map((child, index) => index === path[0] ? setSizes(child, path.slice(1), sizes) : child) }
 }
 
-/** Where on a pane a dragged tab would land, from the pointer's place in its box. */
-export function zoneAt(box: DOMRect, x: number, y: number): DropZone {
-  const fx = (x - box.left) / box.width
-  const fy = (y - box.top) / box.height
-  const edgeX = Math.min(0.28, 120 / box.width)
-  const edgeY = Math.min(0.28, 120 / box.height)
-  const left = fx < edgeX, right = fx > 1 - edgeX, top = fy < edgeY, bottom = fy > 1 - edgeY
-  // Corners are a smaller target than edges, as with window snapping.
-  const cornerX = edgeX * 0.7, cornerY = edgeY * 0.7
-  if (fx < cornerX && fy < cornerY) return 'top-left'
-  if (fx > 1 - cornerX && fy < cornerY) return 'top-right'
-  if (fx < cornerX && fy > 1 - cornerY) return 'bottom-left'
-  if (fx > 1 - cornerX && fy > 1 - cornerY) return 'bottom-right'
-  if (left) return 'left'
-  if (right) return 'right'
-  if (top) return 'top'
-  if (bottom) return 'bottom'
-  return 'center'
+/** Where on a pane a dragged tab or file would land: the half nearest the pointer (left, right, top
+ *  or bottom). There's no "whole pane" target: showing a tab where it already is takes a click. */
+export function zoneAt(box: DOMRect, x: number, y: number): Exclude<DropZone, 'center'> {
+  const fx = (x - box.left) / box.width, fy = (y - box.top) / box.height
+  const distances: [Exclude<DropZone, 'center'>, number][] = [['left', fx], ['right', 1 - fx], ['top', fy], ['bottom', 1 - fy]]
+  return distances.reduce((best, item) => item[1] < best[1] ? item : best)[0]
 }
 
-/** The part of the pane the file would take, for the drop preview. */
 export function zoneBox(zone: DropZone): { left: string; top: string; width: string; height: string } {
   const half = '50%', full = '100%', none = '0%'
   switch (zone) {

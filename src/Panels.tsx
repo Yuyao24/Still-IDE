@@ -3,8 +3,9 @@ import {
   ArrowDownToLine, ArrowUpFromLine, Box, Braces, ChevronDown, ChevronRight, CircleAlert, CodeXml, FilePlus2, Folder, FolderOpen, FolderPlus,
   GitBranch, GitCommitHorizontal, GitPullRequestArrow, History, Minus, Package, Plus, RefreshCw, Search, Server, Undo2, type LucideIcon,
 } from 'lucide-react'
-import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, parentPath } from './bridge'
-import { FileIcon, Icon, IconButton } from './ui'
+import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, history as gitHistory, parentPath } from './bridge'
+import { FileIcon, Icon, IconButton, useExitAnimation } from './ui'
+import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
 
 export interface SymbolItem { name: string; line: number; kind: 'class' | 'function' | 'heading' }
 
@@ -51,6 +52,9 @@ interface ExplorerProps {
   onKey: (event: KeyboardEvent, entry: Entry) => void
   /** Drag a file or folder onto a folder to move it there. */
   onMove?: (entry: Entry, folder: string) => void
+  /** A file dragged out of the tree over an editor (null when it leaves), and dropped on one. */
+  onEditorDrag?: (entry: Entry | null, x: number, y: number) => void
+  onEditorDrop?: (entry: Entry, x: number, y: number) => void
   /** Share of lines the tests ran, per file (after a run with coverage). */
   coverage?: Record<string, number>
 }
@@ -78,11 +82,13 @@ export function Explorer(props: ExplorerProps) {
       if (folder === entry.path || folder.startsWith(entry.path + '/') || folder === parentPath(entry.path)) return null
       return folder
     }
+    const overEditor = (x: number, y: number) => !entry.directory && Boolean(document.elementFromPoint(x, y)?.closest('[data-pane]'))
     const move = (next: PointerEvent) => {
       if (!current && Math.hypot(next.clientX - start.x, next.clientY - start.y) < 6) return
       const folder = folderAt(next.clientX, next.clientY)
       current = { entry, x: next.clientX, y: next.clientY, folder }
       setDrag(current)
+      propsRef.current.onEditorDrag?.(folder === null && overEditor(next.clientX, next.clientY) ? entry : null, next.clientX, next.clientY)
       // Hovering a closed folder for a moment opens it.
       const row = document.elementFromPoint(next.clientX, next.clientY)?.closest<HTMLElement>('[data-folder-row]')
       const path = row?.dataset.folderRow
@@ -90,13 +96,14 @@ export function Explorer(props: ExplorerProps) {
       else if (path && hover && Date.now() - hover.since > 650 && !propsRef.current.expanded.has(path)) { propsRef.current.onExpand(path); hover = { folder: path, since: Infinity } }
       if (!path) hover = null
     }
-    const finish = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('keydown', key, true); setDrag(null) }
+    const finish = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('keydown', key, true); setDrag(null); propsRef.current.onEditorDrag?.(null, 0, 0) }
     const up = () => {
       finish()
       if (!current) return
       suppressClick.current = true
       setTimeout(() => { suppressClick.current = false }, 0)
       if (current.folder !== null) propsRef.current.onMove?.(entry, current.folder)
+      else if (overEditor(current.x, current.y)) propsRef.current.onEditorDrop?.(entry, current.x, current.y)
     }
     const key = (next: globalThis.KeyboardEvent) => { if (next.key === 'Escape') { next.preventDefault(); next.stopPropagation(); current = null; finish() } }
     window.addEventListener('pointermove', move)
@@ -182,12 +189,24 @@ interface GitProps {
   onRefresh: () => void
   /** Opens the commit graph (all branches). */
   onGraph?: () => void
+  /** The project folder, for drawing the branch lines beside the history (desktop). */
+  rootPath?: string
 }
 
 const statusLabel: Record<string, string> = { M: 'Modified', A: 'Added', D: 'Deleted', R: 'Renamed', C: 'Copied', U: 'Conflict', '?': 'Untracked' }
 
 export function SourceControl(props: GitProps) {
-  const [history, setHistory] = useState(false)
+  const [history, setHistory] = useState(true)
+  // The history drawn as a tree: each commit on its branch's line, with merges and forks joined up.
+  const [tree, setTree] = useState<GraphCommit[] | null>(null)
+  const head = props.log[0]?.hash ?? ''
+  useEffect(() => {
+    if (!history || !props.rootPath || !desktop) return
+    let live = true
+    void gitHistory.graph(props.rootPath, 80).then(commits => { if (live) setTree(commits) }).catch(() => { if (live) setTree(null) })
+    return () => { live = false }
+  }, [history, props.rootPath, head, props.status.branch])
+  const lanes = useMemo(() => tree ? graphLayout(tree) : null, [tree])
   const indexed = props.status.changes.filter(change => change.index.trim() && change.index !== '?')
   const changed = props.status.changes.filter(change => change.worktree.trim())
   function group(label: string, changes: Change[], index: boolean) {
@@ -241,7 +260,12 @@ export function SourceControl(props: GitProps) {
             </button>
             {props.onGraph && <button className="quiet-link history-graph" onClick={props.onGraph} title="Every branch's commits, with the lines between them">Graph</button>}
           </div>
-          {history && (props.log.length ? props.log.map(commit => <div key={commit.hash} className="commit-row" title={commit.subject + '\n' + commit.author + ' · ' + commit.when}>
+          {history && (tree && lanes && tree.length ? <div className="commit-tree">{tree.map((commit, index) => <button key={commit.hash} className="tree-commit" onClick={props.onGraph}
+            title={commit.subject + '\n' + commit.short + ' · ' + commit.author + ' · ' + commit.when + '\nClick for the full graph'}>
+            <Lanes row={lanes.rows[index]} width={Math.min(lanes.width, 6)} />
+            <span className="tree-commit-text truncate">{commit.refs.filter(ref => ref !== 'HEAD').slice(0, 2).map(ref => <RefLabel key={ref} name={ref} />)}{commit.subject}</span>
+            <span className="tree-commit-when">{commit.when.replace(/ ago$/, '')}</span>
+          </button>)}</div> : props.log.length ? props.log.map(commit => <div key={commit.hash} className="commit-row" title={commit.subject + '\n' + commit.author + ' · ' + commit.when}>
             <span className="truncate">{commit.subject}</span>
             <span className="help">{commit.hash} · {commit.author} · {commit.when}</span>
           </div>) : <p className="help">No commits yet.</p>)}
@@ -363,6 +387,8 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
   const [query, setQuery] = useState(start)
   const [index, setIndex] = useState(0)
   const active = useRef<HTMLButtonElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
+  useExitAnimation(backdrop, 140)
   const search = query.trim().toLowerCase()
   const onlyCommands = search.startsWith('>')
   const onlySymbols = search.startsWith('#')
@@ -401,7 +427,7 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
       })}
     </>
   }
-  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
       <div className="palette-input">
         <Icon glyph={Search} size={17} />

@@ -8,9 +8,9 @@ import { useSettings } from './settings'
 import { resolve } from './themes'
 import { Icon, Modal, Segmented, Toggle } from './ui'
 
-type Background = 'paper' | 'stone' | 'ink' | 'theme' | 'none'
+type Background = 'dots' | 'paper' | 'stone' | 'ink' | 'theme' | 'none'
 const backgrounds: { value: Background; label: string }[] = [
-  { value: 'paper', label: 'Paper' }, { value: 'stone', label: 'Stone' }, { value: 'ink', label: 'Ink' },
+  { value: 'dots', label: 'Dots' }, { value: 'paper', label: 'Paper' }, { value: 'stone', label: 'Stone' }, { value: 'ink', label: 'Ink' },
   { value: 'theme', label: 'Theme' }, { value: 'none', label: 'None' },
 ]
 
@@ -49,42 +49,49 @@ function draw(canvas: HTMLCanvasElement, capture: CodeCapture, options: Options,
   context.setTransform(scale, 0, 0, scale, 0, 0)
   context.clearRect(0, 0, width, height)
 
-  const ground: Record<Background, string> = { paper: '#f4f4f5', stone: '#d6d3d1', ink: '#18181b', theme: colors.bar, none: 'transparent' }
+  // The same look as Still: square corners, hairlines that stop short of the edges, and (Dots) the Home dot grid.
+  const ground: Record<Background, string> = { dots: colors.editor, paper: '#fafaf8', stone: '#d6d3d1', ink: '#18181b', theme: colors.bar, none: 'transparent' }
   if (options.background !== 'none') {
     context.fillStyle = ground[options.background]
     context.fillRect(0, 0, width, height)
+    if (options.background === 'dots') {
+      context.fillStyle = colors.muted
+      context.globalAlpha = 0.22
+      for (let y = 11; y < height; y += 22) for (let x = 11; x < width; x += 22) { context.beginPath(); context.arc(x, y, 0.9, 0, Math.PI * 2); context.fill() }
+      context.globalAlpha = 1
+    }
     context.save()
-    context.shadowColor = options.background === 'ink' ? 'rgba(0,0,0,0.5)' : 'rgba(24,24,27,0.16)'
-    context.shadowBlur = 36
-    context.shadowOffsetY = 14
-    roundedRect(context, pad, pad, panelWidth, panelHeight, 12)
+    context.shadowColor = options.background === 'ink' ? 'rgba(0,0,0,0.45)' : 'rgba(24,24,27,0.10)'
+    context.shadowBlur = 30
+    context.shadowOffsetY = 10
+    roundedRect(context, pad, pad, panelWidth, panelHeight, 0)
     context.fillStyle = colors.editor
     context.fill()
     context.restore()
   }
-  roundedRect(context, pad, pad, panelWidth, panelHeight, 12)
+  roundedRect(context, pad, pad, panelWidth, panelHeight, 0)
   context.fillStyle = colors.editor
   context.fill()
   context.strokeStyle = colors.line
   context.lineWidth = 1
-  roundedRect(context, pad + 0.5, pad + 0.5, panelWidth - 1, panelHeight - 1, 12)
-  context.stroke()
+  context.strokeRect(pad + 0.5, pad + 0.5, panelWidth - 1, panelHeight - 1)
 
   if (options.frame) {
-    for (let index = 0; index < 3; index++) {
-      context.beginPath()
-      context.arc(pad + 22 + index * 16, pad + bar / 2, 4.5, 0, Math.PI * 2)
-      context.fillStyle = colors.line
-      context.fill()
-    }
-    context.font = `${Math.round(size * 0.86)}px ${font}`
-    context.fillStyle = colors.muted
-    context.textAlign = 'center'
     context.textBaseline = 'middle'
-    context.fillText(options.title, pad + panelWidth / 2, pad + bar / 2)
+    context.font = `500 ${Math.round(size * 0.86)}px ${font}`
+    context.fillStyle = colors.ink
+    context.textAlign = 'left'
+    context.fillText(options.title, pad + innerX, pad + bar / 2)
+    // [still] on the right, quietly.
+    context.font = `${Math.round(size * 0.8)}px ${font}`
+    context.textAlign = 'right'
+    context.fillStyle = colors.muted
+    context.globalAlpha = 0.7
+    context.fillText('[still]', pad + panelWidth - innerX, pad + bar / 2)
+    context.globalAlpha = 1
     context.textAlign = 'left'
     context.fillStyle = colors.line
-    context.fillRect(pad, pad + bar, panelWidth, 1)
+    context.fillRect(pad + innerX, pad + bar, panelWidth - innerX * 2, 1)
   }
 
   const palette: Record<TokenKind, string> = {
@@ -123,8 +130,8 @@ export default function CodeShot({ capture, onClose, notify }: { capture: CodeCa
   const [options, setOptions] = useState<Options>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('still.codeshot') ?? '{}')
-      return { background: 'paper', padding: 56, frame: true, numbers: false, fontSize: 15, ...saved, title: fileName(capture.path) }
-    } catch { return { background: 'paper', padding: 56, frame: true, numbers: false, fontSize: 15, title: fileName(capture.path) } }
+      return { background: 'dots', padding: 56, frame: true, numbers: false, fontSize: 15, ...saved, title: fileName(capture.path) }
+    } catch { return { background: 'dots', padding: 56, frame: true, numbers: false, fontSize: 15, title: fileName(capture.path) } }
   })
   const set = (change: Partial<Options>) => setOptions(value => ({ ...value, ...change }))
   const font = settings.editorFont + ', "JetBrains Mono Variable", ui-monospace, monospace'
@@ -179,7 +186,7 @@ export default function CodeShot({ capture, onClose, notify }: { capture: CodeCa
         <div className="shot-row"><span>Background</span><Segmented label="Background" value={options.background} onChange={background => set({ background })} options={backgrounds} /></div>
         <div className="shot-row"><span>Padding</span><Segmented label="Padding" value={options.padding} onChange={padding => set({ padding })} options={[{ value: 32, label: 'S' }, { value: 56, label: 'M' }, { value: 88, label: 'L' }]} /></div>
         <div className="shot-row"><span>Text size</span><Segmented label="Text size" value={options.fontSize} onChange={fontSize => set({ fontSize })} options={[{ value: 13, label: '13' }, { value: 15, label: '15' }, { value: 18, label: '18' }]} /></div>
-        <Toggle label="Window bar with title" checked={options.frame} onChange={frame => set({ frame })} />
+        <Toggle label="Title bar" checked={options.frame} onChange={frame => set({ frame })} />
         <Toggle label="Line numbers" checked={options.numbers} onChange={numbers => set({ numbers })} />
         <p className="help">Colours follow the current theme ({theme.name}). Images are saved at twice the screen size so they stay sharp.</p>
       </div>

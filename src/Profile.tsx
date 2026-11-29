@@ -59,6 +59,19 @@ function hue(text: string) {
   return Math.abs(hash) % 40
 }
 
+/** The profiler's header: which kind of profile (Time or Memory, as quiet tabs), what it found, and Run again. */
+function ProfileHead({ memory, running, canRun, onRun, children, extra }: { memory: boolean; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; children: React.ReactNode; extra?: React.ReactNode }) {
+  return <div className="dbg-bar prof-head">
+    <span className="prof-modes" role="tablist" aria-label="Kind of profile">
+      <button role="tab" aria-selected={!memory} className={!memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(false)} title="Where the time goes (flame graph)">Time</button>
+      <button role="tab" aria-selected={memory} className={memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(true)} title="Which lines hold memory">Memory</button>
+    </span>
+    <span className="dbg-status">{children}</span>
+    {extra}
+    <button className="text-btn prof-run" disabled={!canRun || running} onClick={() => onRun(memory)}><Icon glyph={Play} size={12} />{running ? 'Running…' : 'Run again'}</button>
+  </div>
+}
+
 export function ProfilePanel(props: {
   data: ProfileData | MemoryData | null; path: string | null; running: boolean; canRun: boolean; why?: string
   onRun: (memory: boolean) => void; onOpen: (file: string, line: number) => void
@@ -70,11 +83,7 @@ export function ProfilePanel(props: {
 function MemoryPanel({ data, path, running, canRun, onRun, onOpen }: { data: MemoryData; path: string | null; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; onOpen: (file: string, line: number) => void }) {
   const largest = Math.max(1, ...data.top.map(item => item.size))
   return <div className="profile">
-    <div className="dbg-bar tests-bar">
-      <button className="text-btn" disabled={!canRun || running} onClick={() => onRun(false)}><Icon glyph={Play} size={12} />Time</button>
-      <button className="text-btn primary" disabled={!canRun || running} onClick={() => onRun(true)}><Icon glyph={Play} size={12} />Memory</button>
-      <span className="dbg-status">{running ? 'Running and recording allocations…' : `${path ?? ''} · peak ${bytes(data.peak)} · ${bytes(data.current)} still held at the end · ${data.elapsed.toFixed(2)} s`}</span>
-    </div>
+    <ProfileHead memory running={running} canRun={canRun} onRun={onRun}>{running ? 'Running and recording allocations…' : `${path ?? ''} · peak ${bytes(data.peak)} · ${bytes(data.current)} still held at the end · ${data.elapsed.toFixed(2)} s`}</ProfileHead>
     <div className="profile-body">
       <p className="flame-hover">Lines that allocated the memory still held when the program ended, largest first. Double-click a row to open the line.</p>
       <table className="profile-table memory-table">
@@ -120,15 +129,10 @@ function TimePanel({ data, path, running, canRun, why, onRun, onOpen }: {
   const depth = laid.reduce((max, bar) => Math.max(max, bar.depth + 1), 0)
   const shown = hover ? label(hover) : null
   return <div className="profile">
-    <div className="dbg-bar tests-bar">
-      <button className="text-btn primary" disabled={!canRun || running} onClick={() => onRun(false)}><Icon glyph={Play} size={12} />{data ? 'Time' : 'Profile this file'}</button>
-      <button className="text-btn" disabled={!canRun || running} onClick={() => onRun(true)}>Memory</button>
-      {focus && <button className="text-btn" onClick={() => setFocus(null)}>Show everything</button>}
-      <span className="dbg-status">
-        {running ? 'Running under the profiler…' : !data ? (canRun ? 'Runs the file and samples where time goes, about every millisecond.' : why)
-          : `${path ?? ''} · ${data.elapsed.toFixed(2)} s · ${tree?.total ?? 0} samples`}
-      </span>
-    </div>
+    <ProfileHead memory={false} running={running} canRun={canRun} onRun={onRun} extra={focus && <button className="text-btn" onClick={() => setFocus(null)}>Show everything</button>}>
+      {running ? 'Running under the profiler…' : !data ? (canRun ? 'Runs the file and samples where time goes, about every millisecond.' : why)
+        : `${path ?? ''} · ${data.elapsed.toFixed(2)} s · ${tree?.total ?? 0} samples`}
+    </ProfileHead>
     {!data ? <p className="dbg-empty tests-empty"><Icon glyph={Flame} size={13} /> {canRun ? 'Profile a Python file to see a flame graph of where its time goes.' : why}</p> : <div className="profile-body">
       <div className="flame" style={{ height: Math.max(depth, 1) * ROW + 4 }} onMouseLeave={() => setHover(null)}>
         {laid.map(bar => {

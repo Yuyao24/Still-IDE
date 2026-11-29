@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
 import { Braces, Coffee, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
 
 export const IconContext = createContext(1.5)
@@ -42,11 +42,43 @@ export interface MenuItem {
 export type MenuEntry = MenuItem | 'separator'
 
 /** A small popup menu anchored at a point. Arrow keys move, Enter chooses, → opens a submenu, ← and Escape go back. */
+/** Whether a dialog, menu or palette matching `selector` is open, not counting the fading copy a
+ *  closing one leaves behind for a moment (so shortcuts work straight after closing it). */
+export function overlayOpen(selector: string) {
+  return [...document.querySelectorAll(selector)].some(element => !element.closest('.is-exiting'))
+}
+
+/** A closing animation for anything that simply unmounts (a dialog, a menu, settings): a copy of it
+ *  is left where it was for a moment and fades out, whichever way it was closed. */
+export function useExitAnimation(ref: RefObject<HTMLElement | null>, ms = 170) {
+  useLayoutEffect(() => {
+    const node = ref.current
+    return () => {
+      const parent = node?.parentNode
+      if (!node || !parent || !node.isConnected || document.documentElement.classList.contains('reduce-motion')) return
+      const copy = node.cloneNode(true) as HTMLElement
+      copy.classList.add('is-exiting')
+      copy.setAttribute('aria-hidden', 'true')
+      copy.removeAttribute('id')
+      copy.style.pointerEvents = 'none'
+      parent.insertBefore(copy, node)
+      setTimeout(() => copy.remove(), ms)
+    }
+  }, [])
+}
+/** Wraps content that should fade out when it goes away (see useExitAnimation). */
+export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: number }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useExitAnimation(ref, ms)
+  return <div ref={ref} className="exit-wrap">{children}</div>
+}
+
 export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useExitAnimation(ref, 120)
   useLayoutEffect(() => {
     const node = ref.current
     if (!node) return
@@ -119,6 +151,8 @@ export interface MenuState { x: number; y: number; items: MenuEntry[] }
 /** Centered modal sheet with a header and close button. */
 export function Modal({ title, onClose, children, wide, className = '' }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string }) {
   const ref = useRef<HTMLElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
+  useExitAnimation(backdrop)
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const node = ref.current
@@ -126,7 +160,7 @@ export function Modal({ title, onClose, children, wide, className = '' }: { titl
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
-  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section ref={ref} className={'sheet ' + (wide ? 'sheet-wide ' : '') + className} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></header>

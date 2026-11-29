@@ -7,7 +7,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
-import { Minus, Plus, Scan } from 'lucide-react'
+import { Minus, Plus, Scan, StickyNote } from 'lucide-react'
 import { IconButton } from './ui'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
@@ -39,46 +39,125 @@ export function viewerTakesZoom(element?: Element | null) {
   return Boolean(hovered) && (!element || hovered === element)
 }
 
-const clampZoom = (value: number) => Math.max(0.1, Math.min(8, Math.round(value * 100) / 100))
-/** Ctrl+wheel (and trackpad pinch) and Ctrl+= / - / 0 zoom a viewer, keeping the point under the
- *  pointer where it is. `reset` is what Ctrl+0 goes back to. */
-function useViewerZoom(host: RefObject<HTMLElement | null>, scale: number, setZoom: (next: number | 'fit') => void, reset: number | 'fit' = 'fit') {
+const clampZoom = (value: number) => Math.max(0.1, Math.min(8, value))
+export type Zoom = number | 'fit' | 'page'
+
+/** Where each open file's viewer was (zoom and scroll), so switching away and back keeps it. Cleared
+ *  when the file's tab is closed (forgetViewer). */
+const viewerMemory = new Map<string, { zoom: Zoom; left: number; top: number }>()
+export function forgetViewer(key: string) {
+  // After the viewer has unmounted (it saves its place as it goes).
+  const forget = () => { for (const name of [...viewerMemory.keys()]) if (name === key || name.startsWith(key + '#')) viewerMemory.delete(name) }
+  forget()
+  setTimeout(forget, 60)
+}
+function useViewerMemory(key: string | undefined, host: RefObject<HTMLElement | null>, zoom: Zoom) {
+  const latest = useRef(zoom)
+  latest.current = zoom
+  // Keep the scroll position as it changes, and the zoom.
+  useEffect(() => {
+    const element = host.current
+    if (!key || !element) return
+    const save = () => viewerMemory.set(key, { zoom: latest.current, left: element.scrollLeft, top: element.scrollTop })
+    element.addEventListener('scroll', save, { passive: true })
+    return () => { save(); element.removeEventListener('scroll', save) }
+  }, [key, host])
+  useEffect(() => {
+    if (!key) return
+    const element = host.current
+    viewerMemory.set(key, { zoom, left: element?.scrollLeft ?? 0, top: element?.scrollTop ?? 0 })
+  }, [zoom, key])
+}
+
+/** Ctrl+wheel, trackpad pinch (which arrives as Ctrl+wheel, or as gesture events on a Mac), a two-finger
+ *  pinch on a touch screen, and Ctrl+= / - / 0 zoom a viewer around the pointer. `reset` is Ctrl+0. */
+function useViewerZoom(host: RefObject<HTMLElement | null>, scale: number, setZoom: (next: Zoom) => void, reset: Zoom = 'page') {
   const latest = useRef({ scale, setZoom, reset })
   latest.current = { scale, setZoom, reset }
   const pending = useRef<{ x: number; y: number; left: number; top: number; ratio: number } | null>(null)
   useEffect(() => {
     const element = host.current
     if (!element) return
-    const zoomTo = (target: number | 'fit', clientX?: number, clientY?: number) => {
-      const { scale: current, setZoom: set } = latest.current
-      if (target === 'fit') { pending.current = null; set('fit'); return }
-      const next = clampZoom(target)
-      if (next === current) return
+    // The exact scale during a gesture: many tiny steps must add up, not round away.
+    let exact = 0, exactAt = 0, frame = 0
+    let queued: { scale: number; x: number; y: number } | null = null
+    const apply = () => {
+      frame = 0
+      if (!queued) return
+      const { scale: target, x, y } = queued
+      queued = null
+      const current = latest.current.scale
+      if (Math.abs(target - current) < 0.0005) return
       const box = element.getBoundingClientRect()
-      const x = (clientX ?? box.left + box.width / 2) - box.left, y = (clientY ?? box.top + box.height / 2) - box.top
-      pending.current = { x, y, left: element.scrollLeft, top: element.scrollTop, ratio: next / current }
-      set(next)
+      pending.current = { x: x - box.left, y: y - box.top, left: element.scrollLeft, top: element.scrollTop, ratio: target / current }
+      latest.current.setZoom(target)
     }
+    const zoomTo = (target: Zoom, clientX?: number, clientY?: number) => {
+      if (typeof target !== 'number') { pending.current = null; exact = 0; latest.current.setZoom(target); return }
+      const box = element.getBoundingClientRect()
+      exact = clampZoom(target); exactAt = performance.now()
+      queued = { scale: exact, x: clientX ?? box.left + box.width / 2, y: clientY ?? box.top + box.height / 2 }
+      if (!frame) frame = requestAnimationFrame(apply)
+    }
+    const base = () => exact && performance.now() - exactAt < 400 ? exact : latest.current.scale
     const wheel = (event: WheelEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return
       // Also stops the web view zooming the whole window.
       event.preventDefault()
-      const step = event.deltaMode === 1 ? event.deltaY * 0.05 : event.deltaY * 0.0025
-      zoomTo(latest.current.scale * Math.exp(-Math.max(-0.5, Math.min(0.5, step))), event.clientX, event.clientY)
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 400 : event.deltaY
+      // Pinches send many small deltas; a mouse wheel notch is ~100 and is capped to one comfortable step.
+      zoomTo(base() * Math.exp(-Math.max(-0.2, Math.min(0.2, delta * 0.01))), event.clientX, event.clientY)
     }
+    // Safari / WKWebView (macOS) report trackpad pinches as gesture events with a scale.
+    let gestureBase = 1
+    const gestureStart = (event: Event) => { event.preventDefault(); gestureBase = latest.current.scale }
+    const gestureChange = (event: Event) => {
+      event.preventDefault()
+      const gesture = event as Event & { scale: number; clientX: number; clientY: number }
+      zoomTo(gestureBase * gesture.scale, gesture.clientX, gesture.clientY)
+    }
+    // Touch screens: two fingers.
+    const touches = new Map<number, { x: number; y: number }>()
+    let pinch: { distance: number; scale: number } | null = null
+    const spread = () => { const [a, b] = [...touches.values()]; return { distance: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }
+    const down = (event: PointerEvent) => {
+      if (!element.contains(document.activeElement)) element.focus({ preventScroll: true })
+      if (event.pointerType !== 'touch') return
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY })
+      if (touches.size === 2) pinch = { distance: spread().distance, scale: latest.current.scale }
+    }
+    const moveTouch = (event: PointerEvent) => {
+      if (!touches.has(event.pointerId)) return
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY })
+      if (pinch && touches.size === 2) { const now = spread(); zoomTo(pinch.scale * now.distance / Math.max(1, pinch.distance), now.x, now.y) }
+    }
+    const up = (event: PointerEvent) => { touches.delete(event.pointerId); if (touches.size < 2) pinch = null }
     const key = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || !['=', '+', '-', '_', '0'].includes(event.key) || !viewerTakesZoom(element)) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      const current = latest.current.scale
       if (event.key === '0') zoomTo(latest.current.reset)
-      else zoomTo(event.key === '-' || event.key === '_' ? current / 1.2 : current * 1.2)
+      else zoomTo(base() * (event.key === '-' || event.key === '_' ? 1 / 1.2 : 1.2))
     }
-    const grab = () => { if (!element.contains(document.activeElement)) element.focus({ preventScroll: true }) }
     element.addEventListener('wheel', wheel, { passive: false })
-    element.addEventListener('pointerdown', grab)
+    element.addEventListener('gesturestart', gestureStart)
+    element.addEventListener('gesturechange', gestureChange)
+    element.addEventListener('pointerdown', down)
+    element.addEventListener('pointermove', moveTouch)
+    element.addEventListener('pointerup', up)
+    element.addEventListener('pointercancel', up)
     window.addEventListener('keydown', key, true)
-    return () => { element.removeEventListener('wheel', wheel); element.removeEventListener('pointerdown', grab); window.removeEventListener('keydown', key, true) }
+    return () => {
+      cancelAnimationFrame(frame)
+      element.removeEventListener('wheel', wheel)
+      element.removeEventListener('gesturestart', gestureStart)
+      element.removeEventListener('gesturechange', gestureChange)
+      element.removeEventListener('pointerdown', down)
+      element.removeEventListener('pointermove', moveTouch)
+      element.removeEventListener('pointerup', up)
+      element.removeEventListener('pointercancel', up)
+      window.removeEventListener('keydown', key, true)
+    }
   }, [host])
   useLayoutEffect(() => {
     const element = host.current, at = pending.current
@@ -89,26 +168,49 @@ function useViewerZoom(host: RefObject<HTMLElement | null>, scale: number, setZo
   }, [scale])
 }
 
-function ZoomTools({ scale, fit, onZoom, children }: { scale: number; fit: boolean; onZoom: (next: number | 'fit') => void; children?: React.ReactNode }) {
-  return <div className="pdf-tools">
+/** The zoom controls show while the pointer moves over the viewer (or the zoom changes), and fade
+ *  away after a couple of seconds. */
+function useIdleTools(host: RefObject<HTMLElement | null>, nudge: unknown) {
+  const [shown, setShown] = useState(true)
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useEffect(() => {
+    const wake = () => {
+      setShown(true)
+      clearTimeout(timer.current)
+      timer.current = setTimeout(() => { if (!host.current?.parentElement?.querySelector('.pdf-tools:hover')) setShown(false) }, 1800)
+    }
+    wake()
+    const element = host.current?.parentElement
+    element?.addEventListener('pointermove', wake)
+    return () => { element?.removeEventListener('pointermove', wake); clearTimeout(timer.current) }
+  }, [host, nudge])
+  return shown
+}
+
+const modKey = () => (navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl')
+function ZoomTools({ scale, mode, onZoom, shown = true, children, page = true }: { scale: number; mode: Zoom; onZoom: (next: Zoom) => void; shown?: boolean; children?: React.ReactNode; page?: boolean }) {
+  return <div className={'pdf-tools' + (shown ? '' : ' is-idle')}>
     {children}
-    <IconButton glyph={Minus} label={'Zoom out (' + (navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl') + '+-)'} onClick={() => onZoom(clampZoom(scale / 1.2))} />
+    <IconButton glyph={Minus} label={'Zoom out (' + modKey() + '+-)'} onClick={() => onZoom(clampZoom(scale / 1.2))} />
     <button className="pdf-zoom" onClick={() => onZoom(1)} title="Actual size">{Math.round(scale * 100)}%</button>
-    <IconButton glyph={Plus} label={'Zoom in (' + (navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl') + '+=)'} onClick={() => onZoom(clampZoom(scale * 1.2))} />
-    <IconButton glyph={Scan} label="Fit" className={fit ? 'is-on' : ''} onClick={() => onZoom('fit')} />
+    <IconButton glyph={Plus} label={'Zoom in (' + modKey() + '+=)'} onClick={() => onZoom(clampZoom(scale * 1.2))} />
+    {page && <IconButton glyph={StickyNote} label={'Whole page (' + modKey() + '+0)'} className={mode === 'page' ? 'is-on' : ''} onClick={() => onZoom('page')} />}
+    <IconButton glyph={Scan} label="Fit width" className={mode === 'fit' ? 'is-on' : ''} onClick={() => onZoom('fit')} />
   </div>
 }
 
 // ---- PDF ----
 interface PageBox { width: number; height: number }
 
-export function PdfView({ data, label }: { data: Uint8Array | null; label?: string }) {
+export function PdfView({ data, label, memory }: { data: Uint8Array | null; label?: string; memory?: string }) {
   const host = useRef<HTMLDivElement>(null)
   const [doc, setDoc] = useState<pdfjs.PDFDocumentProxy | null>(null)
   const [boxes, setBoxes] = useState<PageBox[]>([])
   const [error, setError] = useState<string | null>(null)
-  const [zoom, setZoom] = useState<number | 'fit'>('fit')
+  const remembered = useRef(memory ? viewerMemory.get(memory) : undefined)
+  const [zoom, setZoom] = useState<Zoom>(remembered.current?.zoom ?? 'page')
   const [width, setWidth] = useState(800)
+  const [height, setHeight] = useState(600)
   const [page, setPage] = useState(1)
   const keep = useRef<{ top: number; height: number } | null>(null)
   const shown = useRef<pdfjs.PDFDocumentLoadingTask | null>(null)
@@ -142,9 +244,9 @@ export function PdfView({ data, label }: { data: Uint8Array | null; label?: stri
   useEffect(() => {
     const element = host.current
     if (!element) return
-    const observer = new ResizeObserver(() => setWidth(element.clientWidth))
+    const observer = new ResizeObserver(() => { setWidth(element.clientWidth); setHeight(element.clientHeight) })
     observer.observe(element)
-    setWidth(element.clientWidth)
+    setWidth(element.clientWidth); setHeight(element.clientHeight)
     return () => observer.disconnect()
   }, [])
 
@@ -153,12 +255,22 @@ export function PdfView({ data, label }: { data: Uint8Array | null; label?: stri
     if (scroller && keep.current) {
       scroller.scrollTop = keep.current.top * (scroller.scrollHeight / Math.max(1, keep.current.height))
       keep.current = null
+    } else if (scroller && remembered.current && boxes.length) {
+      // Back on a document seen earlier: where it was.
+      scroller.scrollLeft = remembered.current.left
+      scroller.scrollTop = remembered.current.top
+      remembered.current = undefined
     }
   }, [boxes])
 
   const widest = Math.max(1, ...boxes.map(box => box.width))
-  const scale = zoom === 'fit' ? Math.max(0.2, (width - 48) / widest) : zoom
+  const tallest = Math.max(1, ...boxes.map(box => box.height))
+  // Fit width fills the pane; whole page (the default) shows a full page, which is further out on wide panes.
+  const fitWidth = Math.max(0.1, (width - 48) / widest)
+  const scale = zoom === 'fit' ? fitWidth : zoom === 'page' ? Math.max(0.1, Math.min(fitWidth, (height - 48) / tallest)) : zoom
   useViewerZoom(host, scale, setZoom)
+  useViewerMemory(memory, host, zoom)
+  const toolsShown = useIdleTools(host, zoom)
   function onScroll() {
     const scroller = host.current
     if (!scroller) return
@@ -174,7 +286,7 @@ export function PdfView({ data, label }: { data: Uint8Array | null; label?: stri
         : !doc ? <p className="doc-message">Opening {label ?? 'the PDF'}…</p>
           : boxes.map((box, index) => <PdfPage key={index} doc={doc} number={index + 1} box={box} scale={scale} />)}
     </div>
-    {doc && <ZoomTools scale={scale} fit={zoom === 'fit'} onZoom={setZoom}><span className="pdf-page-count">{page} / {boxes.length}</span></ZoomTools>}
+    {doc && <ZoomTools scale={scale} mode={zoom} onZoom={setZoom} shown={toolsShown}><span className="pdf-page-count">{page} / {boxes.length}</span></ZoomTools>}
   </div>
 }
 
@@ -189,11 +301,14 @@ function PdfPage({ doc, number, box, scale }: { doc: pdfjs.PDFDocumentProxy; num
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
+  const rendered = useRef(false)
   useEffect(() => {
     if (!visible || !canvas.current) return
     let cancelled = false
     let task: ReturnType<pdfjs.PDFPageProxy['render']> | null = null
-    void doc.getPage(number).then(pdfPage => {
+    // While zooming, the old picture stretches with the page; it's drawn sharp once the zoom rests.
+    const wait = rendered.current ? 140 : 0
+    const timer = setTimeout(() => void doc.getPage(number).then(pdfPage => {
       if (cancelled || !canvas.current) return
       const ratio = window.devicePixelRatio || 1
       const viewport = pdfPage.getViewport({ scale: scale * ratio })
@@ -201,9 +316,9 @@ function PdfPage({ doc, number, box, scale }: { doc: pdfjs.PDFDocumentProxy; num
       target.width = Math.floor(viewport.width)
       target.height = Math.floor(viewport.height)
       task = pdfPage.render({ canvas: target, viewport })
-      task.promise.catch(() => {})
-    })
-    return () => { cancelled = true; task?.cancel() }
+      task.promise.then(() => { rendered.current = true }, () => {})
+    }), wait)
+    return () => { cancelled = true; clearTimeout(timer); task?.cancel() }
   }, [doc, number, scale, visible])
   return <div className="pdf-page" ref={holder} style={{ width: box.width * scale, height: box.height * scale }}>
     <canvas ref={canvas} style={{ width: '100%', height: '100%' }} aria-label={'Page ' + number} />
@@ -213,7 +328,8 @@ function PdfPage({ doc, number, box, scale }: { doc: pdfjs.PDFDocumentProxy; num
 // ---- Images ----
 export function ImageView({ data, path }: { data: Uint8Array | null; path: string }) {
   const host = useRef<HTMLDivElement>(null)
-  const [zoom, setZoom] = useState<number | 'fit'>('fit')
+  const remembered = useRef(viewerMemory.get(path))
+  const [zoom, setZoom] = useState<Zoom>(remembered.current?.zoom ?? 'page')
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
   const [box, setBox] = useState({ width: 800, height: 600 })
   const url = useMemo(() => {
@@ -231,38 +347,48 @@ export function ImageView({ data, path }: { data: Uint8Array | null; path: strin
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-  // Fit: as large as fits, but never blown up past actual size.
-  const fitScale = size ? Math.min(1, (box.width - 48) / size.width, (box.height - 48) / size.height) : 1
-  const scale = zoom === 'fit' ? Math.max(0.01, fitScale) : zoom
+  useEffect(() => {
+    const element = host.current, at = remembered.current
+    if (!element || !at || !size) return
+    element.scrollLeft = at.left; element.scrollTop = at.top
+    remembered.current = undefined
+  }, [size])
+  // Whole picture (the default): as large as fits, never blown up past actual size. Fit width fills the width.
+  const fitWidth = size ? (box.width - 48) / size.width : 1
+  const scale = zoom === 'page' ? Math.max(0.01, size ? Math.min(1, fitWidth, (box.height - 48) / size.height) : 1) : zoom === 'fit' ? Math.max(0.01, fitWidth) : zoom
   useViewerZoom(host, scale, setZoom)
-  return <div className="image-frame"><div className="image-view" ref={host} data-zoom tabIndex={-1} onDoubleClick={() => setZoom(zoom === 'fit' ? 1 : 'fit')} title="Ctrl+scroll or Ctrl+= / - to zoom; double-click for actual size">
+  useViewerMemory(path, host, zoom)
+  const toolsShown = useIdleTools(host, zoom)
+  return <div className="image-frame"><div className="image-view" ref={host} data-zoom tabIndex={-1} onDoubleClick={() => setZoom(zoom === 'page' ? 1 : 'page')} title="Ctrl+scroll, pinch or Ctrl+= / - to zoom; double-click for actual size">
     {url ? <img src={url} alt={path} draggable={false} style={size ? { width: size.width * scale, height: size.height * scale } : undefined}
       onLoad={event => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <p className="doc-message">Opening the image…</p>}
   </div>
-    {size && <ZoomTools scale={scale} fit={zoom === 'fit'} onZoom={setZoom}>
+    {size && <ZoomTools scale={scale} mode={zoom} onZoom={setZoom} shown={toolsShown}>
       <span className="pdf-page-count">{size.width} × {size.height}{data ? ' · ' + (data.length / 1024).toFixed(data.length > 10240 ? 0 : 1) + ' KB' : ''}</span>
     </ZoomTools>}
   </div>
 }
 
 /** SVG files are edited as text; the preview draws them (scripts and event handlers removed). */
-export function SvgView({ text }: { text: string }) {
+export function SvgView({ text, memory }: { text: string; memory?: string }) {
   const host = useRef<HTMLDivElement>(null)
-  const [zoom, setZoom] = useState<number | 'fit'>(1)
-  const scale = zoom === 'fit' ? 1 : zoom
+  const [zoom, setZoom] = useState<Zoom>(() => (memory && viewerMemory.get(memory)?.zoom) || 1)
+  const scale = typeof zoom === 'number' ? zoom : 1
   useViewerZoom(host, scale, setZoom, 1)
+  useViewerMemory(memory, host, zoom)
+  const toolsShown = useIdleTools(host, zoom)
   const clean = useMemo(() => DOMPurify.sanitize(text, { USE_PROFILES: { svg: true, svgFilters: true } }), [text])
   return <div className="image-frame"><div className="image-view svg-view" ref={host} data-zoom tabIndex={-1}>
     <div className="svg-art" style={{ zoom: scale }} dangerouslySetInnerHTML={{ __html: clean }} />
   </div>
-    <ZoomTools scale={scale} fit={zoom === 'fit' || zoom === 1} onZoom={next => setZoom(next === 'fit' ? 1 : next)} />
+    <ZoomTools scale={scale} mode={zoom} page={false} shown={toolsShown} onZoom={next => setZoom(typeof next === 'number' ? next : 1)} />
   </div>
 }
 
 // ---- LaTeX ----
 export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string; notes?: string[] }
 
-export function TexPreview({ text, result, compiling, onJump }: { text: string; result: TexResult | null; compiling: boolean; onJump: (line: number) => void }) {
+export function TexPreview({ text, result, compiling, onJump, memory }: { text: string; result: TexResult | null; compiling: boolean; onJump: (line: number) => void; memory?: string }) {
   const pdf = useMemo(() => result?.pdf ? fromBase64(result.pdf) : null, [result?.pdf])
   const rough = useMemo(() => result && !result.engine ? texToHtml(text) : '', [text, result])
   const failed = Boolean(result && result.engine && !pdf)
@@ -279,7 +405,7 @@ export function TexPreview({ text, result, compiling, onJump }: { text: string; 
     {result?.errors.length ? <div className="tex-errors">{result.errors.slice(0, 20).map((item, index) => <button key={index} onClick={() => onJump(item.line)}><b>{item.line ? 'Line ' + item.line : 'TeX'}</b> {item.message}</button>)}</div> : null}
     {result && !result.engine
       ? <div className="doc-preview"><article className="doc-body doc-markdown tex-rough" dangerouslySetInnerHTML={{ __html: rough }} /></div>
-      : pdf ? <PdfView data={pdf} label="the compiled PDF" />
+      : pdf ? <PdfView data={pdf} label="the compiled PDF" memory={memory} />
         : compiling || !result ? <p className="doc-message">Compiling…</p>
           : result.errors.length ? <p className="doc-message">No PDF yet. Fix the errors above and save.</p>
             // No errors Still could read: show what TeX said, so the reason is visible.
