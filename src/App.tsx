@@ -71,9 +71,11 @@ export default function App() {
     // The window comes back the way it was left: maximized or fullscreen.
     let saved: { maximized?: boolean; fullscreen?: boolean } = {}
     try { saved = JSON.parse(localStorage.getItem('still.window') || '{}') } catch { /* storage unavailable */ }
-    const restore = saved.fullscreen ? window.setFullscreen(true) : saved.maximized ? window.maximize() : Promise.resolve()
+    // Shown first, then maximized or made fullscreen: sized while still hidden, Windows could leave the web view a
+    // pixel short of the screen (a bright line at the bottom, with an auto-hiding taskbar) until it was dragged again.
+    const restore = () => saved.fullscreen ? window.setFullscreen(true) : saved.maximized ? window.maximize() : Promise.resolve()
     // Not requestAnimationFrame: a hidden page gets no frames, so it would never fire.
-    const timer = setTimeout(() => { void restore.catch(() => {}).finally(() => { void window.show().catch(() => {}) }) }, 30)
+    const timer = setTimeout(() => { void window.show().catch(() => {}).finally(() => { void restore().catch(() => {}) }) }, 30)
     let pending: ReturnType<typeof setTimeout> | undefined
     const remember = () => {
       clearTimeout(pending)
@@ -169,7 +171,7 @@ export default function App() {
     if (view) { view.call(document, () => new Promise<void>(resolve => { apply(); setTimeout(resolve, 60) })); return }
     root.classList.add('theme-fading')
     apply()
-    setTimeout(() => root.classList.remove('theme-fading'), 480)
+    setTimeout(() => root.classList.remove('theme-fading'), 300)
   }, [theme, settings, update])
 
   const openRemote = useCallback(async (host: SshHost, path: string) => {

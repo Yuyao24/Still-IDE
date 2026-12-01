@@ -1655,8 +1655,8 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 @media (max-width: 760px) { .proj-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Switching light and dark fades (see App.toggleTheme). */
-::view-transition-old(root), ::view-transition-new(root) { animation-duration: 380ms; animation-timing-function: var(--ease); }
-.theme-fading, .theme-fading *, .theme-fading *::before, .theme-fading *::after { transition: background-color 380ms var(--ease), color 380ms var(--ease), border-color 380ms var(--ease), fill 380ms var(--ease), stroke 380ms var(--ease) !important; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 220ms; animation-timing-function: var(--ease); }
+.theme-fading, .theme-fading *, .theme-fading *::before, .theme-fading *::after { transition: background-color 220ms var(--ease), color 220ms var(--ease), border-color 220ms var(--ease), fill 220ms var(--ease), stroke 220ms var(--ease) !important; }
 
 /* ---- Floating surfaces: hairlines stop short of the edges (menus, palette, dialogs, settings) ---- */
 .menu { padding: 5px; }
