@@ -93,7 +93,7 @@ mark { background: var(--accent-fill); color: var(--ink); outline: 1px solid var
 .still-mark { flex: none; --mark-soft: color-mix(in srgb, var(--ink) 30%, var(--editor-solid, var(--editor))); }
 .still-mark .mark-orbit { fill: none; stroke: var(--mark-soft); stroke-width: 1px; vector-effect: non-scaling-stroke; }
 .still-mark .mark-orbit { opacity: .85; }
-.still-mark .mark-orbit.outer { opacity: .4; }
+.still-mark .mark-orbit.outer { opacity: .7; }
 .still-mark .mark-planet { fill: none; stroke: var(--ink); stroke-width: 2.4; }
 .still-mark .mark-moon { fill: var(--mark-soft); }
 .still-mark .mark-moon.bright { fill: var(--ink); }

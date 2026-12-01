@@ -4,7 +4,7 @@ name: Build Still
 # - Every push to main: the installers are attached, as plain files, to the "Latest build"
 #   pre-release on the repository's Releases page (one click downloads Still_x.y.z_x64-setup.exe).
 # - Every run also keeps a copy under the run's "Artifacts" (GitHub zips those; inside is just the installer).
-# - Pushing a tag like v0.4.0: installers are also attached to a draft GitHub Release.
+# - Pushing a tag like v5.0.0: installers are also attached to a draft GitHub Release.
 
 on:
   push:
@@ -59,10 +59,10 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      # Every build gets a higher version (0.4.<run number>), so installed copies see it as an update.
+      # Every build gets a higher version (5.0.<run number>), so installed copies see it as an update.
       - name: Stamp the version
         shell: bash
-        run: node -e "const f='src-tauri/tauri.conf.json';const c=JSON.parse(require('fs').readFileSync(f));c.version='0.4.${{ github.run_number }}';require('fs').writeFileSync(f,JSON.stringify(c,null,2))"
+        run: node -e "const f='src-tauri/tauri.conf.json';const c=JSON.parse(require('fs').readFileSync(f));c.version='5.0.${{ github.run_number }}';require('fs').writeFileSync(f,JSON.stringify(c,null,2))"
 
       # Updates are signed with the key in the TAURI_SIGNING_PRIVATE_KEY secret. Without it, the build still works, just without update files.
       - name: Check for the update signing key
@@ -152,7 +152,7 @@ jobs:
             add("windows-x86_64", pick("-setup.exe.sig"));
             add("darwin-aarch64", pick(".app.tar.gz.sig"));
             add("linux-x86_64", pick(".AppImage.sig"));
-            fs.writeFileSync("../latest.json", JSON.stringify({ version: "0.4." + process.argv[2], notes: "Built from the newest commit on main.", pub_date: new Date().toISOString(), platforms }, null, 2));
+            fs.writeFileSync("../latest.json", JSON.stringify({ version: "5.0." + process.argv[2], notes: "Built from the newest commit on main.", pub_date: new Date().toISOString(), platforms }, null, 2));
           ' "$base" "${{ github.run_number }}"
           cd .. && cat latest.json
           gh release upload latest latest.json --repo "$GITHUB_REPOSITORY" --clobber
