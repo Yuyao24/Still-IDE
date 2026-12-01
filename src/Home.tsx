@@ -29,6 +29,15 @@ function greeting() {
 }
 
 const shortPath = (path: string, homeDir: string) => homeDir && path.startsWith(homeDir) ? '~' + path.slice(homeDir.length) : path
+/** The folder a project outside the projects folder sits in, shortened: ~/Documents/uni, not a whole path. */
+function parentFolder(path: string, homeDir: string) {
+  const separator = path.includes('\\') ? '\\' : '/'
+  const parts = shortPath(path, homeDir).split(separator).filter(Boolean)
+  parts.pop()
+  const shown = parts.length > 3 ? ['…', ...parts.slice(-2)] : parts
+  const folder = (shown[0] === '~' || /^[A-Za-z]:$/.test(shown[0] ?? '') || shown[0] === '…' ? '' : separator) + shown.join(separator)
+  return /^[A-Za-z]:$/.test(folder) ? folder + separator : folder || separator
+}
 
 export default function Home(props: Props) {
   const { theme, settings } = useSettings()
@@ -164,7 +173,7 @@ export default function Home(props: Props) {
     return <div key={project.path} className={'proj-card calm-row' + (project.missing ? ' missing' : '')} onContextMenu={event => showMenu(event, projectMenu(project))}>
       <button className="project-open" onClick={() => { if (!project.missing) void open(project.path) }} disabled={project.missing} title={project.path} onKeyDown={rowKey}>
         <span className="calm-name">{project.name}{project.pinned && <Icon glyph={Pin} size={11} className="project-pin" />}</span>
-        <span className="calm-meta">{project.missing ? 'Missing' : [project.location === 'external' ? 'elsewhere' : '', project.languages.slice(0, 2).join(', '), when].filter(Boolean).join(' · ')}</span>
+        <span className="calm-meta">{project.missing ? 'Missing' : [project.location === 'external' ? 'in ' + parentFolder(project.path, homeDir) : '', project.languages.slice(0, 2).join(', '), when].filter(Boolean).join(' · ')}</span>
       </button>
       <IconButton glyph={Ellipsis} label={'Actions for ' + project.name} className="row-action" onClick={event => showMenu(event, projectMenu(project), true)} />
     </div>

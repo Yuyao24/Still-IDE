@@ -17,8 +17,6 @@
     "core:window:allow-start-dragging",
     "core:webview:allow-set-webview-background-color",
     "core:window:allow-set-background-color",
-    "core:window:allow-set-effects",
-    "core:window:allow-set-theme",
     "core:window:allow-show",
     "dialog:allow-open",
     "core:window:allow-destroy",

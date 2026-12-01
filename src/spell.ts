@@ -7,37 +7,67 @@ import { Decoration, EditorView, ViewPlugin, hoverTooltip, type DecorationSet, t
 import { syntaxTree } from '@codemirror/language'
 
 interface Checker { correct(word: string): boolean; suggest(word: string): string[]; add(word: string): unknown }
-let loading: Promise<Checker> | null = null
-let checker: Checker | null = null
+/** Which English: British and American both count as correct (the default), or just one of them. */
+export type SpellVariant = 'both' | 'uk' | 'us'
+type Dictionary = 'us' | 'uk'
+const checkers: Partial<Record<Dictionary, Checker>> = {}
+const loading: Partial<Record<Dictionary, Promise<Checker>>> = {}
+let variant: SpellVariant = 'both'
 const known = new Map<string, boolean>()
 let added = new Set<string>()
+/** Open spell checkers, so they check again when the variant or the dictionary changes. */
+const live = new Set<{ schedule(delay: number): void }>()
 
-function load(): Promise<Checker> {
-  loading ??= Promise.all([import('nspell'), import('./spell/en.aff?raw'), import('./spell/en.dic?raw')]).then(([module, aff, dic]) => {
-    checker = module.default({ aff: aff.default, dic: dic.default })
+const wanted = (): Dictionary[] => variant === 'both' ? ['us', 'uk'] : [variant]
+const ready = () => wanted().every(id => checkers[id])
+
+function loadOne(id: Dictionary): Promise<Checker> {
+  // The two share an affix file (both are SCOWL's English, release 2020.12.07); only the word lists differ.
+  loading[id] ??= Promise.all([import('nspell'), import('./spell/en.aff?raw'), id === 'us' ? import('./spell/en.dic?raw') : import('./spell/en-gb.dic?raw')]).then(([module, aff, dic]) => {
+    const checker = module.default({ aff: aff.default, dic: dic.default })
     for (const word of added) checker.add(word)
+    checkers[id] = checker
     return checker
   })
-  return loading
+  return loading[id]!
+}
+function load() { return Promise.all(wanted().map(loadOne)) }
+
+/** British, American or both; open files check again with the new choice. */
+export function setSpellVariant(next: SpellVariant) {
+  if (next === variant) return
+  variant = next
+  known.clear()
+  void load().then(() => { for (const view of live) view.schedule(0) })
 }
 
 /** Words you added (Settings keeps them); they count as correct everywhere. */
 export function setSpellWords(words: string[]) {
   added = new Set(words.map(word => word.toLowerCase()))
   known.clear()
-  if (checker) for (const word of added) checker.add(word)
+  for (const checker of Object.values(checkers)) for (const word of added) checker.add(word)
 }
 
 function isCorrect(word: string) {
-  if (!checker) return true
+  if (!ready()) return true
   const lower = word.toLowerCase()
   if (added.has(lower)) return true
   let result = known.get(word)
   if (result === undefined) {
-    result = checker.correct(word) || checker.correct(lower)
+    result = wanted().some(id => checkers[id]!.correct(word) || checkers[id]!.correct(lower))
     known.set(word, result)
   }
   return result
+}
+
+/** Suggestions from each dictionary in use, taking turns so both spellings are offered. */
+function suggestions(word: string) {
+  const lists = wanted().map(id => checkers[id]?.suggest(word) ?? [])
+  const out: string[] = []
+  for (let index = 0; out.length < 6 && lists.some(list => index < list.length); index++) {
+    for (const list of lists) if (list[index] && !out.includes(list[index])) out.push(list[index])
+  }
+  return out.slice(0, 6)
 }
 
 type Kind = 'code' | 'markdown' | 'latex' | 'text'
@@ -142,6 +172,7 @@ export function spellCheck(language: string, onAdd: (word: string) => void): Ext
     timer = 0
     names: Set<string> | null = null
     constructor(readonly view: EditorView) {
+      live.add(this)
       void load().then(() => this.schedule(0))
     }
     update(update: ViewUpdate) {
@@ -155,18 +186,18 @@ export function spellCheck(language: string, onAdd: (word: string) => void): Ext
     schedule(delay: number) {
       clearTimeout(this.timer)
       this.timer = window.setTimeout(() => {
-        if (!checker) return
+        if (!ready()) return
         if (kind === 'code' && !this.names) this.names = codeWords(this.view)
         this.decorations = misspellings(this.view, kind, kind === 'code' ? this.names : null)
         this.view.dispatch({ effects: redraw.of(null) })
       }, delay)
     }
-    destroy() { clearTimeout(this.timer) }
+    destroy() { clearTimeout(this.timer); live.delete(this) }
   }, { decorations: plugin => plugin.decorations })
 
   const tooltip = hoverTooltip((view, pos) => {
     const found = view.plugin(plugin)
-    if (!found || !checker) return null
+    if (!found || !ready()) return null
     let hit: { from: number; to: number } | null = null
     found.decorations.between(pos, pos, (from, to) => { hit = { from, to } })
     if (!hit) return null
@@ -183,23 +214,23 @@ export function spellCheck(language: string, onAdd: (word: string) => void): Ext
         dom.appendChild(title)
         const list = document.createElement('div')
         list.className = 'cm-spell-options'
-        const suggestions = checker!.suggest(word).slice(0, 6)
+        const options = suggestions(word)
         // Keep the word's capitalisation when replacing.
         const shaped = (option: string) => word[0] === word[0].toUpperCase() ? option[0].toUpperCase() + option.slice(1) : option
-        for (const option of suggestions) {
+        for (const option of options) {
           const button = document.createElement('button')
           button.textContent = shaped(option)
           button.onmousedown = event => { event.preventDefault(); view.dispatch({ changes: { from, to, insert: shaped(option) }, userEvent: 'input.spell' }) }
           list.appendChild(button)
         }
-        if (!suggestions.length) { const none = document.createElement('span'); none.textContent = 'No suggestions'; list.appendChild(none) }
+        if (!options.length) { const none = document.createElement('span'); none.textContent = 'No suggestions'; list.appendChild(none) }
         dom.appendChild(list)
         const add = document.createElement('button')
         add.className = 'cm-spell-add'
         add.textContent = 'Add to dictionary'
         add.onmousedown = event => {
           event.preventDefault()
-          added.add(word.toLowerCase()); known.clear(); checker?.add(word)
+          added.add(word.toLowerCase()); known.clear(); for (const checker of Object.values(checkers)) checker.add(word)
           onAdd(word)
           view.dispatch({ effects: refresh.of(null) })
         }

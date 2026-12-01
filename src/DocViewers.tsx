@@ -2,15 +2,34 @@
 // on every platform), images, and LaTeX — compiled to PDF with the TeX installed on the machine,
 // or, without one, a quick reading view with the maths typeset.
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import * as pdfjs from 'pdfjs-dist'
+import type * as Pdfjs from 'pdfjs-dist'
+import type Katex from 'katex'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import { Minus, Plus, Scan, StickyNote } from 'lucide-react'
 import { IconButton } from './ui'
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
+// pdf.js and KaTeX are large, so each loads the first time a PDF or a LaTeX reading view is shown.
+let pdfjsLoading: Promise<typeof Pdfjs> | null = null
+function loadPdfjs() {
+  pdfjsLoading ??= import('pdfjs-dist').then(module => { module.GlobalWorkerOptions.workerSrc = workerUrl; return module })
+  return pdfjsLoading
+}
+let katex: typeof Katex | null = null
+let katexLoading: Promise<void> | null = null
+/** KaTeX, loading it if needed; the returned number changes once it has loaded, so typeset views redraw. */
+function useKatex() {
+  const [ready, setReady] = useState(katex ? 1 : 0)
+  useEffect(() => {
+    if (katex) return
+    let live = true
+    katexLoading ??= import('katex').then(module => { katex = module.default })
+    void katexLoading.then(() => { if (live) setReady(1) })
+    return () => { live = false }
+  }, [])
+  return ready
+}
 
 export type BinaryKind = 'pdf' | 'image'
 export function binaryKind(path: string): BinaryKind | null {
@@ -204,7 +223,7 @@ interface PageBox { width: number; height: number }
 
 export function PdfView({ data, label, memory }: { data: Uint8Array | null; label?: string; memory?: string }) {
   const host = useRef<HTMLDivElement>(null)
-  const [doc, setDoc] = useState<pdfjs.PDFDocumentProxy | null>(null)
+  const [doc, setDoc] = useState<Pdfjs.PDFDocumentProxy | null>(null)
   const [boxes, setBoxes] = useState<PageBox[]>([])
   const [error, setError] = useState<string | null>(null)
   const remembered = useRef(memory ? viewerMemory.get(memory) : undefined)
@@ -213,15 +232,18 @@ export function PdfView({ data, label, memory }: { data: Uint8Array | null; labe
   const [height, setHeight] = useState(600)
   const [page, setPage] = useState(1)
   const keep = useRef<{ top: number; height: number } | null>(null)
-  const shown = useRef<pdfjs.PDFDocumentLoadingTask | null>(null)
+  const shown = useRef<Pdfjs.PDFDocumentLoadingTask | null>(null)
 
   useEffect(() => {
     if (!data) return
     let cancelled = false
     setError(null)
     // pdf.js takes ownership of the buffer it is given, so hand it a copy.
-    const task = pdfjs.getDocument({ data: data.slice() })
-    task.promise.then(async loaded => {
+    let task: Pdfjs.PDFDocumentLoadingTask | null = null
+    void loadPdfjs().then(pdfjs => {
+    if (cancelled) return
+    const current = task = pdfjs.getDocument({ data: data.slice() })
+    current.promise.then(async loaded => {
       const sizes: PageBox[] = []
       for (let number = 1; number <= loaded.numPages && !cancelled; number++) {
         const viewport = (await loaded.getPage(number)).getViewport({ scale: 1 })
@@ -232,12 +254,13 @@ export function PdfView({ data, label, memory }: { data: Uint8Array | null; labe
       const scroller = host.current
       if (scroller && scroller.scrollHeight > scroller.clientHeight) keep.current = { top: scroller.scrollTop, height: scroller.scrollHeight }
       const previous = shown.current
-      shown.current = task
+      shown.current = current
       setDoc(loaded)
       setBoxes(sizes)
       if (previous) setTimeout(() => { void previous.destroy().catch(() => {}) }, 500)
     }).catch(problem => { if (!cancelled) setError(String((problem as Error)?.message ?? problem)) })
-    return () => { cancelled = true; if (shown.current !== task) void task.destroy().catch(() => {}) }
+    }).catch(problem => { if (!cancelled) setError(String((problem as Error)?.message ?? problem)) })
+    return () => { cancelled = true; if (task && shown.current !== task) void task.destroy().catch(() => {}) }
   }, [data])
   useEffect(() => () => { void shown.current?.destroy().catch(() => {}) }, [])
 
@@ -290,7 +313,7 @@ export function PdfView({ data, label, memory }: { data: Uint8Array | null; labe
   </div>
 }
 
-function PdfPage({ doc, number, box, scale }: { doc: pdfjs.PDFDocumentProxy; number: number; box: PageBox; scale: number }) {
+function PdfPage({ doc, number, box, scale }: { doc: Pdfjs.PDFDocumentProxy; number: number; box: PageBox; scale: number }) {
   const holder = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const [visible, setVisible] = useState(number <= 2)
@@ -305,7 +328,7 @@ function PdfPage({ doc, number, box, scale }: { doc: pdfjs.PDFDocumentProxy; num
   useEffect(() => {
     if (!visible || !canvas.current) return
     let cancelled = false
-    let task: ReturnType<pdfjs.PDFPageProxy['render']> | null = null
+    let task: ReturnType<Pdfjs.PDFPageProxy['render']> | null = null
     // While zooming, the old picture stretches with the page; it's drawn sharp once the zoom rests.
     const wait = rendered.current ? 140 : 0
     const timer = setTimeout(() => void doc.getPage(number).then(pdfPage => {
@@ -390,7 +413,8 @@ export interface TexResult { pdf: string | null; engine: string | null; seconds:
 
 export function TexPreview({ text, result, compiling, onJump, memory }: { text: string; result: TexResult | null; compiling: boolean; onJump: (line: number) => void; memory?: string }) {
   const pdf = useMemo(() => result?.pdf ? fromBase64(result.pdf) : null, [result?.pdf])
-  const rough = useMemo(() => result && !result.engine ? texToHtml(text) : '', [text, result])
+  const katexReady = useKatex()
+  const rough = useMemo(() => result && !result.engine ? texToHtml(text) : '', [text, result, katexReady])
   const failed = Boolean(result && result.engine && !pdf)
   return <div className="tex-view">
     <div className={'tex-status' + (result?.errors.length || failed ? ' is-error' : '')}>
@@ -415,6 +439,7 @@ export function TexPreview({ text, result, compiling, onJump, memory }: { text: 
 
 const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 function math(source: string, display: boolean) {
+  if (!katex) return escape(source)
   try { return katex.renderToString(source, { displayMode: display, throwOnError: false, output: 'html' }) } catch { return escape(source) }
 }
 

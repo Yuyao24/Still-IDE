@@ -193,8 +193,10 @@ const look = EditorView.theme({
   '.cm-completionIcon-text::after': { content: '"a"' },
   '.cm-completionIcon-snippet::after': { content: '"s"' },
   '.cm-completionIcon-snippet': { color: 'var(--accent-strong, var(--keyword))', borderStyle: 'dashed' },
-  '.cm-snippetField': { background: 'var(--occurrence)', outline: '1px solid var(--occurrence-border)' },
-  '.cm-snippetFieldPosition': { borderLeft: '1px solid var(--muted)' },
+  // Tab stops in filled-in templates (Javadoc, docstrings, constructors) stay invisible: no stand-in carets at
+  // empty stops, no highlight on what you type. Tab still moves between them.
+  '.cm-snippetField': { background: 'none', outline: 'none' },
+  '.cm-snippetFieldPosition': { display: 'none' },
   '.cm-searchMatch': { backgroundColor: 'var(--accent-fill)', outline: '1px solid var(--accent-border)' },
   '.cm-searchMatch-selected': { outline: '1px solid var(--accent)' },
   '.cm-button, .cm-textfield': { background: 'var(--editor)', color: 'var(--ink)', border: '1px solid var(--line)', borderRadius: '0', backgroundImage: 'none' },
@@ -365,6 +367,36 @@ function configure(options: EditorOptions, path: string): Extension {
     mode(path)?.load() ?? [],
   ]
 }
+
+/** When the editor font size, line height or font changes (Settings, Ctrl+= / Ctrl+-), measure the lines again,
+ *  as CodeMirror does once web fonts load. Otherwise the gutter and the current-line highlight keep the old
+ *  line heights and drift away from the text. */
+const remeasureOnFont = ViewPlugin.fromClass(class {
+  constructor(readonly view: EditorView) { addEventListener('still-editor-font', this.refresh) }
+  refresh = () => {
+    (this.view as unknown as { viewState: { mustMeasureContent: boolean | 'refresh' } }).viewState.mustMeasureContent = 'refresh'
+    this.view.requestMeasure()
+  }
+  destroy() { removeEventListener('still-editor-font', this.refresh) }
+})
+
+/** With several cursors, or the moment their number changes (Alt+click, Esc back to one), cursors don't glide:
+ *  CodeMirror reuses cursor elements in order, so a gliding one would slide across to some other cursor's place. */
+const caretGuard = ViewPlugin.fromClass(class {
+  frame = 0
+  constructor(readonly view: EditorView) { view.dom.classList.toggle('multi-caret', view.state.selection.ranges.length > 1) }
+  update(update: ViewUpdate) {
+    const before = update.startState.selection.ranges.length, after = update.state.selection.ranges.length
+    if (before === after) return
+    const dom = this.view.dom
+    dom.classList.toggle('multi-caret', after > 1)
+    dom.classList.add('caret-jump')
+    cancelAnimationFrame(this.frame)
+    // Two frames: CodeMirror draws the cursors in the next one; the glide comes back after that.
+    this.frame = requestAnimationFrame(() => { this.frame = requestAnimationFrame(() => dom.classList.remove('caret-jump')) })
+  }
+  destroy() { cancelAnimationFrame(this.frame) }
+})
 
 /** Scrollbars show while scrolling or when the pointer is near them, then fade away. */
 const fadingScrollbars = ViewPlugin.fromClass(class {
@@ -722,7 +754,7 @@ function setup(): Extension {
   return [
     highlightSpecialChars(), history(), dropCursor(), EditorState.allowMultipleSelections.of(true),
     indentOnInput(), syntaxHighlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
-    crosshairCursor(), look, fadingScrollbars,
+    crosshairCursor(), look, fadingScrollbars, remeasureOnFont, caretGuard,
     keymap.of([
       { key: 'F2', run: view => serverCommands.rename(view) || renameOccurrences(view) },
       { key: 'F12', run: view => { const handler = definitionHandlers.get(view); if (!handler) return false; handler(); return true } },

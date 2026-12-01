@@ -4,8 +4,7 @@
 // Ollama. Tools that change anything wait for the person's approval. The same providers
 // also power inline code suggestions (ghost text, like Copilot).
 
-import Anthropic from '@anthropic-ai/sdk'
-import { betaTool } from '@anthropic-ai/sdk/helpers/beta/json-schema'
+import type Anthropic from '@anthropic-ai/sdk'
 import { invoke } from '@tauri-apps/api/core'
 import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { desktop } from './bridge'
@@ -55,6 +54,10 @@ export interface Events {
   thinking: (delta: string) => void
   tool: (call: { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }) => void
 }
+
+// The Anthropic SDK is large, so it loads the first time Claude is asked rather than with the app.
+let sdk: typeof import('@anthropic-ai/sdk') | null = null
+async function anthropicClient() { sdk ??= await import('@anthropic-ai/sdk'); return sdk.default }
 
 export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : fetch.bind(window)
 
@@ -183,7 +186,9 @@ export type ClaudeHistory = Anthropic.Beta.BetaMessageParam[]
 /** One reply from Claude, with tools. Returns the updated conversation. */
 export async function askClaude(options: { apiKey: string; settings: AiSettings; mode: Mode; history: ClaudeHistory; prompt: string; host: AgentHost; events: Events; signal: AbortSignal }): Promise<ClaudeHistory> {
   const { settings, host, events } = options
-  const client = new Anthropic({ apiKey: options.apiKey, dangerouslyAllowBrowser: true, fetch: fetchForAi })
+  const Client = await anthropicClient()
+  const { betaTool } = await import('@anthropic-ai/sdk/helpers/beta/json-schema')
+  const client = new Client({ apiKey: options.apiKey, dangerouslyAllowBrowser: true, fetch: fetchForAi })
   const specs = toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes)
   const tools = specs.map(spec => betaTool({
     name: spec.name,
@@ -248,13 +253,16 @@ export async function askClaude(options: { apiKey: string; settings: AiSettings;
 
 /** A short, readable reason for a failed request. */
 export function explain(error: unknown) {
-  if (error instanceof Anthropic.AuthenticationError) return 'Anthropic rejected the API key. Check it in Settings → AI.'
-  if (error instanceof Anthropic.PermissionDeniedError) return 'This API key is not allowed to use that model.'
-  if (error instanceof Anthropic.NotFoundError) return 'That model is not available to this API key.'
-  if (error instanceof Anthropic.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
-  if (error instanceof Anthropic.BadRequestError) return 'The request was not accepted: ' + error.message
-  if (error instanceof Anthropic.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
-  if (error instanceof Anthropic.APIError) return 'Anthropic returned an error (' + error.status + '): ' + error.message
+  const A = sdk?.default
+  if (A) {
+    if (error instanceof A.AuthenticationError) return 'Anthropic rejected the API key. Check it in Settings → AI.'
+    if (error instanceof A.PermissionDeniedError) return 'This API key is not allowed to use that model.'
+    if (error instanceof A.NotFoundError) return 'That model is not available to this API key.'
+    if (error instanceof A.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
+    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + error.message
+    if (error instanceof A.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
+    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + error.message
+  }
   if (error instanceof Error && error.name === 'AbortError') return 'Stopped.'
   return error instanceof Error ? error.message : String(error)
 }
@@ -515,7 +523,8 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     const body = await response.json() as { choices?: { message?: { content?: string } }[] }
     return tidySuggestion(body.choices?.[0]?.message?.content ?? '', prefix, suffix)
   }
-  const client = new Anthropic({ apiKey: options.key, dangerouslyAllowBrowser: true, fetch: fetchForAi, maxRetries: 0 })
+  const Client = await anthropicClient()
+  const client = new Client({ apiKey: options.key, dangerouslyAllowBrowser: true, fetch: fetchForAi, maxRetries: 0 })
   const haiku = settings.model.startsWith('claude-haiku')
   const message = await client.beta.messages.create({
     model: settings.model,

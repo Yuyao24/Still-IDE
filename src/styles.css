@@ -92,9 +92,11 @@ mark { background: var(--accent-fill); color: var(--ink); outline: 1px solid var
 .brand { display: flex; align-items: center; gap: 8px; height: 28px; color: var(--ink); flex-shrink: 0; }
 .still-mark { flex: none; --mark-soft: color-mix(in srgb, var(--ink) 30%, var(--editor-solid, var(--editor))); }
 .still-mark .mark-orbit { fill: none; stroke: var(--mark-soft); stroke-width: 1px; vector-effect: non-scaling-stroke; }
-.still-mark .mark-orbit.outer { opacity: .6; }
-.still-mark .mark-planet { fill: var(--ink); }
+.still-mark .mark-orbit { opacity: .85; }
+.still-mark .mark-orbit.outer { opacity: .4; }
+.still-mark .mark-planet { fill: none; stroke: var(--ink); stroke-width: 2.4; }
 .still-mark .mark-moon { fill: var(--mark-soft); }
+.still-mark .mark-moon.bright { fill: var(--ink); }
 .brand-word { font-family: var(--font-mono); font-size: 13.5px; font-weight: 500; letter-spacing: 0; }
 .brand-word i { font-style: normal; font-weight: 400; color: var(--muted); }
 button.brand:hover .brand-word { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
@@ -1246,34 +1248,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .minimap:hover .minimap-view { background: color-mix(in srgb, var(--ink) 10%, transparent); }
 .minimap-empty { color: var(--muted); font-size: 12.5px; padding: 18px; }
 
-/* ---- Background picture and see-through window ---- */
-.backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; background-color: var(--editor-solid); background-image: var(--backdrop-image); background-size: cover; background-position: center; }
-/* Fade: the theme's own colour laid over the picture. Tint: a colour wash on top. */
-.backdrop::before { content: ''; position: absolute; inset: 0; background: var(--editor-solid); opacity: var(--backdrop-fade); }
-.backdrop::after { content: ''; position: absolute; inset: 0; background: var(--backdrop-tint); opacity: var(--backdrop-tint-strength); mix-blend-mode: color; }
-.has-picture body { background: var(--editor-solid); }
-/* See-through: nothing under the panels is painted, so the desktop shows through the window. */
-.see-through:not(.has-picture), .see-through:not(.has-picture) body { background: transparent; }
-.has-backdrop #root { position: relative; z-index: 1; }
-.has-backdrop .app, .has-backdrop .home { background: transparent; }
-/* Anything that sits on top of the editor stays readable: nearly solid, and whatever shows
-   through is blurred past recognition. Transparency applies to the workspace itself only. */
-.has-backdrop { --overlay: color-mix(in srgb, var(--editor-solid) 96%, transparent); }
-.has-backdrop .menu, .has-backdrop .palette, .has-backdrop .sheet, .has-backdrop .toast, .has-backdrop .cm-tooltip, .has-backdrop .tab-ghost, .has-backdrop .pdf-tools,
-.has-backdrop .settings, .has-backdrop .overview, .has-backdrop .graph-view, .has-backdrop .idle, .has-backdrop .update-bar, .has-backdrop .focus-output, .has-backdrop .cm-panels {
-  background: var(--overlay); -webkit-backdrop-filter: blur(30px) saturate(1.2); backdrop-filter: blur(30px) saturate(1.2); }
-.has-backdrop .settings-nav, .has-backdrop .settings-body { background: transparent; }
-.has-backdrop .cm-editor, .has-backdrop .cm-gutters { background: transparent !important; }
 .setting-actions { display: flex; align-items: center; gap: 8px; flex: none; }
-.setting-thumb { width: 44px; height: 28px; background-size: cover; background-position: center; border: 1px solid var(--line); }
-.setting-color { width: 34px; height: 24px; padding: 0; border: 1px solid var(--line); background: none; cursor: pointer; }
-.setting-slider { display: flex; align-items: center; gap: 10px; flex: none; }
-.setting-slider output { width: 40px; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.setting-slider input[type=range] { -webkit-appearance: none; appearance: none; width: 160px; height: 18px; background: transparent; cursor: pointer; }
-.setting-slider input[type=range]::-webkit-slider-runnable-track { height: 1px; background: var(--dash); }
-.setting-slider input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 14px; margin-top: -7px; background: var(--ink); border: none; }
-.setting-slider input[type=range]::-moz-range-track { height: 1px; background: var(--dash); }
-.setting-slider input[type=range]::-moz-range-thumb { width: 10px; height: 14px; background: var(--ink); border: none; border-radius: 0; }
 
 /* ---- Home: a contents page ---- */
 .home.contents { padding: clamp(28px, 10vh, 128px) 32px clamp(16px, 5vh, 48px); }
@@ -1764,3 +1739,15 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .ov-window, .ov-window:hover, .ov-window:focus-visible { box-shadow: none; }
 .signing-key { margin: 2px 0 10px; }
 .signing-key .path-box { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+/* Code zoom: the new size, for a moment, in the middle of the editor. */
+.island.main { position: relative; }
+.zoom-note { position: absolute; left: 50%; top: 50%; z-index: 30; transform: translate(-50%, -50%); padding: 7px 14px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); font: 500 13px/1 var(--font-mono); pointer-events: none; animation: zoom-note 900ms var(--ease) forwards; }
+@keyframes zoom-note { 0% { opacity: 0; } 12%, 70% { opacity: 1; } 100% { opacity: 0; } }
+/* Several cursors, or a change in how many there are: no gliding, so no cursor slides across to a new place. */
+.smooth-caret .cm-editor.caret-jump .cm-cursorLayer .cm-cursor, .smooth-caret .cm-editor.multi-caret .cm-cursorLayer .cm-cursor { transition: none; }
+/* Custom themes: a changed colour can go back to the preset's. */
+.color-field.is-changed > span { color: var(--ink); }
+.color-reset { display: grid; place-items: center; width: 18px; height: 18px; flex: none; color: var(--muted); }
+.color-reset:hover { color: var(--ink); background: var(--hover); }
+.link-btn { padding: 0; color: var(--ink); text-decoration: underline; text-decoration-color: var(--dash); text-underline-offset: 3px; }
+.link-btn:hover { text-decoration-color: var(--ink); }

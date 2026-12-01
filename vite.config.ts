@@ -6,4 +6,7 @@ export default defineConfig({
   plugins: [react(), tailwind()],
   clearScreen: false,
   server: { port: 1420, strictPort: true },
+  // The core (React, CodeMirror with its language parsers, the Tauri API) is one chunk on purpose; everything
+  // optional (the AI SDK, pdf.js, KaTeX, the terminal, Settings, Mermaid) loads on first use.
+  build: { chunkSizeWarningLimit: 2200 },
 })

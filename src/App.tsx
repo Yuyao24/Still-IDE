@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { Effect, EffectState, getCurrentWindow } from '@tauri-apps/api/window'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { CircleAlert, X } from 'lucide-react'
 import { type SshHost, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh } from './bridge'
 import Home, { type OpenOptions } from './Home'
 import Ide from './Ide'
-import SettingsView, { type SettingsSection } from './SettingsView'
+import type { SettingsSection } from './SettingsView'
 import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
-import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings, windowBlurs } from './settings'
+import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
 import { findTheme } from './themes'
 import { Icon, IconButton } from './ui'
+
+// Settings load the first time they're opened.
+const SettingsView = lazy(() => import('./SettingsView'))
 
 type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions }
 
@@ -60,24 +63,8 @@ export default function App() {
     const window = getCurrentWindow()
     const color = getComputedStyle(document.documentElement).getPropertyValue('--editor').trim()
     const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color)
-    // See-through windows keep a clear native background, so the desktop shows behind the panels.
-    if (match) void window.setBackgroundColor([parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16), settings.translucency > 0 ? 0 : 255]).catch(() => {})
-  }, [theme, settings.translucency > 0])
-  // A see-through window is frosted by the system, as Windows does its own transparency: acrylic blurs the
-  // windows behind, mica tints with the wallpaper; macOS uses vibrancy. The window takes the theme's light or
-  // dark so the frost matches (and goes back to following the system once it's solid again).
-  useEffect(() => {
-    if (!isTauri()) return
-    const window = getCurrentWindow()
-    if (settings.translucency > 0 && windowBlurs()) {
-      const effects = settings.translucencyStyle === 'mica' ? [Effect.Mica, Effect.Acrylic, Effect.UnderWindowBackground] : [Effect.Acrylic, Effect.Mica, Effect.UnderWindowBackground]
-      void window.setEffects({ effects, state: EffectState.Active }).catch(() => {})
-      void window.setTheme(settings.followSystem ? null : theme.kind).catch(() => {})
-    } else {
-      void window.clearEffects().catch(() => {})
-      void window.setTheme(null).catch(() => {})
-    }
-  }, [settings.translucency > 0, settings.translucencyStyle, settings.followSystem, theme.kind])
+    if (match) void window.setBackgroundColor([parseInt(match[1], 16), parseInt(match[2], 16), parseInt(match[3], 16), 255]).catch(() => {})
+  }, [theme])
   useEffect(() => {
     if (!isTauri()) return
     const window = getCurrentWindow()
@@ -195,14 +182,13 @@ export default function App() {
   const openSettings = (section?: SettingsSection) => setSettingsSection(section ?? settingsSection ?? 'appearance')
 
   return <SettingsContext.Provider value={context}>
-    {settings.backgroundImage && <div className="backdrop" aria-hidden="true" />}
     {view.kind === 'home'
       ? <Home onOpen={(workspace, options) => setView({ kind: 'workspace', workspace, options })} onOpenRemote={openRemote}
           onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} />
       : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
           onHome={() => setView({ kind: 'home' })} onSwitch={workspace => setView({ kind: 'workspace', workspace })}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
-    {settingsSection && <SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} />}
+    {settingsSection && <Suspense fallback={null}><SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} /></Suspense>}
     {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
       onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}
     {asking && <PasswordDialog host={asking.host} retry={asking.retry} onAnswer={value => { asking.answer(value); setAsking(null) }} />}

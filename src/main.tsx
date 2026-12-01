@@ -17,6 +17,18 @@ window.addEventListener('wheel', event => { if (event.ctrlKey || event.metaKey) 
 window.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && ['=', '+', '-', '_', '0'].includes(event.key)) event.preventDefault()
 })
+// Ctrl/Cmd+A selects text only where there is text to select: a field, an editor or a terminal. Anywhere else
+// (the file tree, the assistant, headings, line numbers) it does nothing rather than selecting the whole window.
+window.addEventListener('keydown', event => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'a') return
+  const target = event.target instanceof Element ? event.target : null
+  if (!target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .cm-editor, .xterm')) event.preventDefault()
+}, true)
+// No autofill history in the app's fields (the find bar would otherwise offer every past search).
+document.addEventListener('focusin', event => {
+  const field = event.target
+  if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && !field.hasAttribute('autocomplete')) field.setAttribute('autocomplete', 'off')
+}, true)
 // A touch-screen pinch zooms a viewer (see DocViewers), never the page.
 document.documentElement.style.touchAction = 'pan-x pan-y'
 

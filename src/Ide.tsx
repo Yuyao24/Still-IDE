@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { findClassRange, setClassSource } from './completion'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -51,7 +51,9 @@ import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
 import { Overview, type OverviewCard, type OverviewSpace } from './Overview'
-import Terminal, { type TerminalSession } from './Terminal'
+import type { TerminalSession } from './Terminal'
+// The terminal (xterm.js) loads the first time one is opened.
+const Terminal = lazy(() => import('./Terminal'))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
@@ -1296,9 +1298,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         item('Overview', openOverview, mod + '+Alt+O'),
         item('Fullscreen editor', () => toggleMaximize('editor'), mod + '+Shift+M', { checked: maximized === 'editor' }),
         'separator',
-        item('Zoom in', () => update({ editorFontSize: Math.min(28, settings.editorFontSize + 1) }), mod + '+='),
-        item('Zoom out', () => update({ editorFontSize: Math.max(9, settings.editorFontSize - 1) }), mod + '+-'),
-        item('Reset zoom', () => update({ editorFontSize: 14 }), mod + '+0'),
+        item('Zoom in', () => zoomTo(settings.editorFontSize + 1), mod + '+='),
+        item('Zoom out', () => zoomTo(settings.editorFontSize - 1), mod + '+-'),
+        item('Reset zoom', () => zoomTo(14), mod + '+0'),
         item('Wrap long lines', () => update({ wordWrap: !settings.wordWrap }), undefined, { checked: settings.wordWrap }),
         item(theme.kind === 'dark' ? 'Light theme' : 'Dark theme', onToggleTheme),
       ] },
@@ -2199,7 +2201,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       // Code zoom: Ctrl+= / Ctrl+- / Ctrl+0, as in browsers and other editors.
       if (!event.altKey && ['=', '+', '-', '_', '0'].includes(key) && !(event.target as Element | null)?.closest?.('.xterm, input, textarea') && !viewerTakesZoom()) {
         event.preventDefault()
-        update({ editorFontSize: key === '0' ? 14 : Math.max(9, Math.min(28, settings.editorFontSize + (key === '-' || key === '_' ? -1 : 1))) })
+        zoomTo(key === '0' ? 14 : settings.editorFontSize + (key === '-' || key === '_' ? -1 : 1))
         return
       }
       // Overview: Ctrl/Cmd+Alt+O. (Ctrl+Shift+↑ stays with the editor for selecting lines above.)
@@ -2276,6 +2278,17 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     addEventListener('keydown', escape)
     return () => removeEventListener('keydown', escape)
   })
+
+  // Code zoom shows its size for a moment, in the middle of the editor.
+  const [zoomNote, setZoomNote] = useState<number | null>(null)
+  const zoomTimer = useRef(0)
+  function zoomTo(size: number) {
+    const next = Math.max(9, Math.min(28, size))
+    update({ editorFontSize: next })
+    setZoomNote(next)
+    clearTimeout(zoomTimer.current)
+    zoomTimer.current = window.setTimeout(() => setZoomNote(null), 900)
+  }
 
   function toggleChat() {
     if (focusMode) setFocusMode(false)
@@ -2863,6 +2876,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
             </div>
           </div>}
         </section>
+        {zoomNote !== null && <div key={zoomNote} className="zoom-note" role="status">{zoomNote} px</div>}
       </main>
 
       <div className={'slot slot-right' + (showRight && !maximized ? ' is-open' : '')} aria-hidden={!showRight || undefined}>
@@ -2913,10 +2927,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           </div>
         </div>
         <div className="drawer-body">
-          {desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : workspace.root} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
+          <Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : workspace.root} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
             theme={theme} fontSize={settings.terminalFontSize} fontFamily={settings.editorFont} cursor={settings.terminalCursor} shell={settings.terminalShell} scrollback={settings.terminalScrollback} copyOnSelect={settings.terminalCopyOnSelect}
             onReady={value => { if (session.id === activeSession || !terminal.current) terminal.current = value }}
-            onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}
+            onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense>
           {desktop && drawer === 'terminal' && !sessions.length && <div className="console-scroll"><button className="text-btn" onClick={() => remote ? remoteSession() : newSession()}><Icon glyph={Plus} size={13} />New terminal</button></div>}
           {!desktop && drawer === 'terminal' && <div className="console-scroll"><div className="console-banner"><Icon glyph={TerminalSquare} />The local shell is available in the Still desktop app.</div></div>}
           {drawer === 'output' && <Output entries={output} sample={sampleRun}

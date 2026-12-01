@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { type Theme, applySyntax, applyTheme, findTheme, presets , resolve as resolveTheme } from './themes'
 import { desktop } from './bridge'
 import { type Snippet, setCustomSnippets } from './completion'
-import { setSpellWords } from './spell'
+import { type SpellVariant, setSpellVariant, setSpellWords } from './spell'
 
 export interface Settings {
   theme: string
@@ -105,6 +105,8 @@ export interface Settings {
   /** When a file moves or is renamed, offer to update the imports that point at it. */
   updateImports: boolean
   spellWords: string[]
+  /** Which English the spell checker accepts: British and American (the default), or one of them. */
+  spellLanguage: SpellVariant
   /** Keep the header of the function or class you're in pinned at the top of the editor. */
   stickyScroll: boolean
   /** Load the project's .env file into runs, debugging and tests. */
@@ -118,15 +120,6 @@ export interface Settings {
   /** Shortcut preset and your own keys (action id → key, '' to turn a preset key off). */
   keymap: 'still' | 'vscode' | 'jetbrains'
   keybindings: Record<string, string>
-  /** Experimental: a picture behind the window (a data URL), how faded it is, and a tint over it. */
-  backgroundImage: string
-  backgroundFade: number
-  backgroundTint: string
-  backgroundTintStrength: number
-  /** How much of the desktop (or the background picture) shows through the panels, 0–100. */
-  translucency: number
-  /** How a see-through window blurs what's behind it (Windows): acrylic frosts the windows behind, mica tints with the wallpaper. */
-  translucencyStyle: 'acrylic' | 'mica'
   lintWithRuff: boolean
   /** Start Pyright, jdtls, typescript-language-server and others when they're installed. */
   languageServers: boolean
@@ -225,6 +218,7 @@ export const defaults: Settings = {
   spellCheck: true,
   updateImports: true,
   spellWords: [],
+  spellLanguage: 'both',
   stickyScroll: true,
   loadDotEnv: true,
   pauseOnExceptions: 'uncaught',
@@ -232,12 +226,6 @@ export const defaults: Settings = {
   inlayHints: true,
   keymap: 'still',
   keybindings: {},
-  backgroundImage: '',
-  backgroundFade: 55,
-  backgroundTint: '#7c6f64',
-  backgroundTintStrength: 0,
-  translucency: 0,
-  translucencyStyle: 'acrylic',
   lintWithRuff: true,
   languageServers: true,
   customSnippets: [],
@@ -265,6 +253,11 @@ function merge(value: unknown): Settings {
   if (!stored.settingsVersion || stored.settingsVersion < 2) { merged.autocomplete = true; merged.settingsVersion = 2 }
   // Version 3: the line guide is on by default (at the formatter's line length).
   if (merged.settingsVersion < 3) { if (!merged.lineGuide) merged.lineGuide = -1; merged.settingsVersion = 3 }
+  // Version 4: the background picture and window transparency are gone; drop what they kept (a picture is large).
+  if (merged.settingsVersion < 4) {
+    for (const key of ['backgroundImage', 'backgroundFade', 'backgroundTint', 'backgroundTintStrength', 'translucency', 'translucencyStyle']) delete (merged as unknown as Record<string, unknown>)[key]
+    merged.settingsVersion = 4
+  }
   if (!Array.isArray(merged.customThemes)) merged.customThemes = []
   if (!merged.compatModels || typeof merged.compatModels !== 'object') merged.compatModels = {}
   if (!Array.isArray(merged.spellWords)) merged.spellWords = []
@@ -319,6 +312,7 @@ export function syntaxIdFor(settings: Settings, kind: 'dark' | 'light'): string 
   return legacy && legacy.kind === kind ? legacy.id : ''
 }
 
+let editorFont = ''
 export function applySettings(settings: Settings, systemDark: boolean) {
   const theme = activeTheme(settings, systemDark)
   applyTheme(theme)
@@ -332,29 +326,14 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   root.setProperty('--ligatures', settings.ligatures ? 'contextual common-ligatures' : 'none')
   root.setProperty('--font-features', settings.ligatures ? '"liga" 1, "calt" 1' : '"liga" 0, "calt" 0')
   const classes = document.documentElement.classList
-  // A background picture, and a see-through window (the desktop and other windows show behind Still).
-  const seeThrough = settings.translucency > 0 && Boolean((window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
-  const frosted = seeThrough && windowBlurs()
-  const backdrop = Boolean(settings.backgroundImage) || seeThrough
-  classes.toggle('has-backdrop', backdrop)
-  classes.toggle('has-picture', Boolean(settings.backgroundImage))
-  classes.toggle('see-through', seeThrough)
   const resolved = resolveTheme(theme).colors
   classes.toggle('theme-dark', theme.kind === 'dark')
   const solid = resolved.editor
   root.setProperty('--editor-solid', solid)
-  root.setProperty('--backdrop-image', settings.backgroundImage ? `url("${settings.backgroundImage}")` : 'none')
-  root.setProperty('--backdrop-fade', String(Math.max(0, Math.min(100, settings.backgroundFade)) / 100))
-  root.setProperty('--backdrop-tint', settings.backgroundTint || '#000000')
-  root.setProperty('--backdrop-tint-strength', String(Math.max(0, Math.min(100, settings.backgroundTintStrength)) / 100))
-  if (backdrop) {
-    // Soft, like frosted glass: even all the way up the panels keep a tint of their colour, so the slider
-    // runs from solid to translucent, never to clear. Over the system's blur (Windows, macOS) they can thin
-    // out further than over a sharp picture or an unblurred desktop.
-    const amount = seeThrough || settings.backgroundImage ? settings.translucency : 0
-    const alpha = Math.round(100 - amount * (frosted ? 0.6 : 0.5))
-    for (const key of ['editor', 'panel', 'rail', 'bar', 'drawer'] as const) root.setProperty('--' + key, `color-mix(in srgb, ${resolved[key] ?? solid} ${alpha}%, transparent)`)
-  }
+  // A new editor font size, line height or font: open editors measure their lines again (their gutters and
+  // highlights would otherwise keep the old heights).
+  const font = [settings.editorFontSize, settings.editorLineHeight, settings.editorFont, settings.ligatures].join('|')
+  if (font !== editorFont) { const first = !editorFont; editorFont = font; if (!first) dispatchEvent(new Event('still-editor-font')) }
   classes.toggle('smooth-caret', settings.smoothCaret)
   classes.toggle('cursor-block', settings.cursorStyle === 'block')
   classes.toggle('cursor-underline', settings.cursorStyle === 'underline')
@@ -362,12 +341,8 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   watchKeyRepeat()
   setCustomSnippets(settings.customSnippets)
   setSpellWords(Array.isArray(settings.spellWords) ? settings.spellWords : [])
+  setSpellVariant(['both', 'uk', 'us'].includes(settings.spellLanguage) ? settings.spellLanguage : 'both')
   return theme
-}
-
-/** Whether the system blurs what's behind a see-through window (Windows acrylic or mica, macOS vibrancy). */
-export function windowBlurs() {
-  return /Windows|Macintosh|Mac OS X/.test(navigator.userAgent)
 }
 
 export interface SettingsContextValue {

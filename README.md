@@ -48,8 +48,7 @@ code-signed yet, so Windows SmartScreen may warn you the first time: choose **Mo
     <td width="50%"><img src="docs/screenshots/focus-dark.png" alt="Focus mode in the dark theme"></td>
     <td width="50%" valign="top"><b>Focus</b> (Ctrl+.). Only the code: the current line stays centred and bright, the rest dims, and
       a thin timeline marks where you edited. Run without leaving it; Esc brings everything back.<br><br>
-      19 themes in light and dark, with code colours you can choose separately. Your own background picture
-      and a soft, frosted window transparency are under Settings.</td>
+      19 themes in light and dark, with code colours you can choose separately, and your own themes.</td>
   </tr>
 </table>
 
