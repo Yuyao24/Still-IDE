@@ -20,7 +20,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 1 | Windows Credential Manager checks | Done | `1c931d9` | [run #26](https://github.com/Yuyao24/Still-IDE/actions/runs/46785296512) |
 | 2 | Shared sensitive-file matcher | Done | `ab1e6bc` | [run #27](https://github.com/Yuyao24/Still-IDE/actions/runs/46789309198) |
 | 3 | Agent protection (R1–R10) | Done | `edc8ec6` | [run #28](https://github.com/Yuyao24/Still-IDE/actions/runs/46863667675) |
-| 3a | Remote-project protections | Committed; CI: Windows and Linux passed, macOS 44 / 45 (one test defect, fix awaiting approval) | `cd904fb` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) |
+| 3a | Remote-project protections | Done (all three platforms pass in run #30) | `cd904fb`, test fix `7c2f010` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) (macOS test defect), [run #30](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Not started | | |
 | 5 | Key cache invalidation, sign-in field clearing | Not started | | |
@@ -119,7 +119,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 
 ---
 
-## Step 3a: Remote-project protections (`cd904fb`, run #29)
+## Step 3a: Remote-project protections (`cd904fb` and test fix `7c2f010`; runs #29 and #30)
 
 **What changed**
 
@@ -212,7 +212,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 - Unknown capability state refuses executables only: `unknown_capability_state_refuses_executables_only`
   (Linux).
 - POSIX ACLs and user extended attributes are kept by a write: `acls_and_extended_attributes_are_kept`
-  (Linux only; it failed on macOS, see below).
+  (Linux in runs #29 and #30; macOS ACLs and extended attributes in run #30, see below).
 - A failed metadata restore is reported, not counted as success, and keeps the backup:
   `a_failed_metadata_restore_is_not_a_success_and_keeps_the_backup` (Linux, macOS).
 - Restores are checked (contents, owner, group, mode) before the backup goes. A damaged backup isn't
@@ -245,16 +245,30 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 
   Still doesn't use `cp -p`.
 
-**Failed in CI**
+**Run #29: one failure on macOS, a test defect**
 
-- `remote_fs::tests::acls_and_extended_attributes_are_kept` on macOS.
-  - **Cause: a defect in the test.** It compares the whole `ls -le` output before and after the
-    write, and that output includes the file's size and modification time, which a write is
-    supposed to change.
-  - The log shows the ACL entry (`0: group:everyone deny delete`) unchanged. That reading is
-    **not** counted as a tested fact.
-  - The test stopped at the ACL assertion, so its macOS extended-attribute check never ran.
-  - The proposed fix (compare only the ACL entry lines) is awaiting approval.
+- `remote_fs::tests::acls_and_extended_attributes_are_kept` failed on macOS. The test compared the
+  whole `ls -le` output, including the size and time that a write is meant to change. The test
+  stopped at that assertion, so its macOS extended-attribute check didn't run in #29.
+
+**Run #30** ([run](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602)), on `7c2f010`
+
+- The fix is test-only: the comparison uses just the ACL entry lines, after first checking the entry
+  is present. The extended-attribute assertion is unchanged. No production code changed.
+- Job results:
+  - [Windows](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602/job/143500273951):
+    passed, Rust tests 46 / 46;
+  - [Linux](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602/job/143500273211):
+    passed, Rust tests 70 / 70, remote step 34 / 34, parity 79 / 79, agent checks 35 / 35;
+  - [macOS](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602/job/143500273789):
+    passed, 45 / 45.
+- **macOS ACLs and extended attributes are kept by a write:**
+  `remote_fs::tests::acls_and_extended_attributes_are_kept` passed on macOS. No SKIPPED line was
+  printed, so both the ACL entry comparison (`chmod +a`) and the extended-attribute assertion
+  (`xattr -w` / `xattr -p`) actually ran. That is now a tested fact (run #30, macOS). All other
+  tested facts above were confirmed again in run #30 on the same platforms.
+- Same skips as #29 on Linux: the root-session capability restore (R2), and immutable/append-only
+  flags.
 
 **Local results** (development machine, Ubuntu with dash, bash and BusyBox 1.36.1; as root and as
 a non-root user; not CI evidence; the CI results above take precedence)
@@ -281,14 +295,13 @@ a non-root user; not CI evidence; the CI results above take precedence)
 - On platforms where no ACL or extended-attribute test could run, in-place writes keep them as they
   do on the tested ones.
 
-**Skipped, not applicable, or unverified in CI run #29**
+**Skipped, not applicable, or unverified in CI runs #29 and #30**
 
 - Capability restore by a root session, and a failed capability restore being reported (R2):
   SKIPPED on Linux ("needs a root session"). It ran only locally, as root.
 - Immutable and append-only flags on Linux: `immutable_files_fail_safely` reports "ok" on Linux, but
   it only prints UNVERIFIED and returns, because setting the flags needs root. On macOS it ran
   (`chflags uchg`) and passed.
-- macOS ACLs and extended attributes kept by a write: unverified, because of the failed test above.
 - File capabilities on macOS: not applicable.
 - The remote scripts on Windows: not applicable (they run on servers).
 
