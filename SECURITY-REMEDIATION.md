@@ -22,7 +22,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3 | Agent protection (R1–R10) | Done | `edc8ec6` | [run #28](https://github.com/Yuyao24/Still-IDE/actions/runs/46863667675) |
 | 3a | Remote-project protections | Done (all three platforms pass in run #30) | `cd904fb`, test fix `7c2f010` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) (macOS test defect), [run #30](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
-| 4 | History and backup filtering, safe quarantine clean-up | Implemented locally, not committed (awaiting approval) | | |
+| 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
 | 5 | Key cache invalidation, sign-in field clearing | Not started | | |
 | 6 | Run environment variables in the credential store | Not started | | |
 | 7 | SSH helper token, safe exit clean-up | Not started | | |
@@ -338,7 +338,7 @@ a non-root user; not CI evidence; the CI results above take precedence)
 
 ---
 
-## Step 4: History and backup filtering, safe quarantine clean-up (not committed yet)
+## Step 4: History and backup filtering, safe quarantine clean-up (`4777fd9`, run #31)
 
 **What changed**
 
@@ -517,10 +517,8 @@ a non-root user; not CI evidence; the CI results above take precedence)
 
 **Unverified**
 
-- All Step 4 tests in CI, on any platform: not committed yet.
-- Windows behaviour of the error test, which holds a file open without delete sharing so that the
-  folder move fails, and of the junction deletion tests. They compile but have not run.
-- macOS: not run yet.
+- None of Step 4's automated tests: all ran in run #31 (see Tested facts). The desktop runs
+  (`simstep4`, `simstep4b`, `simstep4c`) are local only.
 
 **Known limitations**
 
