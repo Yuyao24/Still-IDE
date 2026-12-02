@@ -23,7 +23,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3a | Remote-project protections | Done (all three platforms pass in run #30) | `cd904fb`, test fix `7c2f010` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) (macOS test defect), [run #30](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
-| 5 | Key cache invalidation, secret-field clearing | Implemented locally, not committed (awaiting approval) | | |
+| 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
 | 6 | Run environment variables in the credential store | Not started | | |
 | 7 | SSH helper token, safe exit clean-up | Not started | | |
 | 8 | Signing-key permissions (verified ACLs) | Not started | | |
@@ -561,7 +561,7 @@ a non-root user; not CI evidence; the CI results above take precedence)
 
 ---
 
-## Step 5: Key cache invalidation, secret-field clearing (not committed yet)
+## Step 5: Key cache invalidation, secret-field clearing (`695155d`, run #32)
 
 **Findings** (audit #4 and #6, both Low)
 
@@ -598,10 +598,27 @@ a non-root user; not CI evidence; the CI results above take precedence)
   - The GitHub sign-in token field is emptied in `finally`, so every outcome clears it: success, a
     401, any other error, a network failure, or a failed account save. Messages are unchanged.
 
-**Tested facts**
+**Tested facts** (CI [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816), commit
+`695155d`, started manually on this branch; all three jobs passed and "Update manifest" was skipped)
 
-None yet. The tests below have not run in CI. They are frontend tests, which CI doesn't run; only the
-Rust suite there would act as a regression check.
+CI runs no Step 5-specific tests. Step 5 changed only frontend code, and CI doesn't run the browser or
+desktop tests that cover it; those passed locally (see Local results). For Step 5, run #32 is a
+regression check: Step 5 changed no Rust, and the counts match run #31.
+
+- **Linux**: `cargo test --locked` 98 passed, 0 failed. Sensitive-file step 9 passed, protected-copy
+  (Step 4) step 28 passed, remote step 36 passed. `npm run test:sensitive` 79/79,
+  `npm run test:agent` 35/35.
+- **macOS**: the safe-file, remote and protected-copy step passed 73 tests, 0 failed.
+- **Windows**: `cargo test --locked` 70 passed, 0 failed. Sensitive-file step 11 passed,
+  protected-copy step 24 passed, Credential Manager report 1 passed.
+- Skips and notes, all from Step 3a, on Linux, and unchanged from runs #30 and #31:
+  - capability restore (R2) SKIPPED for sh, bash and BusyBox ("needs a root session");
+  - `immutable_files_fail_safely` UNVERIFIED (setting immutable/append-only flags needs root on
+    Linux);
+  - a NOTE that BusyBox grep has no `--exclude`, so Rust's own filter removes those results.
+  No Step 4 test printed SKIPPED or NOTE (CI has no Step 5 tests).
+- Warnings: only GitHub's Node.js 20 deprecation notice (actions forced to run on Node.js 24), once
+  per platform. No compiler warnings, no errors.
 
 **Local results** (Linux development container; not CI evidence)
 
