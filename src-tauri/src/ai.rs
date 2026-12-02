@@ -18,16 +18,26 @@ use std::{
 const SERVICE: &str = "dev.still.editor";
 
 fn entry(provider: &str) -> Result<keyring::Entry> {
+    entry_in(SERVICE, provider)
+}
+
+/// A provider's key entry under `service`. The app always uses `SERVICE`; tests use their own
+/// service, so they never touch real keys.
+fn entry_in(service: &str, provider: &str) -> Result<keyring::Entry> {
     if !matches!(provider, "anthropic" | "github" | "openai" | "gemini" | "deepseek" | "kimi") {
         return Err("Unknown AI provider.".into());
     }
-    keyring::Entry::new(SERVICE, &format!("{provider}-api-key")).map_err(err)
+    keyring::Entry::new(service, &format!("{provider}-api-key")).map_err(err)
 }
 
 /// Whether a key is saved, without returning it.
 #[tauri::command]
 pub fn ai_key_status(provider: String) -> Result<bool> {
-    match entry(&provider)?.get_password() {
+    key_status(&entry(&provider)?)
+}
+
+fn key_status(entry: &keyring::Entry) -> Result<bool> {
+    match entry.get_password() {
         Ok(value) => Ok(!value.is_empty()),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(error) => Err(err(error)),
@@ -37,7 +47,11 @@ pub fn ai_key_status(provider: String) -> Result<bool> {
 /// The saved key, for the chat to send with its requests.
 #[tauri::command]
 pub fn ai_key_get(provider: String) -> Result<Option<String>> {
-    match entry(&provider)?.get_password() {
+    key_get(&entry(&provider)?)
+}
+
+fn key_get(entry: &keyring::Entry) -> Result<Option<String>> {
+    match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(err(error)),
@@ -46,7 +60,12 @@ pub fn ai_key_get(provider: String) -> Result<Option<String>> {
 
 #[tauri::command]
 pub fn ai_key_set(provider: String, key: Option<String>) -> Result<()> {
-    let entry = entry(&provider)?;
+    key_set(&entry(&provider)?, key)
+}
+
+/// Saves a key (replacing any earlier one), or deletes it when `key` is empty; deleting a key
+/// that isn't there counts as done.
+fn key_set(entry: &keyring::Entry, key: Option<String>) -> Result<()> {
     match key.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()) {
         Some(value) => entry.set_password(&value).map_err(err),
         None => match entry.delete_credential() {
@@ -121,4 +140,110 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
     })
     .await
     .map_err(err)?
+}
+
+/// Windows Credential Manager checks. They work only on their own disposable entries under a
+/// separate service name, so real provider keys are never read, changed or deleted, and they
+/// never print a stored value (failures say what went wrong, not what was stored).
+#[cfg(all(test, windows))]
+mod credential_manager_tests {
+    use super::{entry_in, key_get, key_set, key_status};
+
+    const TEST_SERVICE: &str = "dev.still.editor.test";
+
+    /// The test's own entry, deleted when the test ends, whether it passed or failed.
+    struct Disposable(keyring::Entry);
+
+    impl Disposable {
+        fn new(provider: &str) -> Self {
+            let entry = entry_in(TEST_SERVICE, provider).expect("make the test entry");
+            // Anything left by an earlier run that crashed is cleared first.
+            let _ = entry.delete_credential();
+            Disposable(entry)
+        }
+    }
+
+    impl Drop for Disposable {
+        fn drop(&mut self) {
+            let _ = self.0.delete_credential();
+        }
+    }
+
+    fn marker(label: &str) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        format!("STILLTEST-{label}-{}-{nanos:x}", std::process::id())
+    }
+
+    #[test]
+    fn save_read_update_delete() {
+        let test = Disposable::new("anthropic");
+        assert!(!key_status(&test.0).expect("status before saving"), "the test entry should start empty");
+        let first = marker("first");
+        key_set(&test.0, Some(first.clone())).expect("save");
+        assert!(key_status(&test.0).expect("status after saving"), "a saved key should report as saved");
+        assert!(key_get(&test.0).expect("read").as_deref() == Some(first.as_str()), "the saved value didn't read back unchanged");
+        let second = marker("second");
+        key_set(&test.0, Some(second.clone())).expect("update");
+        assert!(key_get(&test.0).expect("read after update").as_deref() == Some(second.as_str()), "the update didn't replace the first value");
+        key_set(&test.0, None).expect("delete");
+        assert!(key_get(&test.0).expect("read after delete").is_none(), "the entry is still there after deleting it");
+        assert!(!key_status(&test.0).expect("status after delete"), "a deleted key should report as not saved");
+    }
+
+    #[test]
+    fn deleting_twice_is_fine() {
+        let test = Disposable::new("openai");
+        key_set(&test.0, Some(marker("delete"))).expect("save");
+        key_set(&test.0, None).expect("first delete");
+        key_set(&test.0, None).expect("deleting a key that's already gone counts as done");
+        assert!(key_get(&test.0).expect("read").is_none(), "nothing should be left");
+    }
+
+    /// Windows keeps at most 2,560 bytes (CRED_MAX_CREDENTIAL_BLOB_SIZE) and keyring stores text
+    /// as UTF-16, so the limit is 1,280 UTF-16 units.
+    #[test]
+    fn longest_key_is_1280_utf16_units() {
+        let test = Disposable::new("gemini");
+        let longest = "a".repeat(1280);
+        key_set(&test.0, Some(longest.clone())).expect("1,280 units should fit");
+        assert!(key_get(&test.0).expect("read").as_deref() == Some(longest.as_str()), "the longest value didn't read back unchanged");
+        assert!(key_set(&test.0, Some("a".repeat(1281))).is_err(), "1,281 units should be refused");
+        assert!(key_get(&test.0).expect("read after refusal").as_deref() == Some(longest.as_str()), "a refused value must leave the saved one alone");
+    }
+
+    /// Characters outside the Basic Multilingual Plane are two UTF-16 units each.
+    #[test]
+    fn emoji_count_as_two_units() {
+        let test = Disposable::new("deepseek");
+        let fits = "\u{1F600}".repeat(640);
+        assert_eq!(fits.encode_utf16().count(), 1280);
+        key_set(&test.0, Some(fits.clone())).expect("640 emoji (1,280 units) should fit");
+        assert!(key_get(&test.0).expect("read").as_deref() == Some(fits.as_str()), "the emoji value didn't read back unchanged");
+        assert!(key_set(&test.0, Some("\u{1F600}".repeat(641))).is_err(), "641 emoji (1,282 units) should be refused");
+    }
+
+    /// Reports how Windows persists the test entry (read-only: nothing about the entry is changed).
+    #[test]
+    fn credential_persistence() {
+        use windows_sys::Win32::Security::Credentials::{
+            CredFree, CredReadW, CREDENTIALW, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC,
+        };
+        let test = Disposable::new("kimi");
+        key_set(&test.0, Some(marker("persist"))).expect("save");
+        // keyring names Windows entries "<user>.<service>".
+        let target: Vec<u16> = format!("kimi-api-key.{TEST_SERVICE}").encode_utf16().chain(std::iter::once(0)).collect();
+        let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+        let read = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) };
+        assert!(read != 0 && !found.is_null(), "the test entry wasn't found under the expected name");
+        let persist = unsafe { (*found).Persist };
+        unsafe { CredFree(found as *const core::ffi::c_void) };
+        let name = match persist {
+            CRED_PERSIST_SESSION => "session",
+            CRED_PERSIST_LOCAL_MACHINE => "local machine",
+            CRED_PERSIST_ENTERPRISE => "enterprise",
+            _ => "unknown",
+        };
+        println!("Credential Manager persistence for Still's test entry: {persist} ({name})");
+        assert!(name != "unknown", "unexpected persistence value {persist}");
+    }
 }

@@ -99,6 +99,20 @@ jobs:
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
 
+      # Rust tests on Windows, including the Credential Manager checks. Those use only their own
+      # disposable entries (service "dev.still.editor.test"), clean up after themselves and never
+      # print stored values. They run after the build (which makes ../dist) and before publishing,
+      # so a failing test keeps a build from being released.
+      - name: Rust tests (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Credential Manager persistence report (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test --locked credential_persistence -- --nocapture
+
       - name: Publish to the "Latest build" release
         if: github.ref == 'refs/heads/main'
         shell: bash

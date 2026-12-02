@@ -41,7 +41,8 @@ pub struct DbResult {
     statements: usize,
 }
 
-fn password_entry(key: &str) -> Result<keyring::Entry> { keyring::Entry::new(SERVICE, &format!("db-{key}")).map_err(err) }
+/// A database password entry under `service`. The app always uses `SERVICE`; tests use their own.
+fn password_entry_in(service: &str, key: &str) -> Result<keyring::Entry> { keyring::Entry::new(service, &format!("db-{key}")).map_err(err) }
 
 /// Passwords for this session only, when the system keychain can't be used.
 static SESSION_PASSWORDS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -50,20 +51,32 @@ static SESSION_PASSWORDS: std::sync::Mutex<Option<std::collections::HashMap<Stri
 /// Returns where it went: "keychain" or "session".
 #[tauri::command]
 pub fn db_save_password(key: String, password: String) -> Result<String> {
-    if password_entry(&key).and_then(|entry| entry.set_password(&password).map_err(err)).is_ok() { return Ok("keychain".into()) }
+    save_password_in(SERVICE, key, password)
+}
+
+fn save_password_in(service: &str, key: String, password: String) -> Result<String> {
+    if password_entry_in(service, &key).and_then(|entry| entry.set_password(&password).map_err(err)).is_ok() { return Ok("keychain".into()) }
     SESSION_PASSWORDS.lock().map_err(err)?.get_or_insert_with(Default::default).insert(key, password);
     Ok("session".into())
 }
 
 #[tauri::command]
 pub fn db_forget_password(key: String) -> Result<()> {
-    if let Ok(mut map) = SESSION_PASSWORDS.lock() { if let Some(map) = map.as_mut() { map.remove(&key); } }
-    match password_entry(&key)?.delete_credential() { Ok(()) | Err(keyring::Error::NoEntry) => Ok(()), Err(error) => Err(err(error)) }
+    forget_password_in(SERVICE, &key)
+}
+
+fn forget_password_in(service: &str, key: &str) -> Result<()> {
+    if let Ok(mut map) = SESSION_PASSWORDS.lock() { if let Some(map) = map.as_mut() { map.remove(key); } }
+    match password_entry_in(service, key)?.delete_credential() { Ok(()) | Err(keyring::Error::NoEntry) => Ok(()), Err(error) => Err(err(error)) }
 }
 
 fn saved_password(key: &str) -> Option<String> {
+    saved_password_in(SERVICE, key)
+}
+
+fn saved_password_in(service: &str, key: &str) -> Option<String> {
     if let Some(password) = SESSION_PASSWORDS.lock().ok().and_then(|map| map.as_ref().and_then(|map| map.get(key).cloned())) { return Some(password) }
-    password_entry(key).ok()?.get_password().ok()
+    password_entry_in(service, key).ok()?.get_password().ok()
 }
 
 // ---- SQLite ----
@@ -283,5 +296,45 @@ mod check {
         assert_eq!(result.rows[0], vec![Some("pen".into()), Some("2.0".into())]);
         assert_eq!(result.rows[1][1], None);
         assert_eq!(result.statements, 2);
+    }
+}
+
+/// Windows Credential Manager checks for database passwords, on a disposable entry under a separate
+/// service name (real database passwords are never touched); no stored value is ever printed.
+#[cfg(all(test, windows))]
+mod credential_manager_tests {
+    use super::{forget_password_in, password_entry_in, save_password_in, saved_password_in, SESSION_PASSWORDS};
+
+    const TEST_SERVICE: &str = "dev.still.editor.test";
+
+    /// Removes the test password from Credential Manager and the session list when the test ends.
+    struct Disposable(String);
+
+    impl Drop for Disposable {
+        fn drop(&mut self) {
+            if let Ok(entry) = password_entry_in(TEST_SERVICE, &self.0) { let _ = entry.delete_credential(); }
+            if let Ok(mut map) = SESSION_PASSWORDS.lock() { if let Some(map) = map.as_mut() { map.remove(&self.0); } }
+        }
+    }
+
+    fn marker(label: &str) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        format!("STILLTEST-{label}-{}-{nanos:x}", std::process::id())
+    }
+
+    #[test]
+    fn database_password_save_read_update_forget() {
+        let key = format!("tester@localhost:5432/stilltest-{}", std::process::id());
+        let _cleanup = Disposable(key.clone());
+        let _ = forget_password_in(TEST_SERVICE, &key);
+        let first = marker("db-first");
+        assert_eq!(save_password_in(TEST_SERVICE, key.clone(), first.clone()).expect("save"), "keychain", "the password should go to Credential Manager, not the session fallback");
+        assert!(saved_password_in(TEST_SERVICE, &key).as_deref() == Some(first.as_str()), "the saved password didn't read back unchanged");
+        let second = marker("db-second");
+        assert_eq!(save_password_in(TEST_SERVICE, key.clone(), second.clone()).expect("update"), "keychain");
+        assert!(saved_password_in(TEST_SERVICE, &key).as_deref() == Some(second.as_str()), "the update didn't replace the first password");
+        forget_password_in(TEST_SERVICE, &key).expect("forget");
+        assert!(saved_password_in(TEST_SERVICE, &key).is_none(), "the password is still there after forgetting it");
+        forget_password_in(TEST_SERVICE, &key).expect("forgetting twice counts as done");
     }
 }
