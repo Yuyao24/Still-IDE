@@ -72,7 +72,7 @@ pub struct PathCheck {
     pub matched: &'static str,
 }
 
-fn relative_text(path: &Path) -> String {
+pub(crate) fn relative_text(path: &Path) -> String {
     path.components().filter_map(|part| match part { Component::Normal(name) => Some(name.to_string_lossy().into_owned()), _ => None }).collect::<Vec<_>>().join("/")
 }
 

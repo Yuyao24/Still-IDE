@@ -11,7 +11,7 @@ import {
   Camera, Eye, PenLine, LayoutGrid, Maximize2, Minimize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
 } from 'lucide-react'
 import {
-  api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
+  agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
   type Branches, type Change, type Commit, type Diagnostic, type Diff, type Entry, type GitStatus, type JobEvent, type Packages, type Runtimes,
   type SshHost, type SshOverview, type Workspace,
   tex, type TexResult,
@@ -30,6 +30,7 @@ import { spellHook } from './spell'
 import { ProfilePanel, type MemoryData, type ProfileData } from './Profile'
 import { importUpdatesForMove, type ImportUpdate } from './imports'
 import { containers, type ContainerInfo } from './bridge'
+import { sensitiveHint } from './sensitive'
 import { DatabasePanel } from './Database'
 import { bindings, comboOf } from './keymap'
 import { Chunk } from '@codemirror/merge'
@@ -62,7 +63,10 @@ import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, use
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
 type DocView = 'edit' | 'split' | 'preview'
-type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind }
+/** `everSensitive`: Rust judged this tab's file as possibly holding secrets at some point. It never
+ *  goes back to false for the tab's lifetime (rename and move included), so the assistant never gets its
+ *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
+type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean }
 type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
@@ -89,7 +93,10 @@ const initialOutput: OutputEntry[] = [
 ]
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 const dirty = (tab: Tab) => !tab.diff && tab.contents !== tab.saved
-const fileTab = (path: string, contents: string, line?: number): Tab => ({ id: path, path, contents, saved: contents, memory: {}, line })
+const fileTab = (path: string, contents: string, line: number | undefined, everSensitive: boolean): Tab => ({ id: path, path, contents, saved: contents, memory: {}, line, everSensitive })
+/** Replaces a tab with new contents while keeping what belongs to the tab itself, including the flag:
+ *  once sensitive, always sensitive for this tab. */
+const nextTab = (previous: Tab, changes: Partial<Tab>): Tab => ({ ...previous, ...changes, everSensitive: Boolean(previous.everSensitive || changes.everSensitive) })
 const localRunnable = ['Python', 'Java', 'JavaScript', 'Go', ...(navigator.userAgent.includes('Windows') ? [] : ['Shell'])]
 const remoteRunnable = ['Python', 'Java', 'JavaScript', 'Go', 'Shell', 'Ruby']
 
@@ -115,6 +122,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // Add to dictionary (from a misspelled word's tooltip) keeps the word in Settings.
   spellHook.add = word => { if (!settingsRef.current.spellWords.includes(word.toLowerCase())) update({ spellWords: [...settingsRef.current.spellWords, word.toLowerCase()] }) }
   const fs = useMemo(() => fileSystem(workspace), [workspace])
+  // The assistant's file access, decided in Rust (none in the browser preview, which has no real files).
+  const agent = useMemo(() => desktop ? agentFiles(workspace) : null, [workspace])
   const remote = Boolean(workspace.remote)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [selected, setSelected] = useState('')
@@ -496,18 +505,18 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   async function refreshCleanTabs(id = generation.current) {
     const originals = latest.current.tabs.filter(tab => !tab.diff && !dirty(tab))
-    const reads = await Promise.allSettled(originals.map(tab => fs.read(tab.path)))
+    const reads = await Promise.allSettled(originals.map(tab => fs.readChecked(tab.path)))
     if (generation.current !== id) return
-    const replacements = new Map<string, { original: Tab; contents: string }>()
+    const replacements = new Map<string, { original: Tab; contents: string; sensitive: boolean }>()
     reads.forEach((result, index) => {
       const original = originals[index]
-      if (result.status === 'fulfilled' && result.value !== original.saved) replacements.set(original.id, { original, contents: result.value })
+      if (result.status === 'fulfilled' && result.value.contents !== original.saved) replacements.set(original.id, { original, contents: result.value.contents, sensitive: result.value.sensitive })
     })
     if (!replacements.size) return
     setTabs(previous => previous.map(tab => {
       const replacement = replacements.get(tab.id)
       return replacement && tab.memory === replacement.original.memory && !dirty(tab) && tab.saved === replacement.original.saved
-        ? fileTab(tab.path, replacement.contents) : tab
+        ? nextTab(tab, { contents: replacement.contents, saved: replacement.contents, memory: {}, everSensitive: replacement.sensitive }) : tab
     }))
   }
 
@@ -536,7 +545,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         : [...starters.filter(path => entries.some(entry => entry.path === path)), 'src/Main.java'].slice(0, 1)
       const paths = resume && !found.includes(resume) ? [...found, resume] : found
       const lineFor = (path: string) => path === initial?.file ? initial?.line : session?.lines[path] ?? (workspace.sample && path === 'src/app.py' ? 11 : undefined)
-      const opened = await Promise.all(paths.map(path => fs.read(path).then(contents => fileTab(path, contents, lineFor(path))).catch(() => null)))
+      const opened = await Promise.all(paths.map(path => fs.readChecked(path).then(file => fileTab(path, file.contents, lineFor(path), file.sensitive)).catch(() => null)))
       if (generation.current !== id) return
       const available = opened.filter(tab => tab !== null)
       setTabs(previous => [...available.filter(tab => !previous.some(existing => existing.id === tab.id)), ...previous])
@@ -551,7 +560,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // ---- Hot exit: unsaved edits are kept outside the project and come back next time ----
   const backupKey = (workspace.remote ?? '') + '|' + workspace.root
   const backupEntries = () => latest.current.tabs.filter(tab => !tab.diff && !tab.binary && dirty(tab))
-    .map(tab => ({ path: tab.path, contents: tab.contents, base: textHash(normalize(tab.saved)), time: Date.now() }))
+    .map(tab => ({ path: tab.path, contents: tab.contents, base: textHash(normalize(tab.saved)), time: Date.now(), everSensitive: tab.everSensitive !== false }))
   const backupsReady = useRef(false)
   async function restoreBackups(id: number) {
     const entries = workspace.sample ? [] : await backups.read(backupKey)
@@ -561,10 +570,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const restored: Tab[] = []
     let changed = 0
     for (const entry of entries) {
-      const disk = await fs.read(entry.path).catch(() => '')
+      const file = await fs.readChecked(entry.path).catch(() => ({ contents: '', sensitive: true }))
+      const disk = file.contents
       if (normalize(disk) === normalize(entry.contents)) continue
       if (textHash(normalize(disk)) !== entry.base) changed++
-      restored.push({ ...fileTab(entry.path, disk), contents: entry.contents })
+      // Older backups don't say, so they come back as sensitive (unknown counts as sensitive).
+      restored.push({ ...fileTab(entry.path, disk, undefined, entry.everSensitive !== false || file.sensitive), contents: entry.contents })
     }
     if (generation.current !== id || !restored.length) return
     // Restored files keep their place among the open tabs; the others are added at the end.
@@ -733,9 +744,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (!latest.current.tabs.some(tab => tab.id === path) || !(latest.current.selected || panes.length > 1)) {
       if (!latest.current.selected && panes.length <= 1) { await openFile(path); return }
       const binary = binaryKind(path)
-      const contents = binary ? '' : await fs.read(path).catch(error => { notify(error); return null })
-      if (contents === null) return
-      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, ''), binary } : fileTab(path, contents)])
+      const file = binary ? { contents: '', sensitive: false } : await fs.readChecked(path).catch(error => { notify(error); return null })
+      if (file === null) return
+      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, '', undefined, false), binary } : fileTab(path, file.contents, undefined, file.sensitive)])
       expandParents(path)
     }
     placeTab(path, pane, zone)
@@ -879,9 +890,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     }
     if (opening.current.has(path)) return opening.current.get(path)
     const binary = binaryKind(path)
-    const task = (binary ? Promise.resolve('') : fs.read(path)).then(contents => {
+    const task = (binary ? Promise.resolve({ contents: '', sensitive: false }) : fs.readChecked(path)).then(file => {
       if (generation.current !== id) return
-      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, ''), binary } : fileTab(path, contents)])
+      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, '', undefined, false), binary } : fileTab(path, file.contents, undefined, file.sensitive)])
       activate(path)
       expandParents(path)
     }).catch(error => {
@@ -1070,8 +1081,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           const moved = (path: string) => path === entry.path ? to : path.startsWith(entry.path + '/') ? to + path.slice(entry.path.length) : null
           setTabs(previous => previous.map(tab => {
             const next = moved(tab.path)
-            return next && !tab.diff ? { ...tab, id: next, path: next } : tab
+            return next && !tab.diff ? nextTab(tab, { id: next, path: next }) : tab
           }))
+          // The new path is judged too; the flag can only stay or become true.
+          for (const tab of latest.current.tabs) { const next = moved(tab.path); if (next && !tab.diff) void markIfSensitive(next) }
           setSelected(previous => moved(previous) ?? previous)
           setExpanded(previous => new Set([...previous].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           void refreshFiles(new Set([...latest.current.expanded].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
@@ -1146,11 +1159,28 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     })
   }
 
+  /** Asks Rust whether a file may hold secrets; if so (or if it can't tell), the file's tabs are marked
+   *  for good. Returns the answer, counting a failed check as sensitive. */
+  async function markIfSensitive(path: string) {
+    let sensitive: boolean
+    try { sensitive = agent ? (await agent.check(path)).sensitive : sensitiveHint(path) } catch { sensitive = true }
+    if (sensitive) setTabs(previous => previous.map(tab => tab.path === path && !tab.diff && !tab.everSensitive ? nextTab(tab, { everSensitive: true }) : tab))
+    return sensitive
+  }
+
   // AI inline suggestions: keys are read once from the keychain, and a missing key is said once.
   const suggestKey = useRef<{ provider: string; key: string | null } | null>(null)
   const suggestWarned = useRef(false)
+  const suggestChecks = useRef(new Map<string, number>())
   async function suggestInline(prefix: string, suffix: string, signal: AbortSignal) {
-    if (!active) return ''
+    // Never for a file that may hold secrets, or that ever did in this tab, or that can't be checked.
+    if (!active || active.everSensitive !== false) return ''
+    const checked = suggestChecks.current.get(active.id)
+    if (checked === undefined || Date.now() - checked > 30000) {
+      const sensitive = await markIfSensitive(active.path)
+      suggestChecks.current.set(active.id, Date.now())
+      if (sensitive || signal.aborted) return ''
+    }
     const provider = settings.aiCompleteProvider
     if (provider !== 'ollama' && suggestKey.current?.provider !== provider) suggestKey.current = { provider, key: await keys.get(provider).catch(() => null) }
     const key = provider === 'ollama' ? null : suggestKey.current?.key ?? null
@@ -2671,28 +2701,77 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     { key: 'terminal', kind: 'tool', title: 'Terminal', hidden: !drawerOpen, body: excerpt(output.map(entry => entry.text).join('\n').split('\n').filter(Boolean).slice(-5).join('\n') || (sessions.length ? sessions.length + (sessions.length === 1 ? ' session open' : ' sessions open') : 'No output yet'), 5) },
     { key: 'journal', kind: 'tool', title: 'Journal', full: false, body: <span className="ov-list">{projectEntries.length ? projectEntries.map(entry => <span key={entry.id}>{clock(entry.time)} {entry.text}</span>) : <span>Nothing noted yet</span>}</span> },
   ]
+  /** After the assistant saved a file: the journal, open tabs, the file tree and Git. */
+  function agentWrote(path: string, previous: string, contents: string, sensitive: boolean) {
+    const { added, removed } = lineChanges(previous, contents)
+    if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path, text: 'Agent edited ' + fileName(path), detail: '+' + added + ' −' + removed, added, removed })
+    setTabs(previous => previous.map(tab => tab.path === path && !tab.diff ? nextTab(tab, { contents, saved: contents, memory: {}, everSensitive: sensitive }) : tab))
+    void refreshFiles(); void refreshGit()
+  }
+  // The browser preview has no Rust: approved operations are kept here (its files are only samples).
+  const previewOps = useRef(new Map<string, () => Promise<{ contents?: string | null }>>())
   const agentHost: Omit<AgentHost, 'approve'> = {
     root: workspace.root,
     remote,
-    activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined } : undefined,
+    activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined, everSensitive: active.everSensitive !== false } : undefined,
     listFiles: async () => (await fs.files()).map(entry => entry.path),
-    read: async path => latest.current.tabs.find(tab => tab.path === path && !tab.diff)?.contents ?? fs.read(path),
+    check: async path => ({ sensitive: await markIfSensitive(path) }),
+    read: async path => {
+      // An open tab's unsaved text is used only if the tab has never been judged sensitive.
+      const open = latest.current.tabs.find(tab => tab.path === path && !tab.diff)
+      if (open && open.everSensitive === false) return open.contents
+      return agent ? agent.read(path) : fs.read(path)
+    },
     search: async query => {
-      const result = await fs.search(query, { regex: false, caseSensitive: false, wholeWord: false })
+      if (!agent) {
+        const result = await fs.search(query, { regex: false, caseSensitive: false, wholeWord: false })
+        const matches = result.matches.filter(match => !sensitiveHint(match.path))
+        return matches.length ? matches.slice(0, 200).map(match => `${match.path}:${match.line}: ${match.preview.trim()}`).join('\n') : 'No matches.'
+      }
+      const result = await agent.search(query)
       if (!result.matches.length) return 'No matches.'
       return result.matches.slice(0, 200).map(match => `${match.path}:${match.line}: ${match.preview.trim()}`).join('\n') + (result.truncated || result.matches.length > 200 ? '\n… more matches not shown' : '')
     },
-    write: async (path, contents) => {
+    write: async (path, contents, before) => {
       const open = latest.current.tabs.find(tab => tab.path === path && !tab.diff)
-      const exists = open ? true : await fs.read(path).then(() => true, () => false)
-      if (!exists) await fs.create(path)
-      const previous = open?.saved ?? (exists ? await fs.read(path) : '')
-      await fs.save(path, contents, previous)
-      const { added, removed } = lineChanges(previous, contents)
-      if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path, text: 'Agent edited ' + fileName(path), detail: '+' + added + ' −' + removed, added, removed })
-      setTabs(previous => previous.map(tab => tab.path === path && !tab.diff ? { ...fileTab(path, contents), id: tab.id } : tab))
-      void refreshFiles(); void refreshGit()
+      const previous = open ? open.saved : before ?? ''
+      if (agent) await agent.write(path, contents, open ? open.saved : before ?? null)
+      else {
+        const exists = await fs.read(path).then(() => true, () => false)
+        if (!exists) await fs.create(path)
+        await fs.save(path, contents, previous)
+      }
+      agentWrote(path, previous, contents, false)
     },
+    prepare: async (op, path, payload) => {
+      if (agent) return agent.prepare(op, path, payload ?? null)
+      const before = await fs.read(path).catch(() => null)
+      let after: string | null = op === 'write' ? payload?.contents ?? '' : null
+      let status: 'ready' | 'not_found' | 'ambiguous' = 'ready'
+      if (op === 'edit') {
+        const count = before && payload?.oldText ? before.split(payload.oldText).length - 1 : 0
+        status = count === 1 ? 'ready' : count > 1 ? 'ambiguous' : 'not_found'
+        if (status === 'ready' && before !== null) after = before.replace(payload!.oldText!, () => payload!.newText ?? '')
+      }
+      if (op !== 'read' && status !== 'ready') return { id: null, status, before, after: null, sensitive: true }
+      const id = crypto.randomUUID()
+      previewOps.current.set(id, async () => {
+        if (op === 'read') return { contents: before ?? '' }
+        if (before === null) await fs.create(path)
+        await fs.save(path, after ?? '', before ?? '')
+        return {}
+      })
+      return { id, status, before: op === 'read' ? null : before ?? '', after: op === 'read' ? null : after, sensitive: true }
+    },
+    commit: async id => {
+      if (agent) return agent.commit(id)
+      const run = previewOps.current.get(id)
+      previewOps.current.delete(id)
+      if (!run) throw new Error('This approval is no longer valid.')
+      return run()
+    },
+    drop: async id => { if (agent) await agent.drop(id); else previewOps.current.delete(id) },
+    wrote: (path, before, after) => agentWrote(path, before, after, true),
     run: async command => {
       if (!desktop) return 'Commands run in the Still desktop app.'
       if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
@@ -2701,6 +2780,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     },
     open: (path, line) => jumpTo({ path, line: line ?? 1 }),
   }
+  const clearAgentOps = () => { if (agent) void agent.clear().catch(() => {}); else previewOps.current.clear() }
 
   const debugButton = runnable && active && mode === 'Python' && !remote && desktop && <IconButton glyph={Bug} className={'debug-btn' + (debug ? ' is-on' : '')} label={debug ? 'Debugging · Shift+F5 stops' : 'Debug (F5)'} disabled={Boolean(job) && !debug} onClick={() => { if (debug) debugCommand('stop'); else void startDebug() }} />
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
@@ -2890,7 +2970,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
             <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
-              host={agentHost} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
+              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
           </div>}
         </div>
       </aside>}

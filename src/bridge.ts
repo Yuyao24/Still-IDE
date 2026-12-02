@@ -6,6 +6,7 @@ import readme from '../src-tauri/sample/README.md?raw'
 import orbitTest from '../src-tauri/sample/test_orbit.py?raw'
 import requirements from '../src-tauri/sample/requirements.txt?raw'
 import gitignore from '../src-tauri/sample/gitignore.txt?raw'
+import { sensitiveHint } from './sensitive'
 
 export interface Workspace { root: string; name: string; sample?: boolean; remote?: string; hostName?: string; /** A single file opened on its own (relative to root). */ file?: string }
 export interface Entry { name: string; path: string; directory: boolean }
@@ -56,7 +57,8 @@ export function textHash(text: string) {
 }
 
 /** Unsaved edits kept outside the project, so closing Still or a crash loses nothing. */
-export interface BackupEntry { path: string; contents: string; base: string; time: number }
+/** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in older backups). */
+export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean }
 export const backups = {
   write: (key: string, entries: BackupEntry[]) => desktop ? invoke<void>('backup_write', { key, entries: JSON.stringify(entries) }) : Promise.resolve(),
   read: async (key: string): Promise<BackupEntry[]> => {
@@ -243,6 +245,9 @@ export interface FileSystem {
   list: (path?: string) => Promise<Entry[]>
   files: () => Promise<Entry[]>
   read: (path: string) => Promise<string>
+  /** A file for an editor tab, with Rust's verdict on whether it may hold secrets, taken from the same
+   *  open file (by name for remote files until Step 3a). */
+  readChecked: (path: string) => Promise<{ contents: string; sensitive: boolean }>
   /** A binary file (PDF, image) as base64. */
   readBinary: (path: string) => Promise<string>
   save: (path: string, contents: string, previous: string) => Promise<void>
@@ -251,6 +256,22 @@ export interface FileSystem {
   rename: (from: string, to: string) => Promise<void>
   remove: (path: string) => Promise<void>
   search: (query: string, options: SearchOptions) => Promise<SearchResult>
+}
+
+/** The assistant's file access, all decided in Rust (agent.rs). Not available in the browser preview. */
+export function agentFiles(workspace: Workspace) {
+  const target = { root: workspace.root, remote: workspace.remote ?? null }
+  const call = <T>(command: string, args: object) => workspace.remote ? withPassword(workspace.remote, () => invoke<T>(command, { target, ...args })) : invoke<T>(command, { target, ...args })
+  return {
+    check: (path: string) => call<{ sensitive: boolean; matched: string }>('agent_check', { path }),
+    read: (path: string) => call<string>('agent_read', { path }),
+    write: (path: string, contents: string, previous: string | null) => call<void>('agent_write', { path, contents, previous }),
+    search: (query: string) => call<{ matches: { path: string; line: number; preview: string }[]; truncated: boolean }>('agent_search', { query }),
+    prepare: (op: string, path: string, payload: object | null) => call<{ id: string | null; status: 'ready' | 'not_found' | 'ambiguous'; before: string | null; after: string | null; sensitive: boolean }>('agent_prepare', { op, path, payload }),
+    commit: (id: string) => call<{ contents: string | null }>('agent_commit', { id }),
+    drop: (id: string) => invoke<void>('agent_ops_drop', { id }),
+    clear: () => invoke<void>('agent_ops_clear'),
+  }
 }
 
 export function fileSystem(workspace: Workspace): FileSystem {
@@ -264,6 +285,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
       list: (path = '') => call('ssh_list', { path }),
       files: () => call('ssh_files', {}),
       read: async path => normalize(await call<string>('ssh_read', { path })),
+      readChecked: async path => { const result = await call<{ contents: string; sensitive: boolean }>('ssh_read_checked', { path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
       readBinary: path => call<string>('ssh_read_binary', { path }),
       save: (path, contents) => call('ssh_write', { path, contents }),
       create: path => call('ssh_fs', { op: 'touch', path, target: null }),
@@ -277,6 +299,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
     list: (path = '') => invoke('list_directory', { rootPath, path }),
     files: () => invoke('list_files', { rootPath }),
     read: async path => normalize(await invoke<string>('read_file', { rootPath, path })),
+    readChecked: async path => { const result = await invoke<{ contents: string; sensitive: boolean }>('read_file_checked', { rootPath, path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
     readBinary: path => invoke<string>('read_binary', { rootPath, path }),
     save: (path, contents, previous) => invoke('save_file', { rootPath, path, contents, previous }),
     create: path => invoke('create_file', { rootPath, path }),
@@ -290,6 +313,8 @@ export function fileSystem(workspace: Workspace): FileSystem {
     list: async (path = '') => demoTree(path),
     files: async () => Object.keys(disk()).map(path => ({ path, name: fileName(path), directory: false })),
     read: async path => normalize(disk()[path] ?? ''),
+    // The browser preview has no Rust and no real files: the display hint stands in.
+    readChecked: async path => ({ contents: normalize(disk()[path] ?? ''), sensitive: sensitiveHint(path) }),
     readBinary: async () => { throw new Error('PDFs and images open in the Still desktop app.') },
     save: async (path, contents) => write({ ...disk(), [path]: contents }),
     create: async path => api.create(rootPath, path),

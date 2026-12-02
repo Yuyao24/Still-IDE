@@ -64,6 +64,12 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:sensitive
 
+      # The assistant's protections for files that may hold secrets, against simulated providers
+      # (Claude, an OpenAI-compatible one, Ollama): approvals, delivery once, redaction and scrubbing.
+      - name: Agent protection checks
+        if: runner.os == 'Linux'
+        run: npm run test:agent
+
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       - name: Stamp the version
         shell: bash
@@ -119,6 +125,13 @@ jobs:
         if: runner.os == 'Windows' || runner.os == 'Linux'
         working-directory: src-tauri
         run: cargo test --locked sensitive -- --nocapture
+
+      # macOS: the assistant's safe file operations, run for real (the atomic swap with RENAME_SWAP,
+      # a file substituted just before it, and a failed swap back), not just compiled.
+      - name: Safe file operation tests (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: cargo test --locked safe_fs -- --nocapture
 
       - name: Credential Manager persistence report (Windows)
         if: runner.os == 'Windows'

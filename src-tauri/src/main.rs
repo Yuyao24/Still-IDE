@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod backup;
 mod ai;
 mod check;
@@ -22,6 +23,7 @@ mod projects;
 mod ssh;
 mod terminal;
 mod uninstall;
+mod safe_fs;
 mod sensitive;
 mod workspace;
 
@@ -47,6 +49,7 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(agent::Ops::default())
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
             let store = config::Store::load(app.handle());
@@ -110,6 +113,16 @@ fn main() {
             workspace::list_directory,
             workspace::list_files,
             sensitive::path_check,
+            agent::agent_check,
+            agent::agent_read,
+            agent::agent_write,
+            agent::agent_prepare,
+            agent::agent_commit,
+            agent::agent_ops_drop,
+            agent::agent_ops_clear,
+            agent::agent_search,
+            agent::read_file_checked,
+            agent::ssh_read_checked,
             workspace::read_file,
             workspace::save_file,
             workspace::create_file,

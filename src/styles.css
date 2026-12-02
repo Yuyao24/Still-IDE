@@ -855,6 +855,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .chat-approval { border: 1px solid var(--ink); background: var(--editor); display: flex; flex-direction: column; animation: rise var(--base) var(--ease); }
 .chat-approval-title { padding: 9px 12px; font-weight: 500; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .chat-approval-title small { color: var(--muted); font: 11px var(--font-mono); margin-left: 6px; }
+.chat-approval-warning { margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; line-height: 1.5; }
 .chat-diff, .chat-command { margin: 0; padding: 8px 0; max-height: 260px; overflow: auto; font: 11.5px/1.6 var(--font-mono); white-space: pre; }
 .chat-command { padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-diff span { display: block; padding: 0 12px; }

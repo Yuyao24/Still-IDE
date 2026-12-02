@@ -28,8 +28,18 @@ tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 
-# Windows-only test dependency (the same windows-sys version keyring already uses): reads a test
-# credential's persistence from Credential Manager, and looks up 8.3 short names for the
-# sensitive-file tests.
+# Hashes and random ids for the assistant's approved file operations (the ring version rustls already uses).
+ring = "0.17"
+
+# Opening files without following links, and asking where an open file really is (safe_fs.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The same windows-sys version keyring already uses: open-file checks and handle-based renames for the
+# assistant's file operations (safe_fs.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# Windows-only test additions: reading a test credential's persistence from Credential Manager.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }

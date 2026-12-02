@@ -870,7 +870,7 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     }
 }
 
-fn remote_path(root: &str, path: &str) -> Result<String> {
+pub(crate) fn remote_path(root: &str, path: &str) -> Result<String> {
     if path.is_empty() {
         return Ok(root.to_owned());
     }
@@ -1061,32 +1061,36 @@ pub async fn ssh_files(app: AppHandle, store: State<'_, Store>, id: String, root
 #[tauri::command]
 pub async fn ssh_read(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<String> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let script = format!(
-            "f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 4194304 ]; then echo 'The editor opens text files up to 4 MB.' >&2; exit 3; fi; cat -- \"$f\"",
-            quote(&full)
-        );
-        let out = exec(&app, &host, &script, None, 40)?;
-        if out.contains(&0) {
-            return Err("This file contains binary data.".into());
-        }
-        String::from_utf8(out).map_err(|_| "This file is not UTF-8 text.".into())
-    })
-    .await
+    blocking(move || read_remote(&app, &host, &root, &path)).await
+}
+
+/// Reads a remote text file (also used by the assistant's checked reads in agent.rs).
+pub(crate) fn read_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str) -> Result<String> {
+    let full = remote_path(root, path)?;
+    let script = format!(
+        "f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 4194304 ]; then echo 'The editor opens text files up to 4 MB.' >&2; exit 3; fi; cat -- \"$f\"",
+        quote(&full)
+    );
+    let out = exec(app, host, &script, None, 40)?;
+    if out.contains(&0) {
+        return Err("This file contains binary data.".into());
+    }
+    String::from_utf8(out).map_err(|_| "This file is not UTF-8 text.".into())
 }
 
 #[tauri::command]
 pub async fn ssh_write(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String, contents: String) -> Result<()> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let full = remote_path(&root, &path)?;
-        // Upload to a temporary file first so a dropped connection never truncates the original.
-        let script = format!("f={}; t=\"$f.still-$$\"; cat > \"$t\" && cat \"$t\" > \"$f\"; s=$?; rm -f \"$t\"; exit $s", quote(&full));
-        exec(&app, &host, &script, Some(contents.into_bytes()), 60)?;
-        Ok(())
-    })
-    .await
+    blocking(move || write_remote(&app, &host, &root, &path, contents)).await
+}
+
+/// Writes a remote text file (also used by the assistant's writes in agent.rs).
+pub(crate) fn write_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str, contents: String) -> Result<()> {
+    let full = remote_path(root, path)?;
+    // Upload to a temporary file first so a dropped connection never truncates the original.
+    let script = format!("f={}; t=\"$f.still-$$\"; cat > \"$t\" && cat \"$t\" > \"$f\"; s=$?; rm -f \"$t\"; exit $s", quote(&full));
+    exec(app, host, &script, Some(contents.into_bytes()), 60)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1124,10 +1128,10 @@ pub async fn ssh_fs(
 
 #[derive(Serialize)]
 pub struct RemoteMatch {
-    path: String,
-    line: usize,
+    pub(crate) path: String,
+    pub(crate) line: usize,
     column: usize,
-    preview: String,
+    pub(crate) preview: String,
 }
 
 #[tauri::command]
@@ -1144,35 +1148,41 @@ pub async fn ssh_search(
 ) -> Result<serde_json::Value> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let mut flags = String::from(if regex { "-E" } else { "-F" });
-        if !case_sensitive {
-            flags.push_str(" -i");
-        }
-        if whole_word {
-            flags.push_str(" -w");
-        }
-        let script = format!(
-            "cd -- {} && grep -rnI {flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ -e {} . 2>/dev/null | head -n 2001; exit 0",
-            quote(&root),
-            quote(&query)
-        );
-        let out = exec(&app, &host, &script, None, 60)?;
-        let text = String::from_utf8_lossy(&out);
-        let mut matches = Vec::new();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("./") else { continue };
-            let mut parts = rest.splitn(3, ':');
-            let (Some(path), Some(number), Some(preview)) = (parts.next(), parts.next(), parts.next()) else { continue };
-            let Ok(number) = number.parse() else { continue };
-            let column = if case_sensitive { preview.find(&query) } else { preview.to_lowercase().find(&query.to_lowercase()) }.map(|at| preview[..at].chars().count() + 1).unwrap_or(1);
-            matches.push(RemoteMatch { path: path.into(), line: number, column, preview: preview.chars().take(240).collect() });
-        }
-        let truncated = matches.len() > 2000;
-        matches.truncate(2000);
+        let (matches, truncated) = search_remote(&app, &host, &root, &query, regex, case_sensitive, whole_word)?;
         let files = matches.iter().map(|item| item.path.as_str()).collect::<std::collections::HashSet<_>>().len();
         Ok(serde_json::json!({ "matches": matches, "files": files, "truncated": truncated }))
     })
     .await
+}
+
+/// Searches a remote folder with grep (also used, with sensitive files left out, by agent.rs).
+pub(crate) fn search_remote(app: &AppHandle, host: &SshHost, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool) -> Result<(Vec<RemoteMatch>, bool)> {
+    let mut flags = String::from(if regex { "-E" } else { "-F" });
+    if !case_sensitive {
+        flags.push_str(" -i");
+    }
+    if whole_word {
+        flags.push_str(" -w");
+    }
+    let script = format!(
+        "cd -- {} && grep -rnI {flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ -e {} . 2>/dev/null | head -n 2001; exit 0",
+        quote(root),
+        quote(query)
+    );
+    let out = exec(app, host, &script, None, 60)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut matches = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("./") else { continue };
+        let mut parts = rest.splitn(3, ':');
+        let (Some(path), Some(number), Some(preview)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let Ok(number) = number.parse() else { continue };
+        let column = if case_sensitive { preview.find(query) } else { preview.to_lowercase().find(&query.to_lowercase()) }.map(|at| preview[..at].chars().count() + 1).unwrap_or(1);
+        matches.push(RemoteMatch { path: path.into(), line: number, column, preview: preview.chars().take(240).collect() });
+    }
+    let truncated = matches.len() > 2000;
+    matches.truncate(2000);
+    Ok((matches, truncated))
 }
 
 #[tauri::command]
