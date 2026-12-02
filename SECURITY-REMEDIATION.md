@@ -20,7 +20,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 1 | Windows Credential Manager checks | Done | `1c931d9` | [run #26](https://github.com/Yuyao24/Still-IDE/actions/runs/46785296512) |
 | 2 | Shared sensitive-file matcher | Done | `ab1e6bc` | [run #27](https://github.com/Yuyao24/Still-IDE/actions/runs/46789309198) |
 | 3 | Agent protection (R1–R10) | Done | `edc8ec6` | [run #28](https://github.com/Yuyao24/Still-IDE/actions/runs/46863667675) |
-| 3a | Remote-project protections | Implemented, awaiting commit and CI | (pending) | (pending) |
+| 3a | Remote-project protections | Committed; CI: Windows and Linux passed, macOS 44 / 45 (one test defect, fix awaiting approval) | `cd904fb` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Not started | | |
 | 5 | Key cache invalidation, sign-in field clearing | Not started | | |
@@ -119,7 +119,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 
 ---
 
-## Step 3a: Remote-project protections (implemented; commit and CI pending)
+## Step 3a: Remote-project protections (`cd904fb`, run #29)
 
 **What changed**
 
@@ -140,10 +140,124 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
   `.still-agent-`, and legacy `*.still-<digits>`) are sensitive whatever the original was called.
   They are omitted from the agent's `list_files`, and labelled "Still backup" in the editor.
 
-**Tested facts:** none yet. They are added after the CI run.
+**CI run #29** ([run](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578))
+
+- **Windows** ([job, attempt 1](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578/job/143484691641)):
+  passed. Rust tests 46 / 46. The remote scripts don't apply on Windows; the test
+  `remote_fs::remote_fs_shell_tests_are_not_applicable_on_windows` passed and only records that.
+- **Linux** ([job, attempt 1](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578/job/143484691915)):
+  passed.
+  - Rust tests 70 / 70, and the remote step 34 / 34, run with `sh` (dash), `bash` and BusyBox.
+  - Parity 79 / 79 and agent checks 35 / 35.
+  - The `sudo -n` fixtures were available.
+- **macOS:**
+  - Attempt 1 never started: GitHub reported "The job was not acquired by Runner of type hosted
+    even after multiple attempts" (capacity).
+  - Attempt 2 ([job](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578/job/143495168993))
+    ran with macOS `sh` and BSD tools: **44 / 45 passed, 1 failed** (see below).
+
+**Tested facts** (run #29)
+
+- Links leading outside the project are refused for read, binary read, write, list, create and
+  rename, including a sibling folder that shares the project's name prefix, and a link's target is
+  never touched: `remote_fs::tests::links_leading_outside_are_refused_everywhere` (Linux: sh, bash,
+  BusyBox; macOS).
+- Containment compares whole path components:
+  `remote_fs::tests::containment_compares_whole_components` (Linux, macOS).
+- A link to `.env` inside the project is sensitive by target, and a new sensitive name is sensitive:
+  `remote_fs::tests::links_to_sensitive_files_inside_count_as_sensitive` (Linux, macOS).
+- Each resolver works, and with none able to follow a link the editor and the agent are refused:
+  `remote_fs::tests::each_resolver_works_and_none_at_all_fails_closed`.
+  - Linux sh and bash used `realpath`, then `readlink -f`, then the fallback.
+  - BusyBox and macOS used `readlink -f`, then `readlink -f`, then the fallback.
+- Dangling links, link loops, a missing root and a relative root fail closed:
+  `remote_fs::tests::dangling_links_loops_and_bad_roots_fail_closed` (Linux, macOS).
+- Names with spaces, quotes, `$`, backticks, `;`, a leading `-`, glob characters and Unicode round-trip
+  exactly; newline, NUL and control characters are refused before sending; no value appears in a
+  script's text: `remote_fs::tests::quoted_names_round_trip_exactly`,
+  `values_are_only_ever_quoted_arguments` (Linux, macOS).
+- Test hooks never reach release scripts: `remote_fs::tests::release_scripts_have_no_test_hooks`.
+- Answers with duplicated fields or no status are refused:
+  `remote_fs::tests::answers_with_duplicates_or_no_status_are_refused`.
+- Still's CRC matches the system `cksum`: `remote_fs::tests::cksum_matches_the_posix_tool` (Linux, macOS).
+- Approved writes refuse a changed hash, resolved path or identity, or a missing SHA-256 tool:
+  `remote_fs::tests::approved_writes_refuse_a_changed_hash_path_or_identity` (Linux, macOS).
+- A file swapped just before opening is caught:
+  `remote_fs::tests::a_file_swapped_before_opening_is_caught`.
+  - Linux used the `/proc` open-then-check.
+  - macOS used check-then-read, because there is no `/proc`.
+- Backups:
+  - mode 0600 and owned by the user from the moment they exist, even under `umask 000`:
+    `a_backup_is_0600_from_the_moment_it_exists`;
+  - a taken name (file, link or dangling link) refuses the write: `a_taken_backup_name_refuses_the_write`;
+  - an unprotected or mismatched backup, or a full disk, stops before the original is touched:
+    `an_unprotected_or_mismatched_backup_stops_before_the_original_is_touched`;
+  - no ACL or extended attribute is carried over: `a_backup_carries_no_acl_or_extended_attribute`.
+
+  All four ran on Linux and macOS.
+- Writes keep owner, group, inode, mode and the sticky bit: `owner_group_mode_and_sticky_bit_are_kept`.
+- Hard links stay shared: `hard_links_stay_shared` (Linux, macOS).
+- setuid and setgid are restored after a write: `setuid_and_setgid_are_restored_after_the_write`
+  (Linux: sh, bash, BusyBox; macOS).
+- Plain-write evidence printed by that test:
+  - non-root Linux and macOS clear `4755`, `2755` and `6755` to `755`;
+  - Linux keeps `2644`.
+- A setuid file owned by someone else is refused, unchanged:
+  `setuid_files_owned_by_someone_else_are_refused` (Linux and macOS, with a `sudo -n` fixture; no
+  SKIPPED line in either log).
+- A file capability, for a non-root session: the write is refused and the capability stays:
+  `capabilities_are_refused_or_restored` (Linux, `sudo -n setcap` fixture).
+  - Evidence printed by the same test: a plain non-root write removed the capability
+    (`getcap` showed nothing).
+- Unknown capability state refuses executables only: `unknown_capability_state_refuses_executables_only`
+  (Linux).
+- POSIX ACLs and user extended attributes are kept by a write: `acls_and_extended_attributes_are_kept`
+  (Linux only; it failed on macOS, see below).
+- A failed metadata restore is reported, not counted as success, and keeps the backup:
+  `a_failed_metadata_restore_is_not_a_success_and_keeps_the_backup` (Linux, macOS).
+- Restores are checked (contents, owner, group, mode) before the backup goes. A damaged backup isn't
+  used, and failed restores keep the backup: `restoration_is_checked_before_the_backup_goes`
+  (Linux, macOS).
+- Interruptions (all on Linux and macOS):
+  - an upload cut short changes nothing: `an_upload_cut_short_changes_nothing`;
+  - HUP, INT, TERM and PIPE sent during the actual copy are ignored, and metadata is restored:
+    `hangup_interrupt_terminate_and_pipe_during_the_copy_are_ignored`;
+  - `kill -9` mid-copy leaves a partial file and keeps the backup:
+    `kill_9_mid_copy_can_leave_a_partial_file_but_keeps_the_backup`.
+- A server without a working `cksum` refuses writes: `a_server_without_cksum_refuses_writes`.
+- Search works where `grep` has no `--exclude` (BusyBox), and Rust filters the results:
+  `grep_excludes_protected_names_where_grep_allows_it` (Linux, macOS).
+- The agent's remote routes use resolved paths:
+  - a link to `.env` needs approval, a link outside is refused, search finds nothing secret;
+  - an approved read runs once, and a write that changed after preparing is refused.
+
+  Test: `agent::tests::remote_agent_routes_use_resolved_paths` (Linux, macOS).
+- A backup left by an interrupted write is never exposed through search, `list_files`, reads, checks
+  or a link to it: `agent::tests::a_remote_backup_left_by_an_interrupted_write_is_never_exposed`
+  (Linux, macOS).
+- Still backups are never exposed locally:
+  `agent::tests::still_backups_are_never_exposed_to_the_assistant_locally` (Linux).
+- Rust and the TypeScript hint agree on all 79 shared cases, including backups of exact-name and
+  pattern files and legacy names: `npm run test:sensitive` (Linux).
+- What `cp -p` keeps, recorded by `what_cp_p_keeps_is_recorded_as_evidence`:
+  - Linux (GNU): mode and ACL kept, extended attribute not;
+  - macOS: mode, ACL and extended attribute kept.
+
+  Still doesn't use `cp -p`.
+
+**Failed in CI**
+
+- `remote_fs::tests::acls_and_extended_attributes_are_kept` on macOS.
+  - **Cause: a defect in the test.** It compares the whole `ls -le` output before and after the
+    write, and that output includes the file's size and modification time, which a write is
+    supposed to change.
+  - The log shows the ACL entry (`0: group:everyone deny delete`) unchanged. That reading is
+    **not** counted as a tested fact.
+  - The test stopped at the ACL assertion, so its macOS extended-attribute check never ran.
+  - The proposed fix (compare only the ACL entry lines) is awaiting approval.
 
 **Local results** (development machine, Ubuntu with dash, bash and BusyBox 1.36.1; as root and as
-a non-root user; not CI evidence)
+a non-root user; not CI evidence; the CI results above take precedence)
 
 - `remote_fs::tests::*` (32 tests) and the remote agent tests pass in both runs.
 - What a plain in-place write clears on Linux:
@@ -167,17 +281,25 @@ a non-root user; not CI evidence)
 - On platforms where no ACL or extended-attribute test could run, in-place writes keep them as they
   do on the tested ones.
 
+**Skipped, not applicable, or unverified in CI run #29**
+
+- Capability restore by a root session, and a failed capability restore being reported (R2):
+  SKIPPED on Linux ("needs a root session"). It ran only locally, as root.
+- Immutable and append-only flags on Linux: `immutable_files_fail_safely` reports "ok" on Linux, but
+  it only prints UNVERIFIED and returns, because setting the flags needs root. On macOS it ran
+  (`chflags uchg`) and passed.
+- macOS ACLs and extended attributes kept by a write: unverified, because of the failed test above.
+- File capabilities on macOS: not applicable.
+- The remote scripts on Windows: not applicable (they run on servers).
+
 **Unverified**
 
 - Immutable and append-only flags on Linux (setting them needs root).
 - SELinux, Smack and AppArmor labels (no such hosts in CI).
 - Real network and FUSE file systems.
 - How BSD/macOS `grep -r` treats links (Rust filters the results regardless).
-- These are unverified wherever `sudo -n` isn't available (the log says SKIPPED):
-  - setuid file owned by someone else is refused;
-  - a capability on the file is refused for a non-root session;
-  - restoring a capability fails;
-  - kernel evidence that a plain write removes capabilities.
+- On runners or servers without `sudo -n`, the fixture-based cases are skipped and unverified. In run
+  #29 they were available and ran on Linux, and the setuid case also ran on macOS.
 
 **Known limitations**
 
