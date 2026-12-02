@@ -23,7 +23,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3a | Remote-project protections | Done (all three platforms pass in run #30) | `cd904fb`, test fix `7c2f010` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) (macOS test defect), [run #30](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
-| 5 | Key cache invalidation, sign-in field clearing | Not started | | |
+| 5 | Key cache invalidation, secret-field clearing | Implemented locally, not committed (awaiting approval) | | |
 | 6 | Run environment variables in the credential store | Not started | | |
 | 7 | SSH helper token, safe exit clean-up | Not started | | |
 | 8 | Signing-key permissions (verified ACLs) | Not started | | |
@@ -558,3 +558,124 @@ a non-root user; not CI evidence; the CI results above take precedence)
   the copies.
 - A history or backup command that starts in the moment before the start-up clean-up takes its lock
   runs first. That is harmless because every command filters on its own.
+
+---
+
+## Step 5: Key cache invalidation, secret-field clearing (not committed yet)
+
+**Findings** (audit #4 and #6, both Low)
+
+- **#4:** inline suggestions kept a copy of the provider's key (`Ide.tsx`, `suggestKey`) and refreshed
+  it only when the suggestion provider changed. A key changed or removed in Settings kept being sent
+  with every suggestion request until the window was reloaded. The chat and pull requests read the
+  key per request and weren't affected.
+- **#6:** the GitHub sign-in token field (`SettingsView.tsx`, `signIn`) was cleared only after a
+  successful sign-in. A rejected token, or one that failed for any other reason, stayed in the field
+  and in memory.
+- **Included by decision:** the AI provider key forms (Claude, GitHub Models, OpenAI, Gemini, DeepSeek,
+  Kimi) also cleared their field only after a successful save.
+
+**What changed** (frontend only; no Rust changes)
+
+- **`ai.ts`**
+  - `keys.set` notifies listeners (`onKeyChange`) after every attempt to save or remove a key. That
+    includes a failed attempt, because what's stored may then be uncertain. A failed write still
+    rejects with its error.
+  - `keyCache()` keeps one provider's key at a time:
+    - a change to that provider's key drops the copy, and the next call reads the key again;
+    - a change to **any** key while a read is under way makes that read count for nothing: `get`
+      returns undefined, the copy isn't stored, and the next call reads again. A generation counter
+      does this, so a read that started before a change can never put an old key back;
+    - a change to another provider's key keeps the copy.
+- **`Ide.tsx`**
+  - Inline suggestions use `keyCache`. When it returns undefined, that suggestion is skipped.
+  - Removing or changing a key also resets the "needs a key" note, so it can show once again.
+- **`SettingsView.tsx`**
+  - Every AI key form empties its field as soon as Save is pressed, whatever the outcome.
+  - A failed save says "Not saved: …", never "Saved". The form then re-reads from Rust whether a key
+    is stored.
+  - A failed removal says "Not removed: …". Before this change a failed removal showed nothing.
+  - The GitHub sign-in token field is emptied in `finally`, so every outcome clears it: success, a
+    401, any other error, a network failure, or a failed account save. Messages are unchanged.
+
+**Tested facts**
+
+None yet. The tests below have not run in CI. They are frontend tests, which CI doesn't run; only the
+Rust suite there would act as a regression check.
+
+**Local results** (Linux development container; not CI evidence)
+
+- `keyCache` and `keys.set` (`ai.ts` bundled, Rust's key commands stubbed): 15/15.
+  - A change to the cached provider's key drops the copy; removing and re-adding keys work.
+  - Another provider's change keeps the copy, with no extra read.
+  - A read overtaken by a key change returns undefined, for the same provider and for another one.
+    The next read gets the newest key.
+  - A failed save rejects with its error and still drops the copy.
+  - `stop()` unsubscribes.
+- Browser build, real UI, provider endpoints mocked: 27/27.
+  - All three key-form types (Claude, GitHub Models, OpenAI): a successful save clears the field and
+    says saved. A failed save clears it too, says "Not saved", never "Saved", leaves the stored key
+    unchanged, and the form still shows a key is stored. A failed removal says "Not removed"; a
+    successful one says removed.
+  - Inline suggestions, with keys changed through the Settings UI:
+    - key A is used, and after a change the next request carries B;
+    - after removal no request is sent, and "needs a key" shows exactly once;
+    - a re-added key resumes them;
+    - changing the Claude key leaves OpenAI suggestions working with the current key.
+- GitHub sign-in, browser build: 7/7. GitHub's API was mocked and a stand-in answered only the account
+  commands.
+  - A 401, a 500, a network failure, and a failed account save after GitHub accepted the token: the
+    field is cleared and the error shown each time, never as signed in.
+  - A successful sign-in says signed in. After signing out, the field is empty.
+  - The token sent was the one typed.
+- Desktop run `simstep5` (real app, real Rust commands, Xvfb): 4/4.
+  - The OpenAI form's first save and a replacement save each cleared the field, and Rust held
+    exactly the saved key.
+  - Removal said removed, and Rust held no key.
+  - A deliberately invalid GitHub token was cleared from the field, and the outcome shown wasn't
+    "Signed in". In this container the request failed before reaching GitHub ("error sending request
+    for url (https://api.github.com/user)"), so the desktop run covered the network-failure path, not
+    a real 401.
+- No Step 5-specific tests were skipped: every check above ran its full body.
+- Mutation checks:
+  - removing the generation check fails 2 of the 15;
+  - not clearing the sign-in field in `finally` fails 5 of the 7;
+  - clearing a key field only after a successful save fails the failed-save check.
+- Regression:
+  - existing inline-suggestion test (`suggest.cjs`), 9/9;
+  - `npm run build`, `test:agent` 35/35, `test:sensitive` 79/79;
+  - `cargo test --locked` 98 passed (Rust is unchanged). The suite ran as root, so two of those tests
+    returned early and printed `SKIPPED`: `an_error_stops_the_run_with_nothing_deleted` and
+    `setuid_files_owned_by_someone_else_are_refused`. The test runner counted them as passed, but
+    their test bodies did not execute. Neither is a Step 5 test;
+  - desktop sims: 21/21 regression set, E2E 45/45, `simstep2` 8/8, `simstep3` 28/28, `simstep3a`
+    15/15, `simstep4` 32/32, `simstep4b` 17/17, `simstep4c` 7/7;
+  - `simstep1` 4/7: the three failures are the existing Linux keyring first-save issue (see Step 1).
+
+**Assumptions**
+
+- Still has a single window, and Settings runs in the same page as the editor, so the in-page
+  notification reaches every copy of a key.
+- `keys.set` is the only code that saves or removes AI keys.
+
+**Unverified**
+
+- Inline-suggestion key rotation in the desktop app. Tauri makes `__TAURI_INTERNALS__.invoke`
+  read-only, so the desktop sim can't fake provider responses. The same frontend code is covered in
+  the browser build and with Rust's commands stubbed.
+- A real 401 from GitHub in the desktop app: the container's request didn't reach GitHub. A real
+  successful sign-in wasn't tested, because no real token is used.
+- Device (browser) sign-in after this change. It isn't driven in the browser build (React ignores
+  clicks on a disabled button), and can't be faked in the desktop app. It calls the same `signIn`
+  function, which now always clears the field, and its token never enters the field.
+
+**Known limitations**
+
+- JavaScript strings can't be overwritten: dropped keys and cleared field values stay in memory until
+  the garbage collector reclaims them.
+- A suggestion request already sent with the old key isn't cancelled.
+- After a successful save, the GitHub Models and compatible-provider forms load the model list. If that
+  fails, its error replaces the "Saved" message. The key is saved. This behaviour predates Step 5.
+- Keys are still handed to the frontend (finding #5, Step 9). This step only stops a changed or
+  removed key from being used.
+- 3-local stays scheduled and separate; it isn't part of Step 5.

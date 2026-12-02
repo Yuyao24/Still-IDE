@@ -786,12 +786,51 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
 
 // ---- Keys ----------------------------------------------------------------------------
 
+/** Told after every attempt to save or remove a provider's key (successful or not), so anything that
+ *  keeps a copy of a key (inline suggestions) drops it and reads it again. */
+const keyListeners = new Set<(provider: KeyedProvider) => void>()
+export function onKeyChange(listener: (provider: KeyedProvider) => void) {
+  keyListeners.add(listener)
+  return () => { keyListeners.delete(listener) }
+}
+
 /** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. */
 export const keys = {
   status: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<boolean>('ai_key_status', { provider }) : Boolean(sessionStorage.getItem('still.' + provider + '-key')),
   get: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<string | null>('ai_key_get', { provider }) : sessionStorage.getItem('still.' + provider + '-key'),
   set: async (key: string | null, provider: KeyedProvider = 'anthropic') => {
-    if (desktop) await invoke('ai_key_set', { provider, key })
-    else if (key) sessionStorage.setItem('still.' + provider + '-key', key); else sessionStorage.removeItem('still.' + provider + '-key')
+    try {
+      if (desktop) await invoke('ai_key_set', { provider, key })
+      else if (key) sessionStorage.setItem('still.' + provider + '-key', key); else sessionStorage.removeItem('still.' + provider + '-key')
+    } finally {
+      // Also after a failed write: what's stored may have changed, so copies must be read again.
+      for (const listener of keyListeners) { try { listener(provider) } catch { /* a listener's own problem */ } }
+    }
   },
+}
+
+/** A remembered copy of one provider's key at a time (inline suggestions read it on every keystroke
+ *  pause). Saving or removing that provider's key drops the copy and calls `changed`. A key change
+ *  while a read is under way (for any provider) makes that read count for nothing: `get` returns
+ *  undefined and the next call reads again, so an old key is never put back. Call `stop` when done. */
+export function keyCache(changed: () => void = () => {}, read: (provider: KeyedProvider) => Promise<string | null> = provider => keys.get(provider)) {
+  let cached: { provider: KeyedProvider; key: string | null } | null = null
+  let generation = 0
+  const stop = onKeyChange(provider => {
+    generation++
+    if (cached && cached.provider !== provider) return
+    cached = null
+    changed()
+  })
+  return {
+    async get(provider: KeyedProvider): Promise<string | null | undefined> {
+      if (cached?.provider === provider) return cached.key
+      const started = generation
+      const key = await read(provider).catch(() => null)
+      if (started !== generation) return undefined
+      cached = { provider, key }
+      return key
+    },
+    stop,
+  }
 }

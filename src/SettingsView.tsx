@@ -15,6 +15,11 @@ import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
+/** A failed key save or removal, said as such (never as saved). */
+const keyError = (error: unknown) => error instanceof Error ? error.message : String(error)
+const notSaved = (error: unknown) => 'Not saved: ' + keyError(error) + ' Paste the key again to retry.'
+const notRemoved = (error: unknown) => 'Not removed: ' + keyError(error)
+
 const sections: { id: SettingsSection; label: string; icon: typeof Palette }[] = [
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'editor', label: 'Editor', icon: Code2 },
@@ -849,12 +854,16 @@ function AiSettingsView() {
       <h3>Claude</h3>
       <form className="form-grid" onSubmit={event => {
         event.preventDefault()
-        void keys.set(draft).then(() => { setDraft(''); setHasKey(true); setMessage('Saved in the system keychain.') }).catch(error => setMessage(String(error)))
+        // The field is cleared whatever happens; a failure says so and shows what's actually stored.
+        const key = draft
+        setDraft('')
+        void keys.set(key).then(() => { setHasKey(true); setMessage('Saved in the system keychain.') })
+          .catch(error => { setMessage(notSaved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) })
       }}>
         <label>Anthropic API key<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : 'sk-ant-…'} autoComplete="off" spellCheck={false} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
-          {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null).then(() => { setHasKey(false); setMessage('Key removed.') }) }}>Remove key</button>}
+          {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
           <span className="help">{message || (hasKey ? 'A key is saved.' : 'Create one at console.anthropic.com → API keys.')}</span>
         </div>
       </form>
@@ -893,12 +902,15 @@ function GithubSettings() {
     <h3>GitHub Models</h3>
     <form className="form-grid" onSubmit={event => {
       event.preventDefault()
-      void keys.set(draft, 'github').then(() => { setDraft(''); setHasToken(true); setMessage('Saved in the system keychain.'); load() }).catch(error => setMessage(String(error)))
+      const token = draft
+      setDraft('')
+      void keys.set(token, 'github').then(() => { setHasToken(true); setMessage('Saved in the system keychain.'); load() })
+        .catch(error => { setMessage(notSaved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) })
     }}>
       <label>GitHub token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save token</button>
-        {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }) }}>Remove token</button>}
+        {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) }) }}>Remove token</button>}
         <span className="help">{message || (hasToken ? 'A token is saved.' : 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.')}</span>
       </div>
     </form>
@@ -928,12 +940,15 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
     <h3>{info.label}</h3>
     <form className="form-grid" onSubmit={event => {
       event.preventDefault()
-      void keys.set(draft.trim(), provider).then(() => { setDraft(''); setHasKey(true); setMessage('Saved in the system keychain.'); load() }).catch(error => setMessage(String(error)))
+      const key = draft.trim()
+      setDraft('')
+      void keys.set(key, provider).then(() => { setHasKey(true); setMessage('Saved in the system keychain.'); load() })
+        .catch(error => { setMessage(notSaved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) })
     }}>
       <label>{info.keyName}<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
-        {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null, provider).then(() => { setHasKey(false); setMessage('Key removed.') }) }}>Remove key</button>}
+        {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null, provider).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
         <span className="help">{message || (hasKey ? 'A key is saved.' : 'Create one at ' + info.where)}</span>
       </div>
     </form>
@@ -1043,9 +1058,12 @@ function GithubAccount() {
       const signed = { login: user.login, name, email }
       setAccount(signed)
       try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
-      setDraft(''); setMessage('Signed in. New commits are made as ' + name + ' <' + email + '>, and pushes to GitHub use this token.')
+      setMessage('Signed in. New commits are made as ' + name + ' <' + email + '>, and pushes to GitHub use this token.')
       refresh()
-    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally { setBusy(false) }
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally {
+      // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
+      setDraft(''); setBusy(false)
+    }
   }
   async function signOut() {
     setBusy(true)

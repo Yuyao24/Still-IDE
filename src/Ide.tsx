@@ -47,7 +47,7 @@ import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
 import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as LanguageServer } from './lsp'
-import { compatible, type AgentHost, explain, keys, suggestCode } from './ai'
+import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
@@ -1212,9 +1212,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return sensitive
   }
 
-  // AI inline suggestions: keys are read once from the keychain, and a missing key is said once.
-  const suggestKey = useRef<{ provider: string; key: string | null } | null>(null)
+  // AI inline suggestions: keys are read once from the keychain (keyCache drops the copy when that
+  // provider's key is saved or removed), and a missing key is said once.
   const suggestWarned = useRef(false)
+  const suggestKeys = useRef<ReturnType<typeof keyCache> | null>(null)
+  useEffect(() => {
+    const cache = keyCache(() => { suggestWarned.current = false })
+    suggestKeys.current = cache
+    return () => { cache.stop(); if (suggestKeys.current === cache) suggestKeys.current = null }
+  }, [])
   const suggestChecks = useRef(new Map<string, number>())
   async function suggestInline(prefix: string, suffix: string, signal: AbortSignal) {
     // Never for a file that may hold secrets, or that ever did in this tab, or that can't be checked.
@@ -1226,8 +1232,13 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (sensitive || signal.aborted) return ''
     }
     const provider = settings.aiCompleteProvider
-    if (provider !== 'ollama' && suggestKey.current?.provider !== provider) suggestKey.current = { provider, key: await keys.get(provider).catch(() => null) }
-    const key = provider === 'ollama' ? null : suggestKey.current?.key ?? null
+    let key: string | null = null
+    if (provider !== 'ollama') {
+      const read = await suggestKeys.current?.get(provider)
+      // Undefined: the key changed during the read, so nothing from it is used; the next pause reads again.
+      if (read === undefined || signal.aborted) return ''
+      key = read
+    }
     if (provider !== 'ollama' && !key) {
       if (!suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions need ' + (provider === 'anthropic' ? 'an Anthropic API key' : 'a ' + compatible[provider].keyName) + ' in Settings → AI.') }
       return ''
