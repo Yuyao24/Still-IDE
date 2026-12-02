@@ -744,7 +744,9 @@ fn acls_and_extended_attributes_are_kept() {
         let target = c.file("data.txt", "original\n");
         let t = target.display();
         let (set_acl, show_acl, set_x, show_x) = if cfg!(target_os = "macos") {
-            (format!("chmod +a 'everyone deny delete' '{t}'"), format!("ls -le '{t}'"), format!("xattr -w com.still.test kept '{t}'"), format!("xattr -p com.still.test '{t}'"))
+            // Only the ACL entry lines ("0: group:everyone deny delete"), not the size and time that a
+            // write is meant to change.
+            (format!("chmod +a 'everyone deny delete' '{t}'"), format!("ls -le '{t}' | grep -E '^ *[0-9]+: '"), format!("xattr -w com.still.test kept '{t}'"), format!("xattr -p com.still.test '{t}'"))
         } else {
             (format!("setfacl -m u:nobody:r '{t}'"), format!("getfacl -c '{t}'"), format!("setfattr -n user.still -v kept '{t}'"), format!("getfattr --only-values -n user.still '{t}'"))
         };
@@ -753,6 +755,7 @@ fn acls_and_extended_attributes_are_kept() {
         let (acl_before, x_before) = (sh_output(&show_acl), sh_output(&show_x));
         write(&c.runner(), &c.root(), "data.txt", b"new\n", None).unwrap();
         if acl_ok {
+            assert!(acl_before.contains("everyone") || acl_before.contains("nobody"), "{}: the ACL entry was seen before the write: {acl_before:?}", v.name);
             assert_eq!(sh_output(&show_acl), acl_before, "{}: ACL kept", v.name);
         } else {
             println!("SKIPPED {} ACL check: couldn't set an ACL here", v.name);
