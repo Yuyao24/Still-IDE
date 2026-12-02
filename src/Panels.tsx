@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, history as gitHistory, parentPath } from './bridge'
 import { FileIcon, Icon, IconButton, SpinButton, useExitAnimation } from './ui'
+import { stillFileHint } from './sensitive'
 import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
 
 export interface SymbolItem { name: string; line: number; kind: 'class' | 'function' | 'heading' }
@@ -130,6 +131,7 @@ export function Explorer(props: ExplorerProps) {
           <span className="tree-chev">{item.directory && <Icon size={12} glyph={expanded ? ChevronDown : ChevronRight} />}</span>
           {item.directory ? <Icon glyph={expanded ? FolderOpen : Folder} className="file-muted" /> : <FileIcon path={item.path} />}
           <span className="tree-name">{item.name}</span>
+          {!item.directory && stillFileHint(item.name) && <small className="tree-tag" title="A copy Still kept while saving. It may hold the contents of a protected file; the assistant never sees it.">Still backup</small>}
           {props.coverage?.[item.path] !== undefined && <span className={'tree-coverage' + (props.coverage[item.path] < 50 ? ' is-low' : props.coverage[item.path] >= 80 ? ' is-high' : '')} title={props.coverage[item.path] + '% of lines run by the tests'}>{props.coverage[item.path]}%</span>}
           {mark && <span className={'tree-mark' + (mark === 'U' ? ' untracked' : '')}>{mark}</span>}
         </button>

@@ -24,6 +24,46 @@ struct Patterns {
     prefixes: Vec<Prefix>,
     extensions: Vec<String>,
     folders: Vec<String>,
+    #[serde(rename = "stillFiles")]
+    still_files: StillFiles,
+}
+
+/// Still's own temporary and backup copies. They can hold a copy of any file, so they are always
+/// sensitive, whatever the original was called.
+#[derive(Deserialize)]
+struct StillFiles {
+    prefixes: Vec<String>,
+    /// Older versions left `<name>.still-<digits>` while saving over SSH.
+    #[serde(rename = "legacySuffix")]
+    legacy_suffix: String,
+}
+
+fn still_matches(name: &str, rules: &StillFiles) -> bool {
+    rules.prefixes.iter().any(|prefix| name.starts_with(prefix.as_str()))
+        || name.rfind(rules.legacy_suffix.as_str()).is_some_and(|at| {
+            let digits = &name[at + rules.legacy_suffix.len()..];
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// grep `--exclude` patterns for the same rules, as `f:<glob>` (files) and `d:<name>` (folders), for
+/// remote searches. Only a first line of defence: every result is still judged by its resolved path.
+pub fn exclude_globs() -> Vec<String> {
+    let patterns = patterns();
+    let mut out: Vec<String> = Vec::new();
+    out.extend(patterns.names.iter().map(|name| format!("f:{name}")));
+    out.extend(patterns.prefixes.iter().map(|rule| format!("f:{}*", rule.prefix)));
+    out.extend(patterns.extensions.iter().map(|extension| format!("f:*{extension}")));
+    out.extend(patterns.folders.iter().map(|folder| format!("d:{folder}")));
+    out.extend(patterns.still_files.prefixes.iter().map(|prefix| format!("f:{prefix}*")));
+    out.push(format!("f:*{}[0-9]*", patterns.still_files.legacy_suffix));
+    out
+}
+
+/// Whether a path's last part is one of Still's temporary or backup copies.
+pub fn is_still_file(path: &str) -> bool {
+    let Some(last) = path.split(['/', '\\']).rfind(|segment| !segment.is_empty()) else { return false };
+    variants(last).iter().any(|name| still_matches(name, &patterns().still_files))
 }
 
 fn patterns() -> &'static Patterns {
@@ -61,7 +101,7 @@ pub fn is_sensitive(path: &str) -> bool {
     let segments: Vec<&str> = path.split(['/', '\\']).filter(|segment| !segment.is_empty()).collect();
     let Some(last) = segments.last() else { return false };
     segments.iter().any(|segment| variants(segment).iter().any(|name| patterns.folders.iter().any(|folder| folder == name)))
-        || variants(last).iter().any(|name| name_matches(name, patterns))
+        || variants(last).iter().any(|name| name_matches(name, patterns) || still_matches(name, &patterns.still_files))
 }
 
 #[derive(Serialize, Debug, PartialEq)]

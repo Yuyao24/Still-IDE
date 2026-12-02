@@ -32,7 +32,25 @@
     ".env.",
     ".env ",
     ".env::$DATA",
-    "config/.env:stream"
+    "config/.env:stream",
+    ".still-backup-0123abcd-.env",
+    ".still-backup-0123abcd-.env.local",
+    ".still-backup-0123abcd-id_ed25519",
+    ".still-backup-0123abcd-cert.pem",
+    ".still-backup-0123abcd-credentials.json",
+    ".still-backup-0123abcd-.npmrc",
+    ".still-backup-0123abcd-.pypirc",
+    ".still-backup-0123abcd-.netrc",
+    ".still-backup-0123abcd-.git-credentials",
+    "src/.still-backup-0123abcd-notes.txt",
+    ".STILL-BACKUP-0123abcd-notes.txt",
+    ".still-backup-0123abcd-notes.txt.",
+    ".npmrc.still-12345",
+    "credentials.json.still-9",
+    "notes.txt.still-42",
+    ".still-upload-Xy12Ab34Cd",
+    ".still-save-77-3",
+    ".still-agent-00ff.tmp"
   ],
   "notSensitive": [
     ".env.example",
@@ -56,6 +74,12 @@
     "aws/notes.md",
     "credentials.json.md",
     "src/app.py",
-    "README.md"
+    "README.md",
+    "still-backup-notes.txt",
+    "notes.still-backup.txt",
+    "my.still-file.txt",
+    "notes.txt.still-",
+    "notes.txt.still-1a",
+    "stillness.md"
   ]
 }

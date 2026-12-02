@@ -290,6 +290,16 @@ for (const provider of providers) {
     expect(shown.tools.some(tool => tool.detail?.includes('kept it')), 'the person was not told where the file was kept')
   })
 
+  await test(`${provider}: a save that didn't finish cleanly isn't reported as "not applied"`, async () => {
+    const host = makeHost({ commitFails: "The save didn't finish cleanly: the contents were saved, but setuid/setgid/mode couldn't be restored. Still kept a backup at .still-backup-x-.env." })
+    const { shown, events } = recorder()
+    queue = [{ tools: [{ name: 'write_file', input: { path: '.env', contents: 'NEW=1\n' } }] }, { text: 'ok' }]
+    await ask(provider, { host, redactor: new ai.Redactor(), events })
+    expect(requests[1].raw.includes(ai.NOT_CLEAN.slice(10, 40)) && !requests[1].raw.includes(ai.NOT_APPLIED), 'the model was told the wrong outcome')
+    expect(!requests[1].raw.includes('still-backup') && !requests[1].raw.includes('setuid'), 'the model saw the failure detail')
+    expect(shown.tools.some(tool => tool.detail?.includes('kept a backup')), 'the person was not told')
+  })
+
   await test(`${provider}: the attached file is checked through Rust on every send`, async () => {
     const cases = [
       { label: 'tab safe, check now says sensitive', activeFile: { path: 'notes.txt', text: SECRET, everSensitive: false }, sensitive: () => true, withheld: true },

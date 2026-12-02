@@ -181,6 +181,7 @@ button.chrome-branch:hover { color: var(--ink); }
 .tree-row:hover, .outline-symbol:hover { background: var(--hover); color: var(--ink); }
 .tree-row.is-active { background: var(--selection); color: var(--ink); font-weight: 500; }
 .tree-row .tree-name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.tree-row .tree-tag { flex: none; margin-left: 6px; color: var(--muted); font-size: 10.5px; }
 .tree-row .tree-mark { font: 11px var(--font-mono); min-width: 14px; text-align: center; color: var(--amber); }
 .tree-row .tree-mark.untracked { color: var(--green); }
 .tree-chev { width: 12px; flex: 0 0 12px; color: var(--faint); }

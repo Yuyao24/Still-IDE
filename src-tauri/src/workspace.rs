@@ -65,8 +65,8 @@ pub struct WorkspaceInfo {
 #[derive(Serialize)]
 pub struct Entry {
     name: String,
-    path: String,
-    directory: bool,
+    pub(crate) path: String,
+    pub(crate) directory: bool,
 }
 
 fn list(base: &Path, folder: &Path) -> Result<Vec<Entry>> {

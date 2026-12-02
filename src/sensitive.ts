@@ -9,6 +9,20 @@ import patterns from './sensitive.json'
 
 interface Prefix { prefix: string; except?: string[]; exceptSuffix?: string }
 
+/** Still's own temporary and backup copies: always sensitive, whatever the original was called. */
+function stillMatches(name: string): boolean {
+  const rules = patterns.stillFiles
+  if (rules.prefixes.some(prefix => name.startsWith(prefix))) return true
+  const at = name.lastIndexOf(rules.legacySuffix)
+  return at >= 0 && /^[0-9]+$/.test(name.slice(at + rules.legacySuffix.length))
+}
+
+/** Whether a path's last part is one of Still's temporary or backup copies (display only). */
+export function stillFileHint(path: string): boolean {
+  const last = path.split(/[\\/]/).filter(Boolean).at(-1)
+  return Boolean(last && variants(last).some(stillMatches))
+}
+
 /** The ways Windows would open a name: any case, trailing dots and spaces dropped, a ":stream" ignored. */
 function variants(segment: string): string[] {
   const lower = segment.toLowerCase()
@@ -32,5 +46,5 @@ export function sensitiveHint(path: string): boolean {
   const last = segments.at(-1)
   if (!last) return false
   return segments.some(segment => variants(segment).some(name => patterns.folders.includes(name)))
-    || variants(last).some(nameMatches)
+    || variants(last).some(name => nameMatches(name) || stillMatches(name))
 }

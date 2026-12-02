@@ -20,6 +20,7 @@ mod packages;
 mod process;
 mod profile;
 mod projects;
+mod remote_fs;
 mod ssh;
 mod terminal;
 mod uninstall;
@@ -121,6 +122,7 @@ fn main() {
             agent::agent_ops_drop,
             agent::agent_ops_clear,
             agent::agent_search,
+            agent::agent_list,
             agent::read_file_checked,
             agent::ssh_read_checked,
             workspace::read_file,

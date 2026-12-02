@@ -30,7 +30,7 @@ import { spellHook } from './spell'
 import { ProfilePanel, type MemoryData, type ProfileData } from './Profile'
 import { importUpdatesForMove, type ImportUpdate } from './imports'
 import { containers, type ContainerInfo } from './bridge'
-import { sensitiveHint } from './sensitive'
+import { sensitiveHint, stillFileHint } from './sensitive'
 import { DatabasePanel } from './Database'
 import { bindings, comboOf } from './keymap'
 import { Chunk } from '@codemirror/merge'
@@ -2714,7 +2714,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     root: workspace.root,
     remote,
     activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined, everSensitive: active.everSensitive !== false } : undefined,
-    listFiles: async () => (await fs.files()).map(entry => entry.path),
+    listFiles: async () => agent ? agent.list() : (await fs.files()).map(entry => entry.path).filter(path => !stillFileHint(path)),
     check: async path => ({ sensitive: await markIfSensitive(path) }),
     read: async path => {
       // An open tab's unsaved text is used only if the tab has never been judged sensitive.

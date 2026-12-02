@@ -773,7 +773,7 @@ fn ask_worker(worker: &mut Worker, script: &str, input: Option<&[u8]>, timeout: 
 }
 
 /// Run a short script on the server and return its standard output.
-fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
+pub(crate) fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
     if let Some(slot) = worker_slot(app, &host.id) {
         let mut guard = slot.lock().map_err(err)?;
         for attempt in 0..2 {
@@ -1022,8 +1022,8 @@ pub struct RemoteEntry {
 pub async fn ssh_list(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<Vec<RemoteEntry>> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let out = exec(&app, &host, &format!("cd -- {} && LC_ALL=C ls -1Ap", quote(&full)), None, 25)?;
+        // The folder is resolved on the server and must be inside the project (remote_fs.rs).
+        let out = crate::remote_fs::list(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &path)?;
         let mut entries: Vec<RemoteEntry> = String::from_utf8_lossy(&out)
             .lines()
             .filter(|line| !line.is_empty() && *line != "./" && *line != "../" && *line != ".git/")
@@ -1043,19 +1043,17 @@ pub async fn ssh_list(app: AppHandle, store: State<'_, Store>, id: String, root:
 #[tauri::command]
 pub async fn ssh_files(app: AppHandle, store: State<'_, Store>, id: String, root: String) -> Result<Vec<RemoteEntry>> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let script = format!(
-            "cd -- {} && find . -maxdepth 8 \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | head -n 4000",
-            quote(&root)
-        );
-        let out = exec(&app, &host, &script, None, 40)?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .filter_map(|line| line.strip_prefix("./"))
-            .map(|path| RemoteEntry { name: path.rsplit('/').next().unwrap_or(path).into(), path: path.into(), directory: false })
-            .collect())
-    })
-    .await
+    blocking(move || Ok(files_remote(&crate::remote_fs::Ssh { app: &app, host: &host }, &root)?.into_iter().map(|path| RemoteEntry { name: path.rsplit('/').next().unwrap_or(&path).into(), path, directory: false }).collect())).await
+}
+
+/// The project's files (names only; `find` doesn't follow links).
+pub(crate) fn files_remote(runner: &dyn crate::remote_fs::Runner, root: &str) -> Result<Vec<String>> {
+    let script = format!(
+        "cd -- {} && find . -maxdepth 8 \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | head -n 4000",
+        quote(root)
+    );
+    let out = runner.run(&script, None, 40)?;
+    Ok(String::from_utf8_lossy(&out).lines().filter_map(|line| line.strip_prefix("./")).map(str::to_owned).collect())
 }
 
 #[tauri::command]
@@ -1064,18 +1062,18 @@ pub async fn ssh_read(app: AppHandle, store: State<'_, Store>, id: String, root:
     blocking(move || read_remote(&app, &host, &root, &path)).await
 }
 
-/// Reads a remote text file (also used by the assistant's checked reads in agent.rs).
+/// Reads a remote text file inside the project, resolved on the server (remote_fs.rs).
 pub(crate) fn read_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str) -> Result<String> {
-    let full = remote_path(root, path)?;
-    let script = format!(
-        "f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 4194304 ]; then echo 'The editor opens text files up to 4 MB.' >&2; exit 3; fi; cat -- \"$f\"",
-        quote(&full)
-    );
-    let out = exec(app, host, &script, None, 40)?;
-    if out.contains(&0) {
+    let (bytes, _) = crate::remote_fs::read(&crate::remote_fs::Ssh { app, host }, root, path, false, None)?;
+    text_of(bytes)
+}
+
+/// A remote file's bytes as editor text.
+pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
+    if bytes.contains(&0) {
         return Err("This file contains binary data.".into());
     }
-    String::from_utf8(out).map_err(|_| "This file is not UTF-8 text.".into())
+    String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".into())
 }
 
 #[tauri::command]
@@ -1084,13 +1082,9 @@ pub async fn ssh_write(app: AppHandle, store: State<'_, Store>, id: String, root
     blocking(move || write_remote(&app, &host, &root, &path, contents)).await
 }
 
-/// Writes a remote text file (also used by the assistant's writes in agent.rs).
+/// Writes a remote text file inside the project: in place, with a protected backup (remote_fs.rs).
 pub(crate) fn write_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str, contents: String) -> Result<()> {
-    let full = remote_path(root, path)?;
-    // Upload to a temporary file first so a dropped connection never truncates the original.
-    let script = format!("f={}; t=\"$f.still-$$\"; cat > \"$t\" && cat \"$t\" > \"$f\"; s=$?; rm -f \"$t\"; exit $s", quote(&full));
-    exec(app, host, &script, Some(contents.into_bytes()), 60)?;
-    Ok(())
+    crate::remote_fs::write(&crate::remote_fs::Ssh { app, host }, root, path, contents.as_bytes(), None)
 }
 
 #[tauri::command]
@@ -1108,20 +1102,11 @@ pub async fn ssh_fs(
         if path.is_empty() {
             return Err("Expected a path inside the remote folder.".into());
         }
-        let full = quote(&remote_path(&root, &path)?);
-        let exists = "echo 'Something with this name already exists.' >&2; exit 1";
-        let script = match op.as_str() {
-            "mkdir" => format!("[ -e {full} ] && {{ {exists}; }}; mkdir -p -- {full}"),
-            "touch" => format!("[ -e {full} ] && {{ {exists}; }}; : > {full}"),
-            "rename" => {
-                let to = quote(&remote_path(&root, target.as_deref().unwrap_or_default())?);
-                format!("[ -e {to} ] && {{ {exists}; }}; mv -- {full} {to}")
-            }
-            "delete" => format!("rm -rf -- {full}"),
-            _ => return Err("Unknown remote file operation.".into()),
-        };
-        exec(&app, &host, &script, None, 30)?;
-        Ok(())
+        if !matches!(op.as_str(), "mkdir" | "touch" | "rename" | "delete") {
+            return Err("Unknown remote file operation.".into());
+        }
+        // Every parent is resolved on the server and must be inside the project (remote_fs.rs).
+        crate::remote_fs::file_op(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &op, &path, target.as_deref().filter(|_| op == "rename"))
     })
     .await
 }
@@ -1148,28 +1133,20 @@ pub async fn ssh_search(
 ) -> Result<serde_json::Value> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let (matches, truncated) = search_remote(&app, &host, &root, &query, regex, case_sensitive, whole_word)?;
+        let runner = crate::remote_fs::Ssh { app: &app, host: &host };
+        let (found, truncated) = search_remote(&runner, &root, &query, regex, case_sensitive, whole_word, &[])?;
+        let matches: Vec<RemoteMatch> = found.into_iter().map(|(item, _)| item).collect();
         let files = matches.iter().map(|item| item.path.as_str()).collect::<std::collections::HashSet<_>>().len();
         Ok(serde_json::json!({ "matches": matches, "files": files, "truncated": truncated }))
     })
     .await
 }
 
-/// Searches a remote folder with grep (also used, with sensitive files left out, by agent.rs).
-pub(crate) fn search_remote(app: &AppHandle, host: &SshHost, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool) -> Result<(Vec<RemoteMatch>, bool)> {
-    let mut flags = String::from(if regex { "-E" } else { "-F" });
-    if !case_sensitive {
-        flags.push_str(" -i");
-    }
-    if whole_word {
-        flags.push_str(" -w");
-    }
-    let script = format!(
-        "cd -- {} && grep -rnI {flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ -e {} . 2>/dev/null | head -n 2001; exit 0",
-        quote(root),
-        quote(query)
-    );
-    let out = exec(app, host, &script, None, 60)?;
+/// Searches a remote folder with grep, then resolves every matching file on the server and keeps
+/// only those inside the project (each with its resolved project-relative path, so agent.rs can
+/// also drop sensitive ones). `excludes` are extra grep excludes (the agent passes the sensitive ones).
+pub(crate) fn search_remote(runner: &dyn crate::remote_fs::Runner, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<(Vec<(RemoteMatch, String)>, bool)> {
+    let out = crate::remote_fs::grep(runner, root, query, regex, case_sensitive, whole_word, excludes)?;
     let text = String::from_utf8_lossy(&out);
     let mut matches = Vec::new();
     for line in text.lines() {
@@ -1182,7 +1159,22 @@ pub(crate) fn search_remote(app: &AppHandle, host: &SshHost, root: &str, query: 
     }
     let truncated = matches.len() > 2000;
     matches.truncate(2000);
-    Ok((matches, truncated))
+    let mut paths: Vec<&str> = matches.iter().map(|item| item.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.is_empty() {
+        return Ok((Vec::new(), truncated));
+    }
+    // One round trip; any path that is outside, unresolved or not a regular file is dropped, and if
+    // the batch fails, every match is dropped.
+    let places = crate::remote_fs::resolve_many(runner, root, &paths).unwrap_or_default();
+    let mut resolved = std::collections::HashMap::new();
+    for (path, place) in paths.iter().zip(places) {
+        if let crate::remote_fs::Place::File(found) = place {
+            resolved.insert(path.to_string(), found.rel);
+        }
+    }
+    Ok((matches.into_iter().filter_map(|item| resolved.get(&item.path).cloned().map(|rel| (item, rel))).collect(), truncated))
 }
 
 #[tauri::command]
@@ -1510,10 +1502,9 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
 pub async fn ssh_read_binary(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<String> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let script = format!("f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 67108864 ]; then echo 'Still shows files up to 64 MB.' >&2; exit 3; fi; base64 < \"$f\" | tr -d '\\n\\r'", quote(&full));
-        let out = exec(&app, &host, &script, None, 120)?;
-        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+        use base64::Engine;
+        let (bytes, _) = crate::remote_fs::read(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &path, true, None)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     })
     .await
 }

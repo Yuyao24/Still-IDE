@@ -271,6 +271,8 @@ export function agentFiles(workspace: Workspace) {
     commit: (id: string) => call<{ contents: string | null }>('agent_commit', { id }),
     drop: (id: string) => invoke<void>('agent_ops_drop', { id }),
     clear: () => invoke<void>('agent_ops_clear'),
+    /** The project's files for the assistant, without Still's own temporary and backup copies. */
+    list: () => call<string[]>('agent_list', {}),
   }
 }
 

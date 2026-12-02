@@ -17,8 +17,9 @@
 //! they serve the person, not the assistant.
 use crate::{
     config::{SshHost, Store},
+    remote_fs::{self, Runner},
     safe_fs::{self, Dir, Expect, Identity, WriteError},
-    sensitive::{self, is_sensitive, relative_text, PathCheck},
+    sensitive::{self, is_sensitive, is_still_file, relative_text, PathCheck},
     ssh,
     workspace::{self, relative, resolve, root, Result, FILE_LIMIT},
 };
@@ -79,8 +80,9 @@ impl Place {
 enum Kind {
     Read { asked: String, real: PathBuf, identity: Identity },
     Write { anchor_real: PathBuf, anchor_identity: Identity, folders: Vec<OsString>, name: OsString, expect: Expect, contents: Vec<u8> },
-    RemoteRead { asked: String },
-    RemoteWrite { asked: String, before: Option<[u8; 32]>, contents: String },
+    RemoteRead { asked: String, resolved: remote_fs::Resolved },
+    /// `expect`: the approved file's SHA-256, resolved path and identity (None for a new file).
+    RemoteWrite { asked: String, expect: Option<(String, String, String)>, contents: Vec<u8> },
 }
 
 struct Op {
@@ -427,10 +429,7 @@ pub async fn agent_check(app: AppHandle, store: State<'_, Store>, target: Target
     let place = Place::new(&app, &store, &target)?;
     blocking(move || match place {
         Place::Local(base) => check_local(&base, &path),
-        Place::Remote { root, .. } => {
-            ssh::remote_path(&root, &path)?;
-            Ok(verdict(is_sensitive(&path), false))
-        }
+        Place::Remote { app, host, root } => Ok(remote_judge(&remote_fs::Ssh { app: &app, host: &host }, &root, &path)?.0),
     })
     .await
 }
@@ -441,13 +440,7 @@ pub async fn agent_read(app: AppHandle, store: State<'_, Store>, target: Target,
     let place = Place::new(&app, &store, &target)?;
     blocking(move || match place {
         Place::Local(base) => read_local(&base, &path),
-        Place::Remote { app, host, root } => {
-            ssh::remote_path(&root, &path)?;
-            if is_sensitive(&path) {
-                return Err(NEEDS_APPROVAL.into());
-            }
-            Ok(normalize(&ssh::read_remote(&app, &host, &root, &path)?))
-        }
+        Place::Remote { app, host, root } => remote_read(&remote_fs::Ssh { app: &app, host: &host }, &root, &path),
     })
     .await
 }
@@ -458,25 +451,70 @@ pub async fn agent_write(app: AppHandle, store: State<'_, Store>, target: Target
     let place = Place::new(&app, &store, &target)?;
     blocking(move || match place {
         Place::Local(base) => write_local(&base, &path, contents, previous),
-        Place::Remote { app, host, root } => {
-            ssh::remote_path(&root, &path)?;
-            if is_sensitive(&path) {
-                return Err(NEEDS_APPROVAL.into());
-            }
-            ssh::write_remote(&app, &host, &root, &path, contents)
-        }
+        Place::Remote { app, host, root } => remote_write(&remote_fs::Ssh { app: &app, host: &host }, &root, &path, contents),
     })
     .await
 }
 
+// ---- Remote projects (resolved on the server; see remote_fs.rs) -------------------------------------
+
+fn remote_judge(runner: &dyn Runner, root: &str, path: &str) -> Result<(PathCheck, remote_fs::Place)> {
+    remote_fs::judge(runner, root, path)
+}
+
+fn resolved_file(place: remote_fs::Place) -> Result<remote_fs::Resolved> {
+    match place {
+        remote_fs::Place::File(found) => Ok(found),
+        remote_fs::Place::Unresolved => Err("Still couldn't work out where this path really leads on the server, so it was refused.".into()),
+        _ => Err(CANT_READ.into()),
+    }
+}
+
+/// A remote file's text for the assistant, if it isn't sensitive: judged first, then read only if
+/// it is still the same resolved file.
+fn remote_read(runner: &dyn Runner, root: &str, path: &str) -> Result<String> {
+    let (check, place) = remote_judge(runner, root, path)?;
+    if check.sensitive {
+        return Err(NEEDS_APPROVAL.into());
+    }
+    let found = resolved_file(place)?;
+    let (bytes, _) = remote_fs::read(runner, root, path, false, Some(&found))?;
+    Ok(normalize(&ssh::text_of(bytes)?))
+}
+
+fn remote_write(runner: &dyn Runner, root: &str, path: &str, contents: String) -> Result<()> {
+    let (check, _) = remote_judge(runner, root, path)?;
+    if check.sensitive {
+        return Err(NEEDS_APPROVAL.into());
+    }
+    remote_fs::write(runner, root, path, contents.as_bytes(), None)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prepare_remote(ops: &Ops, app: &AppHandle, host: &SshHost, root: &str, project: String, op: &str, asked: &str, payload: &Payload, now: Instant) -> Result<Prepared> {
-    ssh::remote_path(root, asked)?;
-    let sensitive = is_sensitive(asked);
+fn prepare_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: String, op: &str, asked: &str, payload: &Payload, now: Instant) -> Result<Prepared> {
+    let (check, place) = remote_judge(runner, root, asked)?;
+    let sensitive = check.sensitive;
     let (kind, prepared) = match op {
-        "read" => (Kind::RemoteRead { asked: asked.to_string() }, Prepared { id: None, status: "ready", before: None, after: None, sensitive }),
+        "read" => {
+            let resolved = resolved_file(place)?;
+            (Kind::RemoteRead { asked: asked.to_string(), resolved }, Prepared { id: None, status: "ready", before: None, after: None, sensitive })
+        }
         "edit" | "write" => {
-            let current = ssh::read_remote(app, host, root, asked).ok().map(|text| normalize(&text));
+            let (current, expect, crlf) = match place {
+                remote_fs::Place::File(found) => {
+                    let (bytes, resolved) = remote_fs::read(runner, root, asked, false, Some(&found))?;
+                    let sha = hex(&safe_fs::sha256(&bytes));
+                    let text = ssh::text_of(bytes)?;
+                    (Some(normalize(&text)), Some((sha, resolved.path, resolved.ident)), text.contains("\r\n"))
+                }
+                remote_fs::Place::New(_) => (None, None, false),
+                remote_fs::Place::Unresolved => return Err("Still couldn't work out where this path really leads on the server, so it was refused.".into()),
+                _ => return Err(CANT_SAVE.into()),
+            };
             let (status, after) = if op == "edit" {
                 match &current {
                     Some(text) => edit_text(text, payload),
@@ -488,8 +526,7 @@ fn prepare_remote(ops: &Ops, app: &AppHandle, host: &SshHost, root: &str, projec
             let Some(after) = after else {
                 return Ok(Prepared { id: None, status, before: current, after: None, sensitive });
             };
-            let before = current.as_deref().map(|text| safe_fs::sha256(text.as_bytes()));
-            (Kind::RemoteWrite { asked: asked.to_string(), before, contents: after.clone() }, Prepared { id: None, status, before: Some(current.unwrap_or_default()), after: Some(after), sensitive })
+            (Kind::RemoteWrite { asked: asked.to_string(), expect, contents: with_line_endings(after.clone(), crlf) }, Prepared { id: None, status, before: Some(current.unwrap_or_default()), after: Some(after), sensitive })
         }
         _ => return Err("Unknown operation.".into()),
     };
@@ -497,24 +534,34 @@ fn prepare_remote(ops: &Ops, app: &AppHandle, host: &SshHost, root: &str, projec
     Ok(Prepared { id: Some(id), ..prepared })
 }
 
-fn commit_remote(ops: &Ops, app: &AppHandle, host: &SshHost, root: &str, project: &str, id: &str, now: Instant) -> Result<Committed> {
+fn commit_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: &str, id: &str, now: Instant) -> Result<Committed> {
     let op = ops.take(id, project, now)?;
     match op.kind {
-        Kind::RemoteRead { asked } => {
-            ssh::remote_path(root, &asked)?;
-            Ok(Committed { contents: Some(normalize(&ssh::read_remote(app, host, root, &asked)?)) })
+        Kind::RemoteRead { asked, resolved } => {
+            let (bytes, _) = remote_fs::read(runner, root, &asked, false, Some(&resolved)).map_err(|_| READ_CHANGED.to_string())?;
+            Ok(Committed { contents: Some(normalize(&ssh::text_of(bytes)?)) })
         }
-        Kind::RemoteWrite { asked, before, contents } => {
-            ssh::remote_path(root, &asked)?;
-            let current = ssh::read_remote(app, host, root, &asked).ok().map(|text| safe_fs::sha256(normalize(&text).as_bytes()));
-            if current != before {
-                return Err(CHANGED.into());
-            }
-            ssh::write_remote(app, host, root, &asked, contents)?;
+        Kind::RemoteWrite { asked, expect, contents } => {
+            let expect = expect.as_ref().map(|(sha256, resolved, ident)| remote_fs::Expect { sha256, resolved, ident });
+            remote_fs::write(runner, root, &asked, &contents, expect)?;
             Ok(Committed { contents: None })
         }
         Kind::Read { .. } | Kind::Write { .. } => Err(NO_LONGER_VALID.into()),
     }
+}
+
+/// The assistant's remote search: sensitive names are excluded on the server where grep allows, and
+/// every result is dropped unless its resolved path is inside the project and not sensitive.
+fn remote_search(runner: &dyn Runner, root: &str, query: &str) -> Result<AgentSearch> {
+    let (found, truncated) = ssh::search_remote(runner, root, query, false, false, false, &remote_fs::sensitive_excludes())?;
+    Ok(AgentSearch {
+        truncated,
+        matches: found
+            .into_iter()
+            .filter(|(item, resolved)| !is_sensitive(&item.path) && !is_sensitive(resolved))
+            .map(|(item, _)| AgentMatch { path: item.path, line: item.line, preview: item.preview })
+            .collect(),
+    })
 }
 
 /// Records an operation for the person to approve, and returns what their card shows.
@@ -528,7 +575,7 @@ pub async fn agent_prepare(app: AppHandle, store: State<'_, Store>, ops: State<'
         let now = Instant::now();
         match place {
             Place::Local(base) => prepare_local(&ops, &base, project, &op, &path, &payload, now),
-            Place::Remote { app, host, root } => prepare_remote(&ops, &app, &host, &root, project, &op, &path, &payload, now),
+            Place::Remote { app, host, root } => prepare_remote(&ops, &remote_fs::Ssh { app: &app, host: &host }, &root, project, &op, &path, &payload, now),
         }
     })
     .await
@@ -544,7 +591,7 @@ pub async fn agent_commit(app: AppHandle, store: State<'_, Store>, ops: State<'_
         let now = Instant::now();
         match place {
             Place::Local(base) => commit_local(&ops, &base, &project, &id, now),
-            Place::Remote { app, host, root } => commit_remote(&ops, &app, &host, &root, &project, &id, now),
+            Place::Remote { app, host, root } => commit_remote(&ops, &remote_fs::Ssh { app: &app, host: &host }, &root, &project, &id, now),
         }
     })
     .await
@@ -584,13 +631,7 @@ pub async fn agent_search(app: AppHandle, store: State<'_, Store>, target: Targe
             let result = search_local(&base, &query)?;
             Ok(AgentSearch { truncated: result.truncated, matches: result.matches.into_iter().map(|item| AgentMatch { path: item.path, line: item.line, preview: item.preview }).collect() })
         }
-        Place::Remote { app, host, root } => {
-            let (matches, truncated) = ssh::search_remote(&app, &host, &root, &query, false, false, false)?;
-            Ok(AgentSearch {
-                truncated,
-                matches: matches.into_iter().filter(|item| !is_sensitive(&item.path)).map(|item| AgentMatch { path: item.path, line: item.line, preview: item.preview }).collect(),
-            })
-        }
+        Place::Remote { app, host, root } => remote_search(&remote_fs::Ssh { app: &app, host: &host }, &root, &query),
     })
     .await
 }
@@ -613,15 +654,32 @@ pub async fn read_file_checked(root_path: String, path: String) -> Result<Checke
     .await
 }
 
-/// The same for a remote file (judged by name until Step 3a adds the server's resolved path).
+/// The same for a remote file: read inside the project, and judged by the name asked for and by the
+/// resolved path the server reported for the file that was read.
 #[tauri::command]
 pub async fn ssh_read_checked(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<CheckedText> {
     let host = ssh::find_host(&store, &id)?;
     blocking(move || {
-        let contents = ssh::read_remote(&app, &host, &root, &path)?;
-        Ok(CheckedText { contents, sensitive: is_sensitive(&path) })
+        let (bytes, resolved) = remote_fs::read(&remote_fs::Ssh { app: &app, host: &host }, &root, &path, false, None)?;
+        Ok(CheckedText { contents: ssh::text_of(bytes)?, sensitive: is_sensitive(&path) || is_sensitive(&resolved.rel) })
     })
     .await
+}
+
+/// The project's files for the assistant's list_files: names only, without Still's own temporary
+/// and backup copies (the editor still shows those, labelled, so they can be recovered).
+#[tauri::command]
+pub async fn agent_list(app: AppHandle, store: State<'_, Store>, target: Target) -> Result<Vec<String>> {
+    let place = Place::new(&app, &store, &target)?;
+    let all = match place {
+        Place::Local(base) => workspace::list_files(base.display().to_string()).await?.into_iter().filter(|entry| !entry.directory).map(|entry| entry.path).collect(),
+        Place::Remote { app, host, root } => blocking(move || ssh::files_remote(&remote_fs::Ssh { app: &app, host: &host }, &root)).await?,
+    };
+    Ok(visible_to_agent(all))
+}
+
+fn visible_to_agent(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|path| !is_still_file(path)).collect()
 }
 
 #[cfg(test)]
@@ -668,6 +726,10 @@ mod tests {
         { std::os::unix::fs::symlink(target, link).is_ok() }
         #[cfg(windows)]
         { std::os::windows::fs::symlink_dir(target, link).is_ok() }
+    }
+
+    fn placeholder() -> remote_fs::Resolved {
+        remote_fs::Resolved { path: "/x".into(), rel: "x".into(), ident: "0:0".into() }
     }
 
     fn payload_edit(old: &str, new: &str) -> Payload { Payload { old_text: Some(old.into()), new_text: Some(new.into()), contents: None } }
@@ -764,9 +826,9 @@ mod tests {
         assert_eq!(commit_local(&ops, &other.base(), &other.key(), &id, Instant::now()).unwrap_err(), NO_LONGER_VALID, "another project");
         assert_eq!(commit(&project, &ops, &id).unwrap_err(), NO_LONGER_VALID, "and it's gone afterwards");
         // Expired operations are swept when new ones are prepared.
-        let old = Op { project: project.key(), created: Instant::now(), kind: Kind::RemoteRead { asked: "x".into() } };
+        let old = Op { project: project.key(), created: Instant::now(), kind: Kind::RemoteRead { asked: "x".into(), resolved: placeholder() } };
         ops.insert(old, Instant::now()).unwrap();
-        ops.insert(Op { project: project.key(), created: Instant::now(), kind: Kind::RemoteRead { asked: "y".into() } }, Instant::now() + EXPIRY).unwrap();
+        ops.insert(Op { project: project.key(), created: Instant::now(), kind: Kind::RemoteRead { asked: "y".into(), resolved: placeholder() } }, Instant::now() + EXPIRY).unwrap();
         assert_eq!(ops.lock().len(), 1);
         assert_eq!(project.read(".env"), "A=1\n");
     }
@@ -900,6 +962,94 @@ mod tests {
         assert!(missing.id.is_none());
         for error in errors {
             assert!(!error.contains(MARKER), "an error contained file contents");
+        }
+    }
+
+    #[test]
+    fn still_backups_are_never_exposed_to_the_assistant_locally() {
+        let project = Project::new("stillbackups");
+        for name in [".still-backup-0011-credentials.json", ".still-backup-0011-.npmrc", ".still-backup-0011-notes.txt", ".npmrc.still-4242", ".still-agent-00ff.tmp"] {
+            project.file(name, &format!("TOKEN={MARKER}\n"));
+        }
+        project.file("src/app.py", "print('hello')\n");
+        let base = project.base();
+        for name in [".still-backup-0011-credentials.json", ".still-backup-0011-.npmrc", ".still-backup-0011-notes.txt", ".npmrc.still-4242", ".still-agent-00ff.tmp"] {
+            assert_eq!(read_local(&base, name).unwrap_err(), NEEDS_APPROVAL, "{name}");
+            assert!(check_local(&base, name).unwrap().sensitive, "{name}");
+        }
+        assert!(search_local(&base, MARKER).unwrap().matches.is_empty(), "search never opens them");
+        let listed = visible_to_agent(vec![".still-backup-0011-notes.txt".into(), ".npmrc.still-4242".into(), "src/app.py".into(), ".still-save-1-2".into()]);
+        assert_eq!(listed, vec!["src/app.py".to_string()], "list_files omits them");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_backup_left_by_an_interrupted_write_is_never_exposed() {
+        use crate::remote_fs::tests::{variants, Case};
+        for v in variants() {
+            let c = Case::new("leftover", &v);
+            c.file("notes.txt", &format!("TOKEN={MARKER}\n"));
+            c.file("src/app.py", "print('hello')\n");
+            // Leave a real backup behind: kill -9 during the copy.
+            std::fs::write(c.dir.join("hook.sh"), r#"[ "$STAGE" = COPY ] && : > "$STILLFS_FLAGS/cat-kill""#).unwrap();
+            let runner = c.runner();
+            let root = c.root();
+            assert!(remote_fs::write(&runner, &root, "notes.txt", b"0123456789 replacement\n", None).is_err());
+            std::fs::remove_file(c.dir.join("hook.sh")).unwrap();
+            let runner = c.runner();
+            let backup = std::fs::read_dir(&c.root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).find(|n| n.starts_with(".still-backup-")).expect("a backup was left");
+            assert!(std::fs::read_to_string(c.root.join(&backup)).unwrap().contains(MARKER), "{}: it holds the original", v.name);
+            // Search, listing and reads never expose it.
+            let found = remote_search(&runner, &root, MARKER).unwrap();
+            assert!(found.matches.iter().all(|m| !m.path.contains(".still-backup") && !m.preview.contains(MARKER)), "{}: search", v.name);
+            let listed = visible_to_agent(ssh::files_remote(&runner, &root).unwrap());
+            assert!(listed.iter().all(|p| !p.contains(".still-backup")), "{}: list_files", v.name);
+            assert!(listed.iter().any(|p| p == "src/app.py"));
+            assert_eq!(remote_read(&runner, &root, &backup).unwrap_err(), NEEDS_APPROVAL, "{}: read", v.name);
+            assert!(remote_judge(&runner, &root, &backup).unwrap().0.sensitive, "{}: check", v.name);
+            let ops = Ops::default();
+            let prepared = prepare_remote(&ops, &runner, &root, "p".into(), "read", &backup, &Payload::default(), Instant::now()).unwrap();
+            assert!(prepared.sensitive && prepared.id.is_some(), "{}: an approved read needs a card first", v.name);
+            // A link to it is just as protected.
+            std::os::unix::fs::symlink(c.root.join(&backup), c.root.join("innocent.txt")).unwrap();
+            assert_eq!(remote_read(&runner, &root, "innocent.txt").unwrap_err(), NEEDS_APPROVAL, "{}: link", v.name);
+            for error in [remote_read(&runner, &root, &backup).unwrap_err(), remote_write(&runner, &root, &backup, "x".into()).unwrap_err()] {
+                assert!(!error.contains(MARKER));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_agent_routes_use_resolved_paths() {
+        use crate::remote_fs::tests::{variants, Case};
+        for v in variants() {
+            let c = Case::new("remoteagent", &v);
+            c.file(".env", &format!("KEY={MARKER}\n"));
+            c.file("src/app.py", "x = 1\n");
+            std::os::unix::fs::symlink(c.root.join(".env"), c.root.join("notes.txt")).unwrap();
+            std::fs::write(c.outside.join("passwd"), "root:x:0:0\n").unwrap();
+            std::os::unix::fs::symlink(c.outside.join("passwd"), c.root.join("passwd")).unwrap();
+            let runner = c.runner();
+            let root = c.root();
+            assert_eq!(remote_read(&runner, &root, "notes.txt").unwrap_err(), NEEDS_APPROVAL, "{}: a link to .env", v.name);
+            assert_eq!(remote_read(&runner, &root, "passwd").unwrap_err(), "The path points outside the workspace.", "{}", v.name);
+            assert_eq!(remote_read(&runner, &root, "src/app.py").unwrap(), "x = 1\n");
+            assert_eq!(remote_write(&runner, &root, "notes.txt", "X=1\n".into()).unwrap_err(), NEEDS_APPROVAL);
+            assert!(remote_search(&runner, &root, MARKER).unwrap().matches.is_empty(), "{}: search", v.name);
+            // An approved read and write of .env, once each.
+            let ops = Ops::default();
+            let id = prepare_remote(&ops, &runner, &root, "p".into(), "read", ".env", &Payload::default(), Instant::now()).unwrap().id.unwrap();
+            assert!(commit_remote(&ops, &runner, &root, "p", &id, Instant::now()).unwrap().contents.unwrap().contains(MARKER));
+            assert_eq!(commit_remote(&ops, &runner, &root, "p", &id, Instant::now()).unwrap_err(), NO_LONGER_VALID);
+            let id = prepare_remote(&ops, &runner, &root, "p".into(), "edit", ".env", &payload_edit(&format!("KEY={MARKER}"), "KEY=rotated"), Instant::now()).unwrap().id.unwrap();
+            commit_remote(&ops, &runner, &root, "p", &id, Instant::now()).unwrap();
+            assert_eq!(std::fs::read_to_string(c.root.join(".env")).unwrap(), "KEY=rotated\n");
+            // A change after preparing is refused.
+            let id = prepare_remote(&ops, &runner, &root, "p".into(), "write", ".env", &payload_write("KEY=again\n"), Instant::now()).unwrap().id.unwrap();
+            std::fs::write(c.root.join(".env"), "KEY=changed\n").unwrap();
+            assert!(commit_remote(&ops, &runner, &root, "p", &id, Instant::now()).is_err(), "{}", v.name);
+            assert_eq!(std::fs::read_to_string(c.root.join(".env")).unwrap(), "KEY=changed\n");
         }
     }
 

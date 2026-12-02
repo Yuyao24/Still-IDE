@@ -107,6 +107,8 @@ async function isSensitive(host: AgentHost, path: string) {
 /** The one answer the model gets for a sensitive edit or write that didn't happen, whatever the reason
  *  (the person rejected it, the text didn't match, the file changed): no hint about the contents. */
 export const NOT_APPLIED = 'DECLINED: The change was not applied.'
+/** A save that may have changed the file but didn't finish cleanly (details go to the person only). */
+export const NOT_CLEAN = 'DECLINED: The save didn’t finish cleanly; the person has been told what happened.'
 /** Always added to search results: never a count, so a search can't reveal what a protected file holds. */
 export const PROTECTED_NOTE = '(Protected files, like .env and private keys, are never searched.)'
 
@@ -119,6 +121,8 @@ export interface ToolContext {
   approved?: { path: string; contents: string }
   /** A note for the person only (never sent to the model). */
   detail?: string
+  /** Set when a save may have changed the file without finishing cleanly. */
+  notClean?: boolean
 }
 
 interface ToolSpec { name: string; description: string; schema: { type: 'object'; properties: Record<string, object>; required?: string[] }; changes: boolean; run: (input: Record<string, unknown>, host: AgentHost, context: ToolContext) => Promise<string> }
@@ -132,6 +136,8 @@ async function approved(host: AgentHost, prepared: Prepared, request: Approval, 
   }
   try { return await host.commit(prepared.id) } catch (error) {
     context.detail = error instanceof Error ? error.message : String(error)
+    // The contents may already have changed (a save that didn't finish cleanly): don't say "not applied".
+    context.notClean = /^The save (didn't finish cleanly|may not have finished)/.test(context.detail)
     return null
   }
 }
@@ -183,7 +189,7 @@ const toolSpecs: ToolSpec[] = [
         const prepared = await host.prepare('edit', path, { oldText, newText })
         const before = prepared.before ?? ''
         const done = await approved(host, prepared, { kind: 'edit', path, before, after: prepared.after ?? before, sensitive: true, status: prepared.status }, context)
-        if (!done) return NOT_APPLIED
+        if (!done) return context.notClean ? NOT_CLEAN : NOT_APPLIED
         host.wrote(path, before, prepared.after ?? before)
         return 'Saved ' + path + '.'
       }
@@ -207,7 +213,7 @@ const toolSpecs: ToolSpec[] = [
         const prepared = await host.prepare('write', path, { contents })
         const before = prepared.before ?? ''
         const done = await approved(host, prepared, { kind: 'edit', path, before, after: prepared.after ?? contents, sensitive: true, status: prepared.status }, context)
-        if (!done) return NOT_APPLIED
+        if (!done) return context.notClean ? NOT_CLEAN : NOT_APPLIED
         host.wrote(path, before, prepared.after ?? contents)
         return 'Saved ' + path + '.'
       }

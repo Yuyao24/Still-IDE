@@ -44,6 +44,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+          # For the remote file tests: BusyBox (a minimal server's tools), ACLs, extended attributes, capabilities.
+          sudo apt-get install -y busybox acl attr libcap2-bin
 
       - uses: actions/setup-node@v4
         with:
@@ -127,11 +129,20 @@ jobs:
         run: cargo test --locked sensitive -- --nocapture
 
       # macOS: the assistant's safe file operations, run for real (the atomic swap with RENAME_SWAP,
-      # a file substituted just before it, and a failed swap back), not just compiled.
-      - name: Safe file operation tests (macOS)
+      # a file substituted just before it, and a failed swap back), not just compiled; and the remote
+      # file scripts run by macOS's own sh with BSD tools.
+      - name: Safe and remote file operation tests (macOS)
         if: runner.os == 'macOS'
         working-directory: src-tauri
-        run: cargo test --locked safe_fs -- --nocapture
+        run: cargo test --locked -- safe_fs remote --nocapture --test-threads=1
+
+      # Linux: the remote file scripts again with their output shown, so every SKIPPED check and every
+      # piece of platform evidence (what a plain write clears, what cp -p keeps) is in the log. Root-only
+      # fixtures use `sudo -n` where the runner allows it; nothing Still runs needs it.
+      - name: Remote file tests, with skip notes and evidence (Linux)
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo test --locked -- remote --nocapture --test-threads=1
 
       - name: Credential Manager persistence report (Windows)
         if: runner.os == 'Windows'
