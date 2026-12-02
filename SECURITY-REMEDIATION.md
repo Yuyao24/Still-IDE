@@ -416,9 +416,46 @@ a non-root user; not CI evidence; the CI results above take precedence)
 - CI: `quarantine` tests added to the macOS step. A new step runs them with output shown on Windows
   and Linux, so SKIPPED and NOTE lines appear in the log.
 
-**Tested facts**
+**Tested facts** (CI [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296), commit
+`4777fd9`, started manually on this branch; all three jobs passed and "Update manifest" was skipped)
 
-None yet. The tests below have not run in CI.
+- **Linux** (non-root runner):
+  - `cargo test --locked`: 98 passed, 0 failed.
+  - Protected-copy step (`cargo test --locked quarantine -- --nocapture`): all 28 Step 4 tests ran
+    and passed, none printing SKIPPED or NOTE. That includes the tests the Linux runner needed
+    non-root for: `an_error_stops_the_run_with_nothing_deleted` (a read-only folder makes the move
+    fail; recorded as not-moved, nothing deleted, run not marked done) and the link tests
+    (`history_skips_links_to_protected_files`, `backup_local_links_are_judged_by_target`,
+    `scan_judges_links_by_target`, `unverified_entries_that_turn_out_protected_are_never_restored`).
+  - `npm run test:sensitive` 79/79, `npm run test:agent` 35/35.
+- **macOS**: the safe-file, remote and protected-copy step (`cargo test --locked -- safe_fs remote
+  quarantine --nocapture --test-threads=1`) passed 73 tests. All 28 Step 4 tests are among them,
+  including `an_error_stops_the_run_with_nothing_deleted`, `delete_removes_only_the_quarantine` and
+  `delete_refuses_a_quarantine_folder_that_is_a_link`.
+- **Windows**:
+  - `cargo test --locked`: 70 passed, 0 failed.
+  - Protected-copy step: 24 passed. The other four Step 4 tests are Unix-only and not compiled on
+    Windows (the four link tests named above).
+  - `an_error_stops_the_run_with_nothing_deleted` (Windows version): a file inside the folder held
+    open without delete sharing made the folder move fail. It was recorded as not-moved and nothing
+    was deleted.
+  - `delete_removes_only_the_quarantine`: a junction inside the quarantine (created with
+    `mklink /J`) was removed without touching its target. No NOTE was printed, so the file-link
+    part ran too.
+  - `delete_refuses_a_quarantine_folder_that_is_a_link`: a quarantine folder that is a junction was
+    refused and its target left intact.
+- Scenarios A, B and C (`scenario_a_an_unavailable_folder_keeps_the_backup`,
+  `scenario_b_clean_up_leaves_unavailable_projects_backups`,
+  `scenario_c_released_version_backups_are_checked_not_quarantined`) and
+  `unchecked_remote_entries_are_carried_until_settled` passed on all three platforms.
+- Skips and notes in the same run, all from Step 3a and unchanged from run #30, all on Linux:
+  - capability restore (R2) SKIPPED for sh, bash and BusyBox ("needs a root session");
+  - `immutable_files_fail_safely` UNVERIFIED (setting the flags needs root);
+  - a NOTE that BusyBox grep has no `--exclude`, so Rust's own filter removes those results.
+- Warnings: only GitHub's Node.js 20 deprecation notice (actions forced to run on Node.js 24), once
+  per platform. No compiler warnings.
+- Not tested by this run: the desktop runs (`simstep4`, `simstep4b`, `simstep4c`) run only locally;
+  see Local results.
 
 **Local results** (Linux development container; not CI evidence)
 
