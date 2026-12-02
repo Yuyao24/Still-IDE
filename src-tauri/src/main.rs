@@ -22,6 +22,7 @@ mod projects;
 mod ssh;
 mod terminal;
 mod uninstall;
+mod sensitive;
 mod workspace;
 
 use tauri::Manager;
@@ -108,6 +109,7 @@ fn main() {
             workspace::workspace_info,
             workspace::list_directory,
             workspace::list_files,
+            sensitive::path_check,
             workspace::read_file,
             workspace::save_file,
             workspace::create_file,

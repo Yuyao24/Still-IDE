@@ -10,7 +10,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:sensitive": "node scripts/check-sensitive.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.6.0",

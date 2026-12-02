@@ -366,3 +366,29 @@ pub async fn search_workspace(
     .await
     .map_err(err)?
 }
+
+/// Windows junctions are folder links any user can make. Listing (and so search, which walks the same
+/// listing) must skip them like symlinks, or it could wander into folders outside the project.
+#[cfg(all(test, windows))]
+mod junction_tests {
+    use super::list;
+
+    #[test]
+    fn listing_skips_junctions() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        let base = std::env::temp_dir().join(format!("still-junction-{}-{nanos:x}", std::process::id()));
+        let project = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+        std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(project.join("linked")).arg(&outside).output().unwrap();
+        let project = project.canonicalize().unwrap();
+        let names: Vec<String> = list(&project, &project).map(|entries| entries.into_iter().map(|entry| entry.name).collect()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&made.stderr));
+        assert!(names.contains(&"app.py".to_string()), "the ordinary file should be listed: {names:?}");
+        assert!(!names.contains(&"linked".to_string()), "the junction must not be listed: {names:?}");
+    }
+}

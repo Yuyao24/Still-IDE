@@ -28,7 +28,8 @@ tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 
-# Windows-only test dependency: reads a test credential's persistence straight from Credential
-# Manager (the same windows-sys version keyring already uses).
+# Windows-only test dependency (the same windows-sys version keyring already uses): reads a test
+# credential's persistence from Credential Manager, and looks up 8.3 short names for the
+# sensitive-file tests.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }

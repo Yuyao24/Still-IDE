@@ -59,6 +59,11 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
+      # The interface's sensitive-file hint must agree with the shared cases the Rust check is tested on.
+      - name: Sensitive-file pattern parity
+        if: runner.os == 'Linux'
+        run: npm run test:sensitive
+
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       - name: Stamp the version
         shell: bash
@@ -99,14 +104,21 @@ jobs:
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
 
-      # Rust tests on Windows, including the Credential Manager checks. Those use only their own
-      # disposable entries (service "dev.still.editor.test"), clean up after themselves and never
-      # print stored values. They run after the build (which makes ../dist) and before publishing,
-      # so a failing test keeps a build from being released.
-      - name: Rust tests (Windows)
-        if: runner.os == 'Windows'
+      # Rust tests on Windows and Linux. On Windows they include the Credential Manager checks, which
+      # use only their own disposable entries (service "dev.still.editor.test"), clean up after
+      # themselves and never print stored values. They run after the build (which makes ../dist) and
+      # before publishing, so a failing test keeps a build from being released.
+      - name: Rust tests
+        if: runner.os == 'Windows' || runner.os == 'Linux'
         working-directory: src-tauri
         run: cargo test --locked
+
+      # The sensitive-file tests again with their output shown, so any check skipped on this machine
+      # (no symlink permission, 8.3 names turned off) says so in the log.
+      - name: Sensitive-file tests, with skip notes
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo test --locked sensitive -- --nocapture
 
       - name: Credential Manager persistence report (Windows)
         if: runner.os == 'Windows'
