@@ -20,6 +20,7 @@ mod packages;
 mod process;
 mod profile;
 mod projects;
+mod quarantine;
 mod remote_fs;
 mod ssh;
 mod terminal;
@@ -51,11 +52,14 @@ fn main() {
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
         .manage(agent::Ops::default())
+        .manage(quarantine::Gate::default())
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
             let store = config::Store::load(app.handle());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
+            // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
+            quarantine::startup(app.handle());
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();
@@ -186,6 +190,11 @@ fn main() {
             db::db_forget_password,
             backup::backup_write,
             backup::backup_read,
+            backup::backup_forget,
+            quarantine::quarantine_status,
+            quarantine::quarantine_run,
+            quarantine::quarantine_more,
+            quarantine::quarantine_delete,
             backup::launch_target,
             backup::write_text_file,
             backup::read_text_file,

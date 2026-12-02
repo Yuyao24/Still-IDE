@@ -1,40 +1,204 @@
 //! Things kept outside projects: unsaved edits (so closing Still, or a crash, loses nothing), the
 //! folder or file Still was started with (`still .`), settings files, and the `still` command.
-use crate::workspace::{err, Result};
+use crate::{quarantine, sensitive, workspace::{err, Result}};
+use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{AppHandle, Manager, State};
 
-fn backup_file(app: &AppHandle, key: &str) -> Result<PathBuf> {
+/// The file name for a project's unsaved edits (`key` is `remote|root`, with no remote for local projects).
+pub(crate) fn backup_name(key: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
-    let dir = app.path().app_data_dir().map_err(err)?.join("backups");
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    Ok(dir.join(format!("{:016x}.json", hasher.finish())))
+    format!("{:016x}.json", hasher.finish())
 }
 
-/// Replaces the unsaved edits kept for a project (a JSON list); an empty list removes them.
-#[tauri::command]
-pub fn backup_write(app: AppHandle, key: String, entries: String) -> Result<()> {
-    let file = backup_file(&app, &key)?;
-    if entries.trim().is_empty() || entries.trim() == "[]" {
-        if file.exists() { std::fs::remove_file(&file).map_err(err)?; }
-        return Ok(());
+fn backup_dir(app: &AppHandle) -> Result<PathBuf> {
+    Ok(app.path().app_data_dir().map_err(err)?.join("backups"))
+}
+
+/// How the entries of a backup can be judged.
+#[derive(Clone, Copy)]
+pub(crate) enum Base<'a> {
+    /// A remote project, or a backup Still can't tie to a project: by name and `everSensitive` only.
+    Remote,
+    /// A local project whose folder was found: also by where each file really leads.
+    Local(&'a Path),
+    /// A local project whose folder can't be found right now (an unplugged drive, a dropped share).
+    Unavailable,
+}
+
+/// What may happen to one backup entry.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Verdict {
+    /// Checked and ordinary: kept and restored.
+    Keep,
+    /// Couldn't be checked (project folder unavailable, a check that failed, or an entry from a released
+    /// version on a remote project): kept, but restored only after a successful check by Rust.
+    Unverified,
+    /// May hold secrets: never kept.
+    Protected,
+    /// Not a readable entry: never kept.
+    Malformed,
+}
+
+pub(crate) fn verdict(base: Base, entry: &serde_json::Value) -> Verdict {
+    let Some(path) = entry.get("path").and_then(|value| value.as_str()) else { return Verdict::Malformed };
+    if !entry.get("contents").is_some_and(|value| value.is_string()) || crate::workspace::relative(path).is_err() { return Verdict::Malformed }
+    // Released versions don't write the flag: missing means unknown, decided by the checks below.
+    let flag = entry.get("everSensitive").and_then(|value| value.as_bool());
+    if flag == Some(true) || sensitive::is_sensitive(path) { return Verdict::Protected }
+    match base {
+        Base::Local(base) => match sensitive::check(base, path) {
+            Ok(check) if check.sensitive => Verdict::Protected,
+            Ok(_) => Verdict::Keep,
+            Err(_) => Verdict::Unverified,
+        },
+        Base::Remote if flag == Some(false) => Verdict::Keep,
+        Base::Remote | Base::Unavailable => Verdict::Unverified,
     }
-    // Write beside it, then move into place, so a crash mid-write never leaves half a file.
-    let partial = file.with_extension("json.partial");
-    std::fs::write(&partial, entries).map_err(err)?;
-    std::fs::rename(&partial, &file).map_err(err)
+}
+
+/// One entry that wasn't kept, and why ("protected" or "unreadable").
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub(crate) struct Dropped {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// The verdicts for a list of entries: indexes kept (checked or not), the unverified ones among them,
+/// and the dropped entries.
+pub(crate) struct Judged {
+    pub keep: Vec<usize>,
+    pub unverified: Vec<usize>,
+    pub dropped: Vec<Dropped>,
+}
+
+pub(crate) fn judge(base: Base, entries: &[serde_json::Value]) -> Judged {
+    let mut judged = Judged { keep: Vec::new(), unverified: Vec::new(), dropped: Vec::new() };
+    for (index, entry) in entries.iter().enumerate() {
+        let path = || entry.get("path").and_then(|value| value.as_str()).unwrap_or("(unreadable entry)").to_owned();
+        match verdict(base, entry) {
+            Verdict::Keep => judged.keep.push(index),
+            Verdict::Unverified => { judged.keep.push(index); judged.unverified.push(index) }
+            Verdict::Protected => judged.dropped.push(Dropped { path: path(), reason: "protected" }),
+            Verdict::Malformed => judged.dropped.push(Dropped { path: path(), reason: "unreadable" }),
+        }
+    }
+    judged
+}
+
+/// How a backup key's entries are judged: `|root` is a local project (found or not), anything else remote.
+pub(crate) fn base_for(key: &str) -> (Option<PathBuf>, bool) {
+    match key.split_once('|') {
+        Some(("", local)) => (crate::workspace::root(local).ok(), true),
+        _ => (None, false),
+    }
+}
+
+fn base_of(found: &(Option<PathBuf>, bool)) -> Base<'_> {
+    match found {
+        (Some(path), true) => Base::Local(path),
+        (None, true) => Base::Unavailable,
+        _ => Base::Remote,
+    }
+}
+
+fn read_list(file: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// What `backup_write` reports: entries not kept (with the reason) and paths kept unchecked.
+#[derive(Serialize, Debug, Default)]
+pub(crate) struct WriteReport {
+    pub dropped: Vec<Dropped>,
+    pub unverified: Vec<String>,
+}
+
+/// Replaces a project's backup with the entries that may be kept (owner-only file, written whole).
+///
+/// Unverified entries already in the backup are never lost by a write: one whose path isn't in the new
+/// list is carried forward until a check settles it (it turns out protected, it's checked and ordinary,
+/// or the editor reports it `settled` after Rust checked it on restore). Data that isn't a JSON list
+/// writes nothing.
+pub(crate) fn write_in(dir: &Path, key: &str, entries: &str, settled: &[String]) -> Result<WriteReport> {
+    let file = dir.join(backup_name(key));
+    let list: Vec<serde_json::Value> = if entries.trim().is_empty() { Vec::new() } else {
+        serde_json::from_str(entries).map_err(|_| "Still couldn't read the unsaved changes to keep, so it kept none.".to_owned())?
+    };
+    let found = base_for(key);
+    let base = base_of(&found);
+    let judged = judge(base, &list);
+    let mut kept: Vec<&serde_json::Value> = judged.keep.iter().map(|index| &list[*index]).collect();
+    let mut report = WriteReport { dropped: judged.dropped, unverified: judged.unverified.iter().filter_map(|index| list[*index]["path"].as_str().map(String::from)).collect() };
+    let old = read_list(&file);
+    let carried: Vec<&serde_json::Value> = old.iter().filter(|entry| {
+        let path = entry.get("path").and_then(|value| value.as_str()).unwrap_or_default();
+        !list.iter().any(|new| new.get("path").and_then(|value| value.as_str()) == Some(path))
+            && !settled.iter().any(|done| done == path)
+            && verdict(base, entry) == Verdict::Unverified
+    }).collect();
+    report.unverified.extend(carried.iter().filter_map(|entry| entry["path"].as_str().map(String::from)));
+    kept.extend(carried);
+    if kept.is_empty() {
+        if std::fs::symlink_metadata(&file).is_ok() { std::fs::remove_file(&file).map_err(err)?; }
+        return Ok(report);
+    }
+    quarantine::private_dir(dir)?;
+    // Written beside it, then moved into place, so a crash mid-write never leaves half a file.
+    quarantine::write_atomic(&file, &file.with_extension("json.partial"), &serde_json::to_vec(&kept).map_err(err)?)?;
+    Ok(report)
+}
+
+/// The entries of a project's backup that may be restored, checked now ("[]" when none or unreadable).
+/// Entries that couldn't be checked come back marked `"unverified": true`; the editor restores those only
+/// after Rust's own check of the file succeeds, and otherwise leaves them in the backup.
+pub(crate) fn read_in(dir: &Path, key: &str) -> String {
+    let list = read_list(&dir.join(backup_name(key)));
+    let found = base_for(key);
+    let judged = judge(base_of(&found), &list);
+    let out: Vec<serde_json::Value> = judged.keep.iter().map(|index| {
+        let mut entry = list[*index].clone();
+        if let Some(object) = entry.as_object_mut() {
+            object.remove("unverified");
+            if judged.unverified.contains(index) { object.insert("unverified".into(), true.into()); }
+        }
+        entry
+    }).collect();
+    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
+}
+
+/// Replaces the unsaved edits kept for a project (a JSON list); an empty list removes them. Edits of
+/// protected files aren't kept, and edits that can't be checked are kept unverified: both are reported
+/// so the window can say which. `settled` names unverified entries the editor has dealt with after a
+/// check by Rust (restored, or found protected), so they aren't carried forward.
+#[tauri::command]
+pub async fn backup_write(app: AppHandle, key: String, entries: String, settled: Option<Vec<String>>) -> Result<WriteReport> {
+    let (dir, gate) = (backup_dir(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; write_in(&dir, &key, &entries, &settled.unwrap_or_default()) }).await.map_err(err)?
+}
+
+/// Removes a project's backup completely, unverified entries included: used when a project is forgotten
+/// (a new project in the same place must not get the old one's edits).
+#[tauri::command]
+pub async fn backup_forget(app: AppHandle, key: String) -> Result<()> {
+    let (dir, gate) = (backup_dir(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = gate.shared()?;
+        let file = dir.join(backup_name(&key));
+        if std::fs::symlink_metadata(&file).is_ok() { std::fs::remove_file(&file).map_err(err)?; }
+        Ok(())
+    }).await.map_err(err)?
 }
 
 /// The unsaved edits kept for a project, as the JSON list written above ("[]" when none).
 #[tauri::command]
-pub fn backup_read(app: AppHandle, key: String) -> Result<String> {
-    let file = backup_file(&app, &key)?;
-    Ok(std::fs::read_to_string(file).unwrap_or_else(|_| "[]".into()))
+pub async fn backup_read(app: AppHandle, key: String) -> Result<String> {
+    let (dir, gate) = (backup_dir(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; Ok(read_in(&dir, &key)) }).await.map_err(err)?
 }
 
 /// The folder or file Still was started with (`still .`, `still notes.md`, Open with Still).

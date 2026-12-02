@@ -562,22 +562,41 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const backupEntries = () => latest.current.tabs.filter(tab => !tab.diff && !tab.binary && dirty(tab))
     .map(tab => ({ path: tab.path, contents: tab.contents, base: textHash(normalize(tab.saved)), time: Date.now(), everSensitive: tab.everSensitive !== false }))
   const backupsReady = useRef(false)
+  /** Unverified backup entries Rust has now checked (restored, or found protected): the next write stops
+   *  carrying them. */
+  const settledBackups = useRef<string[]>([])
+  async function writeBackup(entries: ReturnType<typeof backupEntries>) {
+    const settled = settledBackups.current
+    const report = await backups.write(backupKey, entries, settled)
+    settledBackups.current = settledBackups.current.filter(path => !settled.includes(path))
+    return report
+  }
   async function restoreBackups(id: number) {
     const entries = workspace.sample ? [] : await backups.read(backupKey)
     if (generation.current !== id) return
-    backupsReady.current = true
-    if (!entries.length) return
+    if (!entries.length) { backupsReady.current = true; return }
     const restored: Tab[] = []
     let changed = 0
+    let held = 0
     for (const entry of entries) {
-      const file = await fs.readChecked(entry.path).catch(() => ({ contents: '', sensitive: true }))
-      const disk = file.contents
+      const file = await fs.readChecked(entry.path).catch(() => null)
+      if (entry.unverified) {
+        // Never restored without a successful check by Rust; until then it stays in the backup.
+        if (!file) { held++; continue }
+        settledBackups.current.push(entry.path)
+        if (file.sensitive) continue
+      }
+      const checked = file ?? { contents: '', sensitive: true }
+      const disk = checked.contents
       if (normalize(disk) === normalize(entry.contents)) continue
       if (textHash(normalize(disk)) !== entry.base) changed++
-      // Older backups don't say, so they come back as sensitive (unknown counts as sensitive).
-      restored.push({ ...fileTab(entry.path, disk, undefined, entry.everSensitive !== false || file.sensitive), contents: entry.contents })
+      // Released versions don't write the flag: Rust's check of the file decides (a failed check counts).
+      restored.push({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || checked.sensitive), contents: entry.contents })
     }
-    if (generation.current !== id || !restored.length) return
+    if (generation.current !== id) return
+    backupsReady.current = true
+    if (held) notify('Kept unsaved changes in ' + (held === 1 ? 'one file' : held + ' files') + ' that Still couldn\u2019t check yet; they come back once they can be checked.')
+    if (!restored.length) return
     // Restored files keep their place among the open tabs; the others are added at the end.
     setTabs(previous => [...previous.map(tab => restored.find(item => item.id === tab.id) ?? tab), ...restored.filter(item => !previous.some(tab => tab.id === item.id))])
     setSelected(previous => previous && !restored.some(item => item.id === previous) ? previous : restored[0].id)
@@ -586,7 +605,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   useEffect(() => {
     if (!desktop || workspace.sample || !backupsReady.current) return
-    const timer = setTimeout(() => { void backups.write(backupKey, backupEntries()).catch(() => {}) }, 700)
+    const timer = setTimeout(() => { void writeBackup(backupEntries()).catch(() => {}) }, 700)
     return () => clearTimeout(timer)
   }, [tabs])
 
@@ -640,6 +659,25 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // A single file opens in the editor straight away.
   useEffect(() => { if (workspace.file) void openFile(workspace.file) }, [workspace.root, workspace.file])
 
+  /** Hot exit with unsaved edits Still won't keep (files that may hold secrets): Save, Discard or Cancel.
+   *  Edits kept without a check (project folder unavailable) are listed separately: they aren't lost. */
+  function askProtectedClose(paths: string[], unchecked: string[] = []) {
+    setDialog({
+      title: 'Close Still?',
+      description: "Still doesn't keep unsaved changes to files that may hold secrets, so changes to these would be lost."
+        + (unchecked.length ? ' Changes to the files marked \u201ckept\u201d are kept for next time, but Still couldn\u2019t check them (the project folder isn\u2019t available); they come back only after a check.' : ''),
+      list: [...paths.map(path => path + ' \u2014 may hold secrets, not kept'), ...unchecked.map(path => path + ' \u2014 kept, checked before it comes back')], label: 'Save and close',
+      action: () => {
+        void (async () => {
+          for (const tab of latest.current.tabs.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab).catch(notify)
+          if (latest.current.tabs.some(item => paths.includes(item.path) && dirty(item))) { notify('Some files weren’t saved, so Still stayed open.'); return }
+          approvalAndClose()
+        })()
+      },
+      secondary: { label: 'Discard and close', action: approvalAndClose },
+    })
+  }
+
   function approvalAndClose() {
     windowCloseApproved.current = true
     void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; notify(error) })
@@ -653,9 +691,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (!windowCloseApproved.current && latest.current.tabs.some(dirty)) {
         event.preventDefault()
         if (settingsRef.current.hotExit && !workspace.sample) {
-          // Keep the unsaved edits for next time, then close without asking.
-          await backups.write(backupKey, backupEntries()).catch(() => {})
-          approvalAndClose()
+          // Keep the unsaved edits for next time, then close without asking. Edits to files that may
+          // hold secrets aren't kept (Rust drops them and says which): ask what to do with those.
+          const report = await writeBackup(backupEntries()).catch(() => null)
+          if (report === null) askDiscard('Close Still?', "Still couldn't keep your unsaved changes for next time.", approvalAndClose)
+          else if (report.dropped.length) askProtectedClose(report.dropped.map(item => item.path), report.unverified)
+          else approvalAndClose()
         } else askDiscard('Close Still?', 'Open files have unsaved changes.', () => { void backups.write(backupKey, []).catch(() => {}); approvalAndClose() })
       }
     }).then(stop => { if (closed) stop(); else unlisten = stop }).catch(notify)
@@ -984,7 +1025,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: current.path, text: 'Edited ' + fileName(current.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      if (!remote && !workspace.sample) void history.save(workspace.root, current.path, current.contents).catch(() => {})
+      if (!remote && !workspace.sample) void history.save(workspace.root, current.path, current.contents, current.everSensitive !== false).catch(() => {})
       tellServers([{ path: current.path, type: 'changed' }])
       if (docKind(current.path) === 'tex') compileTex(current.path)
       testsAfterSave(current.path)
@@ -996,6 +1037,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     saving.current.set(key, task)
     try { await task } finally { if (saving.current.get(key) === task) saving.current.delete(key) }
   }
+
+  const storeRef = useRef(store)
+  storeRef.current = store
 
   async function storeAll() {
     for (const tab of latest.current.tabs.filter(dirty)) await store(tab).catch(notify)

@@ -22,7 +22,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3 | Agent protection (R1–R10) | Done | `edc8ec6` | [run #28](https://github.com/Yuyao24/Still-IDE/actions/runs/46863667675) |
 | 3a | Remote-project protections | Done (all three platforms pass in run #30) | `cd904fb`, test fix `7c2f010` | [run #29](https://github.com/Yuyao24/Still-IDE/actions/runs/46888150578) (macOS test defect), [run #30](https://github.com/Yuyao24/Still-IDE/actions/runs/46892561602) |
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
-| 4 | History and backup filtering, safe quarantine clean-up | Not started | | |
+| 4 | History and backup filtering, safe quarantine clean-up | Implemented locally, not committed (awaiting approval) | | |
 | 5 | Key cache invalidation, sign-in field clearing | Not started | | |
 | 6 | Run environment variables in the credential store | Not started | | |
 | 7 | SSH helper token, safe exit clean-up | Not started | | |
@@ -335,3 +335,191 @@ a non-root user; not CI evidence; the CI results above take precedence)
 - Run, debug, tests, language servers, the terminal and the remote Java debugger's source reads
   stay outside path checks, by design. They are gated by command approval or are the person's own
   actions.
+
+---
+
+## Step 4: History and backup filtering, safe quarantine clean-up (not committed yet)
+
+**What changed**
+
+- **Local history** (`history.rs`) keeps no copy of a file that is protected by name, or by where it
+  really leads (`sensitive::check`, the same check file reads use), or whose tab was ever judged
+  protected (`everSensitive`, passed by the editor; missing counts as true). A check that fails
+  (project folder gone, link leading nowhere) counts as protected. `history_list` returns nothing and
+  `history_read` refuses for protected files. Each history folder gets a `meta.json` naming the
+  project folder and every path saved into it. Folders are 0700 and copies 0600 on Linux and macOS.
+- **Hot-exit backups** (`backup.rs`): Rust gives each entry one of four verdicts.
+  - **Protected:** protected name, `everSensitive` true, or the target check says protected
+    (including a link that leads nowhere). Never kept.
+  - **Unreadable:** not a well-formed entry, or a path outside the project. Never kept.
+  - **Keep:** checked and ordinary.
+  - **Unverified:** couldn't be checked. Kept, but restored only after a successful Rust check.
+  How entries are checked depends on the project:
+  - *Local project, folder found:* the name and the real target are checked
+    (`sensitive::check`). An entry with no flag (written by released versions, which never wrote
+    one) is decided by these checks, not treated as protected. If a check can't run, the entry is
+    unverified.
+  - *Local project, folder unavailable* (unplugged drive, dropped share): entries that pass the name
+    and flag checks are kept as unverified. Nothing is deleted because a folder is missing.
+  - *Remote project, or a backup Still can't tie to a project:* entries with the flag false are kept.
+    Entries with no flag are unverified.
+  Writing and reading:
+  - **Unverified entries are never lost by a write.** One that isn't in the new list is carried
+    forward until a check settles it: it turns out protected, it's checked and ordinary, or the
+    editor reports it `settled` after Rust checked it on restore.
+  - `backup_write` reports dropped entries with their reason, and the unverified paths.
+  - `backup_read` re-checks every entry. Unverified entries come back marked; the editor restores
+    them only after Rust's own check of the file (`read_file_checked` locally, `ssh_read_checked`
+    remotely) succeeds and says ordinary. A failed check leaves them in the backup.
+  - A restored tab's `everSensitive` comes from that Rust check (`entry.everSensitive === true ||
+    file.sensitive`). An ordinary restored edit is backed up again.
+  - `backup_forget` removes a forgotten project's backup completely.
+  - Data that isn't a JSON list writes nothing. Files are written whole (temporary file, flush,
+    rename) as 0600 in a 0700 folder.
+- **Hot exit** (`Ide.tsx`): if Rust dropped protected entries, closing asks **Save and close**,
+  **Discard and close** or **Cancel**. Each protected file is listed as "may hold secrets, not kept",
+  and each file kept without a check as "kept, checked before it comes back". If only unchecked
+  edits are involved, Still closes without asking, because nothing is lost. Save stays open if any
+  protected file didn't save. If the backup couldn't be written at all, closing asks before
+  discarding.
+- **Clean-up of old copies** (`quarantine.rs`) runs automatically in the background on the first start
+  of this version. It runs again from Settings → Projects → Old copies of protected files. It moves
+  copies into `history-quarantine/<run>/items/` inside Still's data folder and deletes nothing:
+  - A history folder is named after the project folder's hash and the file path with some characters
+    turned into `~`, so `a/.env` and a file literally called `a~.env` share one folder. A folder is
+    moved only when **exactly one current file** maps to it (plus any paths in its `meta.json`) and
+    that file is protected.
+  - Folders that several files map to (**collisions**), folders no current file maps to whose name
+    looks protected (**unmatched**), folders of projects not on the project list (**unlisted**) and
+    projects too large to walk (over 200,000 entries; **incomplete**) are left in place. Settings lists
+    them for review, and they move only when picked there. Settings never says a whole folder is
+    an exact match.
+  - In backups, only protected and unreadable entries are removed: the original file is moved into
+    quarantine, then a copy holding the checked and unverified entries is written back. Unreadable
+    backups and stale `.json.partial` files with protected entries are moved whole.
+  - Backups whose entries can't be checked are left in place and reported separately in Settings:
+    *unavailable* when a listed project's folder can't be found, *unchecked* for released-version
+    entries in remote or unplaced backups. Settings lists them apart from protected copies.
+  - Each move is recorded in the run's `manifest.json` (temporary file, flush, rename) **before** it
+    happens. States are pending, moved (backup original moved, copy not yet written back), done,
+    not-moved and conflict. Each start finishes or reports what an interrupted run left behind:
+    recovery completes a pending rewrite, marks moves that never happened, and reports anything where
+    both copies exist. It never deletes.
+  - The first error stops the run, nothing is deleted, and the run isn't marked done, so it runs
+    again next start. Existing history, backup and quarantine files are made 0600 and folders 0700.
+  - History and backup commands wait (up to a minute) while a clean-up runs. They now run off the main
+    thread.
+  - **Delete quarantined copies** (typed confirmation) first checks that `history-quarantine` is a real
+    folder, not a link or junction, and that its canonical path is the expected one inside Still's
+    data folder. It then removes entries without following links. A link, or any Windows reparse
+    point such as a junction, is removed itself; what it leads to is untouched.
+- CI: `quarantine` tests added to the macOS step. A new step runs them with output shown on Windows
+  and Linux, so SKIPPED and NOTE lines appear in the log.
+
+**Tested facts**
+
+None yet. The tests below have not run in CI.
+
+**Local results** (Linux development container; not CI evidence)
+
+- `cargo test --locked quarantine`: 28 passed as root. One of them,
+  `an_error_stops_the_run_with_nothing_deleted`, printed SKIPPED and returned early (root can write
+  to read-only folders), so 27 ran in full. As the non-root user `stilluser`, all 28 ran and passed,
+  with nothing skipped.
+- Full `cargo test --locked`: 98 passed. Two printed SKIPPED as root: the test above and
+  `setuid_files_owned_by_someone_else_are_refused`. Windows cross-check (`cargo check --all-targets
+  --target x86_64-pc-windows-gnu`) is clean; the Windows-only tests compiled but did not run. Clippy
+  is clean for the new code.
+- Mutation checks:
+  - allowing a collision folder to count as an exact match fails 4 tests;
+  - making deletion follow links fails `delete_removes_only_the_quarantine`;
+  - not carrying unverified entries forward fails 2 tests (scenario A, remote carry-forward);
+  - not marking unverified entries on read fails the same 2;
+  - treating an unavailable folder as protected fails 4 tests (scenarios A and B, the recheck test,
+    the remote carry-forward test).
+- `npm run build`, `test:agent` (35/35) and `test:sensitive` (79/79) pass.
+- Desktop run `simstep4` (real app, Xvfb), 32/32 checks:
+  - no history copy for `.env`, an ordinary file's copy kept 0600 in 0700 folders;
+  - the periodic backup holds the ordinary edit and not the `.env` edit;
+  - the hot-exit prompt lists `.env`; Cancel stays open, Save and close saves it, Discard and close
+    writes it nowhere;
+  - on first start, seeded marker copies are moved: the exact history match, and the backup entry,
+    with the ordinary entry kept and restored on reopen;
+  - the unmatched copy stays and is listed in Settings, then moves when picked;
+  - Run clean-up again moves a copy that appeared later;
+  - delete empties the quarantine folder; no marker remains anywhere in Still's data folder, and
+    ordinary history and the ordinary backup are kept.
+- Desktop run `simstep4b`, the probe scenarios as regression checks, 17/17:
+  - A, the folder disappears while the project is open:
+    - the backup is kept and takes new ordinary edits, while the protected edit is still not kept;
+    - the close prompt shows both reasons separately;
+    - after Discard and close, the unchecked edit is still in the backup and comes back, as an
+      ordinary tab, once the folder returns;
+  - B, first start with a listed project's folder unavailable:
+    - the backup is left byte-for-byte as it was, and nothing is quarantined;
+    - Settings lists it as unavailable (the command and the page);
+    - it comes back once the folder returns;
+  - C, a released-version backup with no flag:
+    - only the protected entry is quarantined;
+    - the ordinary entry is restored as an ordinary tab, which is backed up again.
+- Desktop run `simstep4c`, closing with the project folder unavailable, 7/7:
+  - an edit was made after the last periodic backup, the folder removed and Still closed, all
+    within the periodic write's delay, so the edit wasn't on disk beforehand;
+  - Still closed without asking, because nothing would be lost;
+  - the backup held the latest edit;
+  - after the folder was restored and the project reopened, the latest edit and the edit in another
+    file were both recovered.
+- Markers were random per run and never printed.
+
+**Assumptions**
+
+- The editor's project paths are the same strings that older versions hashed for history folders.
+  The clean-up also tries the path without Windows' `\\?\` prefix, with it, and without a trailing
+  separator. Projects in the projects folder and on the project list are both used.
+- A file rename within Still's data folder is atomic on the platforms Still supports.
+
+**Unverified**
+
+- All Step 4 tests in CI, on any platform: not committed yet.
+- Windows behaviour of the error test, which holds a file open without delete sharing so that the
+  folder move fails, and of the junction deletion tests. They compile but have not run.
+- macOS: not run yet.
+
+**Known limitations**
+
+- **Matching cannot be complete.** A folder that exactly one current protected file maps to is moved
+  whole. If a since-deleted ordinary file once mapped to the same folder, its history moves too
+  (quarantined, not deleted). In the other direction, history of a deleted protected file is found
+  only if its folder name looks protected. Older history folders have no `meta.json`, so the paths
+  that shared a folder in the past can't be known.
+- `DefaultHasher` isn't guaranteed to be stable across Rust releases. History written by a build with
+  a different hash shows up as **unlisted** and is reported, not moved.
+- Unlisted projects and remote backups are judged without the project's files. History from unlisted
+  projects is reported only. Remote backup entries are judged by name and `everSensitive`, so a remote
+  link to a protected file is dropped only once the editor has flagged its tab.
+- The matcher is name-based. Secrets in ordinary files are still kept in history and backups. So is
+  history saved under a file's earlier, ordinary name before it was renamed to a protected one.
+- **While a project's folder is unavailable**, its backup can only be checked by name and the tab's
+  `everSensitive` flag. That flag comes from Rust's check when the file was opened.
+  - If, during that time, a file is renamed, replaced or re-linked so that it now leads to a
+    protected file (for example on another machine), its last ordinary edit stays on disk, 0600 and
+    unverified, until the folder is back. When the project opens, Rust re-checks it and doesn't
+    restore it. The next write then drops it.
+  - Edits made while the folder is unavailable can't be saved to the project. Closing Still normally
+    still keeps them: the close writes the backup from the open tabs, and Rust keeps those entries
+    unverified (`simstep4c`). A crash or kill keeps only what the last periodic backup write held.
+    That write runs 0.7 s after typing stops.
+  - An edit discarded while the folder is unavailable may come back as an unsaved change, because
+    unchecked entries are carried forward. It is restored only after the check.
+- Released-version entries in remote backups are kept unverified and restored only after the
+  server-side check (`ssh_read_checked`) says ordinary. Until then they stay on disk.
+- Only `history`, `backups` and `history-quarantine` are made owner-only. Still's data folder itself
+  and its other files keep their permissions. On Windows nothing changes; the per-user profile
+  folder's permissions apply.
+- Quarantined copies stay on disk, unencrypted, until deleted. Deleting doesn't securely erase them
+  (SSDs, backups and snapshots may keep data).
+- Deletion and the clean-up aren't hardened against another process running as the same user, which
+  could swap a folder for a link between the check and the removal. Such a process can already read
+  the copies.
+- A history or backup command that starts in the moment before the start-up clean-up takes its lock
+  runs first. That is harmless because every command filters on its own.

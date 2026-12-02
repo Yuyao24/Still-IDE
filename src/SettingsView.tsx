@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Check, Code2, Copy, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
-import { type AppPaths, type PlanItem, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, ssh } from './bridge'
+import { type AppPaths, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
@@ -641,7 +641,71 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
       <div className="setting-row"><span className="setting-text"><span>When a project opens, show</span><small>The files you had open last time (where you left off), or the project's README.</small></span>
         <Segmented label="When a project opens" value={settings.openOnStart} onChange={value => update({ openOnStart: value })} options={[{ value: 'last', label: 'Last open files' }, { value: 'readme', label: 'README' }]} /></div>
     </section>
+    {desktop && <ProtectedCopies notify={notify} />}
   </>
+}
+
+const copyReasons: Record<string, string> = {
+  backup: 'Removed from unsaved-change backups: may hold secrets.',
+  collision: 'Shared with ordinary files: Still can\u2019t tell which file each copy came from.',
+  unmatched: 'No current file matches; the name looks like a protected file\u2019s.',
+  unlisted: 'From a project that\u2019s no longer on Home.',
+  incomplete: 'The project is too large for Still to check every file.',
+}
+
+/** Old copies of files that may hold secrets, kept by earlier versions of Still (local history and
+ *  unsaved-change backups): moved to a quarantine folder automatically, the rest listed for review. */
+function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
+  const [status, setStatus] = useState<ProtectedStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [picked, setPicked] = useState<string[]>([])
+  const [deleting, setDeleting] = useState(false)
+  const [confirm, setConfirm] = useState('')
+  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify) }
+  useEffect(refresh, [])
+  async function job(work: () => Promise<string>) {
+    setBusy(true)
+    try { notify(await work()) } catch (error) { notify(error) } finally { setBusy(false); refresh() }
+  }
+  const last = status?.last
+  const name = (id: string) => id.split('/').pop() ?? id
+  return <section className="settings-group">
+    <h3>Old copies of protected files</h3>
+    <p className="help mb-3">Still no longer keeps local history or unsaved-change backups for files that may hold secrets (.env, keys, credentials). Copies kept by earlier versions are moved to a quarantine folder in Still’s data folder, not deleted.</p>
+    <div className="setting-row"><span className="setting-text"><span>Clean-up</span>
+      <small>{!status ? 'Checking…' : !last ? 'Not run yet.' : (last.done ? 'Last run ' + new Date(last.time).toLocaleString() + ': moved ' + last.moved.length + (last.moved.length === 1 ? ' copy.' : ' copies.') : 'The last run stopped: ' + (last.error ?? 'unknown error') + '. Nothing was deleted.')
+        + (status ? ' ' + status.quarantined + ' in quarantine.' : '') + (last?.conflicts.length ? ' ' + last.conflicts.length + ' need checking by hand.' : '')}</small></span>
+      <button className="text-btn" disabled={busy} onClick={() => { void job(async () => { const done = await protectedCopies.run(); return done.moved.length ? 'Moved ' + done.moved.length + (done.moved.length === 1 ? ' copy' : ' copies') + ' to quarantine.' : 'No more copies to move.' }) }}>Run clean-up again</button></div>
+    {status && status.others.length > 0 && <div className="mt-2">
+      <p className="help mb-2">These may also hold copies of protected files, but Still can’t match them exactly, so they were left where they are. Choose any to move to quarantine.</p>
+      <ul className="dialog-list">{status.others.map(item => <li key={item.id}>
+        <label className="flex gap-2 items-start">
+          <input type="checkbox" checked={picked.includes(item.id)} onChange={event => setPicked(list => event.target.checked ? [...list, item.id] : list.filter(id => id !== item.id))} />
+          <span><span>{item.paths.length ? item.paths.join(', ') : name(item.id)}</span>{item.project && <span className="text-muted"> · {item.project}</span>}
+            <small className="block text-muted">{copyReasons[item.reason] ?? item.reason} {item.versions} saved {item.versions === 1 ? 'copy' : 'copies'}.</small></span>
+        </label></li>)}</ul>
+      <div className="mt-2 flex justify-end"><button className="text-btn" disabled={busy || !picked.length}
+        onClick={() => { void job(async () => { const moved = await protectedCopies.more(picked); setPicked([]); return 'Moved ' + moved.length + (moved.length === 1 ? ' copy' : ' copies') + ' to quarantine.' }) }}>Move selected to quarantine</button></div>
+    </div>}
+    {status && status.unverified.length > 0 && <div className="mt-2">
+      <p className="help mb-2">Unsaved changes kept without a check. They stay where they are and come back only after Still has checked each file.</p>
+      <ul className="dialog-list">{status.unverified.map(item => <li key={item.id}>
+        <span>{item.paths.join(', ')}</span>{item.project && <span className="text-muted"> · {item.project}</span>}
+        <small className="block text-muted">{item.reason === 'unavailable' ? 'The project folder isn\u2019t available right now; they\u2019re checked when it\u2019s back and the project opens.' : 'Kept by an earlier version; they\u2019re checked when the project opens.'}</small>
+      </li>)}</ul>
+    </div>}
+    {status && status.unlisted > 0 && <p className="help mt-2">History from {status.unlisted} {status.unlisted === 1 ? 'project' : 'projects'} no longer on Home is kept as it is; only copies whose names look protected are listed above.</p>}
+    <div className="setting-row"><span className="setting-text"><span>Quarantined copies</span><small>Deleting them can’t be undone.</small></span>
+      <button className="text-btn danger" disabled={busy || !status?.quarantined} onClick={() => { setDeleting(true); setConfirm('') }}><Icon glyph={Trash2} size={13} />Delete quarantined copies…</button></div>
+    {deleting && <div className="mt-2">
+      <label className="field-label">Type <b>delete</b> to delete {status?.quarantined ?? 0} quarantined {status?.quarantined === 1 ? 'copy' : 'copies'}
+        <input className="field mt-1" value={confirm} onChange={event => setConfirm(event.target.value)} spellCheck={false} autoComplete="off" /></label>
+      <div className="mt-2 flex justify-end gap-2">
+        <button className="text-btn" onClick={() => setDeleting(false)}>Cancel</button>
+        <button className="text-btn primary danger" disabled={busy || confirm.trim().toLowerCase() !== 'delete'}
+          onClick={() => { setDeleting(false); void job(async () => { await protectedCopies.remove(confirm); return 'Deleted the quarantined copies.' }) }}><Icon glyph={Trash2} size={13} />Delete</button>
+      </div></div>}
+  </section>
 }
 
 /** The `still` command, Open with Still in Explorer, and settings as a file. */

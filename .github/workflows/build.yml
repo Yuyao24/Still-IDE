@@ -129,12 +129,19 @@ jobs:
         run: cargo test --locked sensitive -- --nocapture
 
       # macOS: the assistant's safe file operations, run for real (the atomic swap with RENAME_SWAP,
-      # a file substituted just before it, and a failed swap back), not just compiled; and the remote
-      # file scripts run by macOS's own sh with BSD tools.
+      # a file substituted just before it, and a failed swap back), not just compiled; the remote
+      # file scripts run by macOS's own sh with BSD tools; and the protected-copy clean-up.
       - name: Safe and remote file operation tests (macOS)
         if: runner.os == 'macOS'
         working-directory: src-tauri
-        run: cargo test --locked -- safe_fs remote --nocapture --test-threads=1
+        run: cargo test --locked -- safe_fs remote quarantine --nocapture --test-threads=1
+
+      # Windows and Linux: the local history, backup and quarantine tests again with their output shown,
+      # so a SKIPPED or NOTE line (running as root, no file-link permission) is in the log.
+      - name: Protected-copy tests, with skip notes (Windows, Linux)
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo test --locked quarantine -- --nocapture --test-threads=1
 
       # Linux: the remote file scripts again with their output shown, so every SKIPPED check and every
       # piece of platform evidence (what a plain write clears, what cp -p keeps) is in the log. Root-only

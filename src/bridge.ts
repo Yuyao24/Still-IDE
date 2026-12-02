@@ -57,10 +57,18 @@ export function textHash(text: string) {
 }
 
 /** Unsaved edits kept outside the project, so closing Still or a crash loses nothing. */
-/** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in older backups). */
-export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean }
+/** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in backups from
+ *  released versions). `unverified` (only on read): Rust couldn't check it, so it's restored only after
+ *  Rust's own check of the file succeeds. */
+export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean }
+/** What a backup write did: entries not kept (`protected`: may hold secrets; `unreadable`) and paths kept
+ *  without a check (project folder unavailable, or a check that couldn't run). */
+export interface BackupReport { dropped: { path: string; reason: 'protected' | 'unreadable' }[]; unverified: string[] }
 export const backups = {
-  write: (key: string, entries: BackupEntry[]) => desktop ? invoke<void>('backup_write', { key, entries: JSON.stringify(entries) }) : Promise.resolve(),
+  /** `settled`: unverified entries the editor has dealt with after Rust checked them, no longer carried. */
+  write: (key: string, entries: BackupEntry[], settled: string[] = []): Promise<BackupReport> => desktop ? invoke<BackupReport>('backup_write', { key, entries: JSON.stringify(entries), settled }) : Promise.resolve({ dropped: [], unverified: [] }),
+  /** Removes a project's backup completely, unverified entries included (the project is forgotten). */
+  forget: (key: string) => desktop ? invoke<void>('backup_forget', { key }) : Promise.resolve(),
   read: async (key: string): Promise<BackupEntry[]> => {
     if (!desktop) return []
     try { const list = JSON.parse(await invoke<string>('backup_read', { key })); return Array.isArray(list) ? list.filter(item => item && typeof item.path === 'string' && typeof item.contents === 'string') : [] } catch { return [] }
@@ -87,7 +95,7 @@ export async function forgetProject(root: string): Promise<void> {
     for (const key of Object.keys(localStorage)) if (key.startsWith('still.db.sql.' + root + '.')) localStorage.removeItem(key)
   } catch { /* storage unavailable */ }
   // Unsaved edits kept for an old project in the same place mustn't come back into the new one.
-  await backups.write('|' + root, []).catch(() => {})
+  await backups.forget('|' + root).catch(() => {})
 }
 const demoContents: Record<string, string> = {
   'src/app.py': appSource, 'src/Main.java': javaSource, 'tests/test_orbit.py': orbitTest,
@@ -460,8 +468,21 @@ export const tex = {
   compile: (rootPath: string, path: string) => invoke<TexResult>('tex_compile', { rootPath, path }),
 }
 
+/** A history folder or backup file that may hold copies of protected files (quarantine.rs). */
+export interface ProtectedCopy { id: string; project: string | null; paths: string[]; reason: string; versions: number }
+export interface ProtectedSummary { time: number; done: boolean; error: string | null; moved: ProtectedCopy[]; others: ProtectedCopy[]; unverified: ProtectedCopy[]; unlisted: number; conflicts: string[] }
+export interface ProtectedStatus { last: ProtectedSummary | null; quarantined: number; others: ProtectedCopy[]; unverified: ProtectedCopy[]; unlisted: number }
+/** Old copies of protected files in Still's data folder: status, clean-up, review and deletion. */
+export const protectedCopies = {
+  status: () => invoke<ProtectedStatus>('quarantine_status'),
+  run: () => invoke<ProtectedSummary>('quarantine_run'),
+  more: (ids: string[]) => invoke<ProtectedCopy[]>('quarantine_more', { ids }),
+  remove: (confirm: string) => invoke<number>('quarantine_delete', { confirm }),
+}
+
 export const history = {
-  save: (rootPath: string, path: string, contents: string) => desktop ? invoke<void>('history_save', { rootPath, path, contents }) : Promise.resolve(),
+  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
+  save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
   blame: async (rootPath: string, path: string, contents?: string): Promise<BlameLine[]> => desktop ? invoke('git_blame', { rootPath, path, contents: contents ?? null }) : [],
