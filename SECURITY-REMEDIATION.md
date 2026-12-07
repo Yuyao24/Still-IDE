@@ -24,7 +24,7 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
-| 6 | Run environment variables in the credential store | Not started | | |
+| 6 | Run environment variables in the credential store | Implemented and tested locally on branch `security/step6-run-env` (separate worktree from `f74ee5f`); not committed, CI not run | | |
 | 7 | SSH helper token, safe exit clean-up | Not started | | |
 | 8 | Signing-key permissions (verified ACLs) | Not started | | |
 | 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
@@ -696,3 +696,594 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
 - Keys are still handed to the frontend (finding #5, Step 9). This step only stops a changed or
   removed key from being used.
 - 3-local stays scheduled and separate; it isn't part of Step 5.
+
+## Step 6: Run environment variables in the credential store (not committed; no CI run yet)
+
+**Process note**
+
+- The agreed order was Step 6, then Step 3-local, then Step 7. Step 3-local was implemented first, as
+  uncommitted changes in the main working tree. That was a **process deviation**, not an approved
+  reordering. Step 6 is built in a separate worktree and branch (`security/step6-run-env`, from
+  committed `f74ee5f`); the uncommitted 3-local work was left untouched.
+- A first Step 6 implementation was reviewed, found insufficient (findings M1–M6, L1–L3, L7, L8),
+  re-planned and reimplemented. This section describes the reimplementation only.
+
+**Findings**
+
+- Run-configuration variables (often tokens and passwords) were kept in plain text in the page's local
+  storage under `still.runconfig.<root>`. A local project and a remote (SSH) project with the same path
+  shared that key, so they shared arguments and variables, and the old format didn't record which
+  project the values were meant for.
+
+**What is implemented**
+
+- **Rust is the authority** (`src-tauri/src/run_env.rs` and `run_env/`). The page never chooses a
+  credential name and never passes variable values to a launch.
+- **Storage.**
+  - One credential per file, service `dev.still.editor`. Its name is `runenv:v2:` + SHA-256 over
+    length-prefixed root, server slot (`local` or `ssh:<host id>`), destination digest, file path and
+    the project's generation.
+  - The value is `{"v":2,"rev":n,"wid":"…","vars":"…"}`; `wid` is a random write identity, recorded
+    in the index entry too.
+  - On Linux only the Secret Service is used (`SsCredential`). With no session bus it counts as
+    unavailable, and the kernel keyring is never used for run variables. AI keys and database
+    passwords stay on the kernel keyring (`keep_default_store`, unchanged).
+- **The index** (`run-env-index.json` plus `.bak`, 0600 on Unix, in the local, non-roaming app data
+  folder; a record left in the roaming folder by an earlier build moves there once) records names, states and revisions,
+  generations, epochs, tombstones, orphans (writes that may or may not have happened), forget
+  operations and the per-path records for old shared settings. It holds no values.
+  - Every change runs under an in-process mutex plus an exclusive `File::lock` on
+    `run-env-index.lock`, on a fresh read of both files.
+  - Every change is written durably: temp file, fsync, rename, folder fsync (not on Windows), readback;
+    main file, then backup.
+  - Each record has a revision: a lineage (its identity), a sequence number
+    (`max(previous + 1, clock in ms, floor + 1)`, so it never goes back), a checksum and the lineages it
+    replaced. The checksum (`c1:` prefix) is SHA-256 over a canonical form of the parsed JSON value:
+    every object's keys sorted, compact, numbers and strings as serde_json writes them, with only the
+    top-level `sum` left out. It doesn't depend on this build's struct layout, so a record from a
+    newer or older build (unknown or retired fields) verifies. Records written by earlier builds
+    (no prefix) are verified over their own bytes with the checksum emptied. Unknown fields are kept
+    on every record object, written back unchanged and combined when copies are merged; an object
+    that Still deletes or replaces takes its unknown fields with it. A wrong checksum in either
+    format is still `index-damaged`, and damaged main/backup handling is unchanged (F2). Recovery within one lineage picks the valid copy with the higher sequence number; a newer
+    backup wins over an older main file; equal numbers with different contents are merged, never
+    dropping an active forget operation or a tombstone. Two lineages are accepted only when one lists
+    the other as replaced (in either file order); otherwise the record fails closed
+    (`index-lineage-conflict`). A replaced lineage is never accepted again.
+  - Write outcomes: not written (nothing changed), committed, or unknown (resolved by re-reading the
+    main file; `index-outcome-unknown` if that can't decide). A failed backup write counts as committed
+    with a notice; the backup is repaired later from the main file's bytes.
+- **Credentials.**
+  - Every write: `pending` recorded first, then write, exact readback, then `committed` (L1).
+  - A store that refuses a save gives a session-only value, recorded durably as such.
+  - After a restart, a session-only entry gives `session-ended`; it never falls back to an older stored
+    copy.
+  - A stored copy older than the index's revision gives `stale` (L3). A copy whose write identity is not
+    the one the index recorded is never adopted: it is `unreadable` ("written by an operation Still
+    can't vouch for"). An entry marked `contested` (a record replaced while the write may have been in
+    flight) is read only inside its name's stripe, after re-validating it under the index locks.
+  - An entry that doesn't parse, or is ambiguous (several Secret Service items), is `unreadable`. It can
+    be replaced or deleted only with a confirmation token describing what is stored now. For an
+    ambiguous entry, every exact match is deleted first and the deletion is checked (M3, D5).
+  - Saves are compare-and-swap on the revision the dialog loaded.
+- **Launch tickets** (`run_env/launch.rs`).
+  - `run_env_resolve` evaluates the file under the lock and stores the variables in a single-use ticket
+    in this process's memory: 16 fixed slots, 15 s lifetime. The page gets only a token (slot plus a
+    32-byte nonce, compared in constant time).
+  - The six launch commands (`run_file`, `container_run`, `ssh_run`, `debug_start`,
+    `ssh_debug_start`, `profile_start`) take only `env_token` and `legacy_proof`. Each redeems the
+    ticket itself; the ticket is consumed first, whatever happens next. Redemption then checks, in
+    order:
+    1. **The binding:** project, file, operation and debugger or profile mode (derived by Rust from the
+       command), target, and the `.env` setting re-read from Rust's own config store.
+    2. **The destination or daemon:** the SSH destination from `ssh -G`, or the Docker daemon identity.
+    3. **Freshness:** the credential re-read and compared by SHA-256 (or the session value, or the
+       plain-text proof).
+    4. **The index stamp.**
+  - The result is a launch permit.
+- **Every process that receives run variables starts through the permit** (`Job::spawn_child`). That
+  includes Java's compile and run, jdb, Docker exec and SSH. The permit re-checks the shared index
+  under the shared lock, refuses if a forget is active, and spawns while holding the lock. A refused or
+  expired permit (120 s) is dropped.
+- **Destinations.**
+  - **SSH launches** are bound to the `ssh -G` destination (user, hostname, port, proxy jump, proxy
+    command, host key alias; D2). They are launched with those values pinned as `-o` options (D3).
+  - **A changed destination** gives `destination-changed`. The person can copy the variables to the
+    new destination (verified before the old copy is deleted), start fresh, or delete them (M5).
+  - **Dev-container launches:** the daemon the person's own environment reaches must have the same
+    engine id as the daemon reached with an explicit `--host`/`--context` pin. The launch uses that pin
+    with `DOCKER_HOST` and `DOCKER_CONTEXT` removed. The context's metadata files and the full
+    container id are part of the binding.
+- **Old shared settings (M6).** Each path has a record in Rust with a salted tag:
+  `SHA-256(salt ‖ enc(args) ‖ enc(env))`, the same function in the page, checked against shared vectors.
+  - Registration is persisted durably even when the evaluation that saw the data is blocked.
+  - Every claim, decline and deletion is an explicit, compare-and-swap decision for one path, after
+    warnings W1 and W2. Those warnings say the old format shared settings by folder path, didn't record
+    which project they were for, and that Still can't tell.
+  - A claim moves the variables into the project's credential (verified) before the page may remove
+    the path. A delete records its outcome before removal. A path never has neither data nor a durable
+    record.
+  - A claim made while the store is unavailable needs explicit consent and stays plain text owned by
+    that project (`claimed-local`). Each launch of it needs a proof that the old value is unchanged.
+    It moves into the store as soon as it can.
+  - Conflicts from index merges block until an explicit, safe choice. Changed data needs an explicit
+    new round. Interrupted operations resume. Unfinished claims can be cancelled only while the data is
+    still there, and their partial credential is deleted under its own generation only.
+- **Forget (M4).** Rust's first durable step (R-1, `requested`) is the linearisation point:
+  - from R-1 no resolution, redemption or spawn for that project succeeds, in any Still process;
+  - operations are `remove` or `delete`, processed one at a time in `(time, id)` order;
+  - Home's Delete (first attempt): request → move the folder to the trash → report the folder outcome →
+    isolate → clean up → confirm. Isolation of a first-attempt delete is refused (`trash-first`) until
+    its folder was reported trashed or found gone, unless performed for a joiner that is a retry or has
+    its folder trashed or gone, or the person explicitly overrides. A failed trash is reported and the
+    request cancelled. A retry: request → isolate → trash → report → confirm;
+  - isolation (R-2) rotates the generation and epoch and tombstones every credential (or records that a
+    later rotation already superseded it), and aborts a running rebind;
+  - the page then removes its own data, and Rust settles the operation only after the page confirms;
+    the settlement lists the joiners it covered (`done-via`) and is kept;
+  - a new request joins an operation only while that operation is still `requested`; otherwise it is
+    queued; cancelling (only while `requested`) promotes its joiners;
+  - a delete's folder outcome (`pending`, `trashed`, `notTrashed`, `gone`) is monotonic and separate
+    from the variables. Folder checks run off the locks (single flight, at most 4, 3 s timeout, stuck
+    paths quarantined); a conclusive absence records `gone`, which is never described as trashed. The
+    person can keep the folder or stop the checks; the page polls the attention list (2 s / 15 s, with
+    back-off) and refreshes on Rust's `run-env-forget-changed` event;
+  - start-up reconciliation finishes operations known to Rust or to the page;
+  - credentials that can't be deleted yet stay as tombstones and are retried; no new project at that
+    path can reach them.
+- **Index loss (C3).**
+  - Both files missing with page evidence of earlier use → `index-lost`, which blocks until the person
+    continues without saved variables.
+  - Both damaged → `index-damaged`; the files are kept aside if a new record is started.
+  - Older than the page's high-water keys → `index-regressed`. Each window keeps its own key (lineage,
+    highest sequence seen, retired lineages); a record from a retired lineage is regressed, an unrelated
+    one is a lineage conflict. The person chooses against the state they saw (a basis hash, under the
+    locks): starting a new record or using a listed one writes a successor that names the replaced
+    lineages and carries their safety state (tombstones, settlements, active operations — never entries;
+    their unfinished names become orphans for the sweep). A stale basis writes nothing.
+  - Per-file `missing` is reported only for entries a surviving index lists.
+- **Concurrency (plan revisions 1–9).**
+  - **Rule W.** Every credential-store mutation (`set`, `delete`, `delete_all`) runs inside its name's
+    stripe (256 stripes: an in-process mutex plus an exclusive lock on `run-env-locks/stripe-XX.lock`,
+    folder 0700), after its authority is verified under the index locks inside the stripe, and with the
+    index locks released. The runtime's store enforces this in every build: a mutation without the
+    stripe and verification for that exact name, or under the index lock, is refused. Lock order:
+    leases → one stripe → index mutex → index file lock. A stripe not obtained within 5 s gives
+    `credential-busy`.
+  - **`delete_all`** affects only Secret Service items whose `username` attribute is the name (the
+    search is by service and username, plus target; the keyring-v1 fallback by service and username),
+    so its one stripe covers every item it can touch. Elsewhere it is `delete(name)`.
+  - **Liveness.** Each process holds a lock on `run-env-instances/<id>.lock`; durable operation records
+    (rebind attempts, sweep reservations) are taken over only when their owner instance is dead, or the
+    owner is this process and the operation is no longer running.
+  - **Rebind (B1)** stages copies under attempt-unique names, re-verifies the attempt per name inside
+    the stripe, re-checks the destination, epoch and generation before committing, and otherwise rolls
+    back (staged names tombstoned, the old values still usable at the old destination only).
+  - **Sweep (B2)** runs in the background: it reserves names, deletes each inside its stripe after
+    re-verifying the reservation, and finalises only names it still owns. It is skipped while the store
+    is locked (checked without a prompt) and backs off for 10 minutes after the store is unavailable.
+    A writer meeting a reservation gets `cleanup-in-progress`; a tombstoned name blocks writers with
+    `deletion-pending` until it is swept.
+  - **N3.** A ticket resolved for a file with no variables is refused once variables exist.
+  - **N6.** The dialog's text is held as a secret until it is serialised.
+  - **D4.** Launches that carry variables share an SSH connection only through a destination-specific
+    socket (`%C-<12 hex of the destination digest>`) in a private folder (0700, owned, not a symbolic
+    link); when the path would exceed 100 bytes they open their own connection
+    (`ControlMaster=no`, `ControlPath=none`). Windows has no connection sharing.
+- **Fixes after the independent review of revision 9** (defects D1–D9; not committed).
+  - **Pending writes have an owner** (process instance and operation; the lease exists before the
+    entry). Nobody resolves or replaces a live writer's pending entry: readers wait briefly and then
+    report `write-in-progress`; saves and claims refuse. A stopped writer's entry is resolved only
+    inside the name's stripe, after re-reading and validating it, and the stripe is held until the
+    outcome is recorded. Writers also hold their stripe through phase C; a writer whose entry has
+    gone orphans the name in the same write. Migration of claimed plain text checks ownership on
+    success and failure (D1, D8).
+  - **Rebind copies only values Still can vouch for**: each item records the source entry's write
+    identity and revision, the stored value must match both exactly (an older copy is `stale`, any
+    other is refused), and contested entries or running writes stop the rebind. Nothing unverified
+    gets a fresh identity (D2).
+  - **A legacy claim's phase C re-checks** lineage, epoch and generation, active forgets, its own
+    entry and the exact `Claiming` operation and target. Otherwise the record is left as it is and
+    the written value orphaned (D4). A forget clears a legacy record's target so its credential is
+    swept, and only a claim or migration still writing keeps a target alive (D9).
+  - **Choosing a record never moves or loses the old ones first**: both files are copied aside
+    durably (`run-env-index.replaced-*`), the successor is written, the copies are removed only if
+    nothing was written, and an unresolved write puts the original main file back. Set-aside
+    records are sources of safety state for later choices, count as evidence of earlier use, and
+    are offered as choices (D5).
+  - **Retention of credentials from replaced records (D7).** Unfinished writes from a replaced
+    record (pending, session-only, tombstoned, orphaned names) are orphaned and swept. Committed
+    credentials that only a replaced record refers to are retained: their lineage is retired, so no
+    project can use them, and the record stays a choice the next time Still asks the person to
+    choose. They are deleted only when the person chooses "Delete them" in the banner that lists
+    them; the set-aside files are then renamed `discarded-*`. A name committed in any source record
+    is never orphaned because another record lists it. The dialog text says exactly this.
+  - **Folder deletion (D3, D6)**: moving the folder and reporting it are separate. A failed move
+    cancels (nothing lost); once moved, the forget is never cancelled: the report is retried,
+    remembered by the page and made again by reconciliation, which now also runs when the attention
+    list refreshes. The attention banner offers only actions Rust accepts: Try again (not for a
+    queued operation), Cancel (only an operation's own, still `requested`), Forget variables anyway
+    (only the head first-attempt delete, after a confirmation), and the folder decisions. A
+    cancelled delete never asks about its folder.
+  - **Test harness**: Rule W refusals are reported to the test store before the refusal (they fail
+    the test unless it expects them). Each fix was checked by re-introducing the defect: every
+    re-introduced defect makes its test fail.
+  - **A moved folder's forget is never cancelled (F1).** Once the folder is recorded as trashed or
+    gone, `forget_cancel` refuses (`cancel-not-allowed`), a merge never lets a cancellation win over
+    a moved folder (the operation is kept or reopened at the current epoch), and the attention
+    banner offers neither Cancel nor the override: it says the folder was moved and forgetting
+    hasn't finished yet. Cancel still works while the outcome is unknown or the folder wasn't moved.
+    A move the page made but couldn't report counts the same on the page: no Cancel or override,
+    the "moved" wording, and the cancel action re-sends the report and never sends the cancel
+    (D-A). Rust also checks the folder afresh (never a cached result) before accepting a cancel or
+    a "not moved" report for a local delete: a conclusive absence records `gone`, so a move that
+    failed after the folder went can't be reported as "not moved" into a cancellable forget (T1).
+    A check that can't answer leaves the outcome unknown, and Cancel stays available then.
+  - **A forget a diverged copy never saw (T2, M2).** When copies merge and the copy with the
+    higher epoch (whose entries survive) lacks a forget the other copy holds (requested, isolated
+    or finished), or a chosen record lacks one another record holds, that forget is made active
+    again at the surviving record's epoch, so its isolation rotates that generation (it can never
+    count as superseded or as already isolated by the other copy). If the surviving record holds
+    entries for the project, they may be newer than the forget, so they are not deleted: the
+    project is blocked at once (no evaluation, launch or save, as for any active forget), and the
+    forget is isolated only on the person's decision ("Forget them" in the attention banner, after
+    a confirmation that says some variables may have been saved later and can't be recovered) or a
+    new forget the person requests for that project. Automatic reconciliation never isolates it,
+    and it can't be cancelled (that would make variables the forget never covered usable again).
+    "Something to protect" means the surviving record holds an entry the other copy didn't know
+    (missing there, or another write identity) or a staged rebind it doesn't share. Unseen forgets
+    are found in both directions when the copies have the same epoch and generation, since both
+    copies' entries survive then (F-2). A request the surviving record never saw whose target it
+    already settled becomes a forget of its own, so it can't be settled as covered by a forget that
+    never listed it (F-1; merges, record choice and contribution alike). With nothing to protect,
+    nothing waits for the person, and a forget already isolated is left as it is and completes on
+    its own (F-3). Only a forget the person asks for ("Remove all", "Delete project") decides a
+    waiting forget; New Project's automatic cleanup of its path joins it but never decides it, and
+    says so (F-4).
+  - **Same epoch, different generations (G-1).** A rebind changes a project's generation without
+    changing its epoch. When the record files are replaced with an older copy than the running
+    process has already seen (a rollback), the newer copy is authoritative: its generations and
+    entries are kept, and the older copy only adds safety state (a forget it holds that the newer
+    copy never saw still waits for the person). When two copies genuinely diverged that way (one
+    rebound, the other kept saving), neither set of variables is usable and neither is deleted:
+    both are held, unusable and never swept, listed in the retained-credentials banner until the
+    person chooses "Delete them" or forgets the project; the project continues in a new
+    generation, and differing destinations still require a rebind. Every live entry of either
+    copy is held, even one the other copy tombstoned: at the same epoch a tombstone comes from a
+    rebind or a cleanup, never from a forget, so a newer save of the same file is kept (K-1). A
+    held name is never tombstoned by a merge, and a rollback never applies the older copy's
+    tombstones, orphans or inherited orphans to a name the newer copy holds (K-2). Forgetting the
+    project deletes its held variables whichever way the forget is isolated (rotated, override,
+    superseded) and when it is confirmed, including an operation isolated as covered by an
+    earlier one (K-3). The banner says these sets can't be restored for use (enter them again),
+    and that "Delete them" deletes every retained set, across projects and set-aside records
+    (K-4), and that set-aside records stop being choices when they are deleted (N-3). Only the
+    person's own forget deletes held variables: forgets record whether they are explicit ("Remove
+    all", "Delete project", a request of theirs that joined, or the override), and New Project's
+    automatic cleanup or a reconciliation re-request leaves held variables stored and listed
+    (N-1). The page remembers with each of its pending forgets whether the person asked for it,
+    so when Rust no longer has the operation (its record was replaced) the re-request keeps that.
+    The page only remembers a forget once Rust has accepted it and it has moved the folder to the
+    trash, been queued, or been isolated; from then on an interrupted "Remove all" stays explicit
+    when reconciliation re-requests it. A request the page never remembered (for example one whose
+    isolation failed with an error the person was shown) is not replayed if Rust also loses it. An
+    automatic cleanup stays automatic, and a pending record without the flag is re-requested as
+    automatic (PF-1). A sweep checks just before each deletion that the name is still marked for deletion and
+    not held, and a merge drops sweep reservations for names it holds (N-2).
+  - **Residual (T-1): rollback detection.** Every write gets a sequence number higher than both
+    the highest this process has seen and the high-water evidence, and at least the current time
+    in milliseconds. That evidence is kept by the page in its local storage and passed to Rust
+    when the record is opened, so it survives restarts but not a cleared or restored webview
+    storage. *While a process is running*, files that come back with a lower sequence number than
+    it has already seen are treated as a rollback: its newer copy stays authoritative and the older
+    copy only adds safety state. *After a restart*, there is no in-memory copy: an older record is
+    only recognised as older than expected if the page's evidence survived (Still then asks the
+    person); if the evidence was lost too (restored together with the record, or cleared), the
+    older record is simply used, and anything written after it is not reachable from it. A
+    genuinely newer copy with a lower number (synced from another machine, or written after the
+    evidence was lost) is treated as a rollback by a running process: its forgets still apply,
+    but its variables become unreachable and are not listed for deletion.
+  - **Late writes (P1).** A store call that timed out, or whose process stopped, can still be
+    processed by the provider after its stripe was released. Every change now watches a name a write
+    may still be on its way to (a pending or session-only entry, a staged rebind name, a claim or
+    migration target) when it stops being live, whichever path removed it (a stopped writer's entry
+    resolved on an empty store, which also orphans the name; a forget; a rollback; an interrupted
+    claim). Merges, normalisation, successor records (a record choice, a new record) and a
+    process's contribution of its older copy also watch every such name from any source copy that
+    isn't live in the result (D-B), since those steps run before a change's own comparison. The
+    watch (`late_watch`, name → wall-clock time) is durable, merged (latest time), carried into
+    successor records, never cleared because a record stops referring to the name, and swept even
+    when no other set lists the name. A write another writer took over under the same name (a new
+    save over a stopped writer's pending or session-only entry, or a merge keeping the other copy's
+    entry) is watched too, since the old write can still land after the new one (M1). A deletion
+    settles a watched name only if it started at least 15 minutes after the watch and found the
+    name empty; until then the name stays tracked and later passes delete it again. A late value is
+    never usable, because no entry names it. The window does not prove a write can no longer
+    arrive: a write that arrives after the watch was settled (more than 15 minutes late, or after
+    the settling deletion's empty read) leaves an orphan in the OS credential store. Still never
+    uses it (no entry names it, and forgotten projects have a new generation), but other programs
+    with access to that store could read it until it is deleted by hand or overwritten. On Linux, a
+    write the Secret Service holds behind an unlock prompt can complete whenever the person
+    unlocks, so this is plausible there; no ordering between requests is assumed for any Secret
+    Service provider. Residual risk, by provider: a write that a provider
+    holds back for longer than the window, or a wall clock moved forward by more than the window,
+    isn't covered. On Linux Secret Service, D-Bus calls time out after 2 s on the client while the
+    daemon may still process the request; Still calls Windows Credential Manager and macOS
+    Keychain synchronously (no timeout wrapper), so there a late completion would need the process
+    to stop mid-call; this is from reading the code, not from a runtime test on those systems. Passes run when maintenance is
+    requested (startup, launches, saves), not on a timer, so a watched name is deleted by the next
+    such pass after the window.
+  - **Potential issues P1–P7**: late store completion after a client timeout (now watched; see
+    above); the sweep re-checks that the store isn't locked before every call (mitigated); a deleted
+    folder keeps its identity for the canonical path every caller passes (mitigated, tested);
+    "use the stored copy" adopts only the exact value shown (fixed); a hung live process can hold a
+    stripe or reservation until it exits, giving `credential-busy` or `cleanup-in-progress`
+    (accepted, bounded waits); the credential-name derivation is pinned by a test (mitigated); a
+    lineage beyond the predecessor limit fails closed as unrelated (verified).
+- **Secrets in memory** (checked against the locked `zeroize` 1.9.2 source).
+  - Variable values, ticket nonces, digests and stamps live in `SecretBytes`. On drop:
+    1. its initialised bytes are overwritten with zeroes in place, keeping the length, while the
+       allocation is still owned. `<[u8]>::zeroize` is a fill followed by an assembly optimisation
+       barrier on x86-64, AArch64 and the other listed targets, and volatile writes elsewhere;
+    2. test builds read the same bytes through a borrowed slice;
+    3. `Vec::zeroize` zeroes the spare capacity (`len..capacity`, with `write_bytes` plus the barrier),
+       zeroes the elements again, and sets the length to 0. The capacity is not shrunk;
+    4. the allocation is freed when the field is dropped.
+  - So the whole current allocation (initialised bytes and spare capacity) is zeroed before release.
+    Not covered: copies that earlier reallocations left behind before a buffer became a
+    `SecretBytes`. zeroize documents this limit itself.
+  - Still-owned intermediate copies are also zeroed or avoided:
+    - the stored-value JSON is serialised into one buffer sized for the worst case, with no
+      reallocation and no `serde_json::Value` copy;
+    - old shared settings received over IPC (`LegacyIn`) are zeroed on drop;
+    - the `.env` text is held as a secret while it is parsed;
+    - the SSH command line and Docker's `-e NAME=value` strings are built at their final size in
+      `Zeroizing` buffers, and the SSH argument list is zeroed after use.
+    - Debug assertions, exercised by tests, check that those buffers never reallocate.
+  - Tests observe the bytes through a borrowed slice inside `Drop`, before the release, never through a
+    pointer. Spare capacity can't be observed that way, so its zeroing rests on the zeroize source.
+    `Debug` output of secret-bearing types is redacted.
+  - New direct dependency: `zeroize = "1.9"`, which resolves to the already-locked 1.9.2.
+- **Dependencies.** keyring now also has its `sync-secret-service` and `crypto-rust` features (the Linux
+  Secret Service backend, with pure-Rust session encryption). `Cargo.lock` gains 54 package versions.
+  The audit (cargo-audit 0.23.0, RustSec database at `9afcb87`, 2026-12-03) found:
+  - **Compiled and linked on Linux (14):**
+    - `dbus-secret-service` 4.2.0;
+    - RustCrypto `aes` 0.8.4, `cbc` 0.1.2, `cipher` 0.4.4, `inout` 0.1.4, `block-padding` 0.3.3,
+      `hkdf` 0.12.4 and `hmac` 0.12.1;
+    - `num` 0.4.3 with `num-bigint`, `num-complex`, `num-integer`, `num-iter` and `num-rational`.
+    - All are MIT OR Apache-2.0, with no RustSec advisory.
+    - `dbus` 0.9.12 and `libdbus-sys` (system libdbus) were already linked through `tao`.
+    - Not compiled on Windows or macOS.
+  - **In `Cargo.lock` only, never compiled (40):** `zbus` 4.4.0, `secret-service` 4.0.0, `zvariant`,
+    the `async-*` crates and others. Cargo records them because keyring's `crypto-rust` feature names
+    `secret-service?/crypto-rust`, a weak dependency that isn't enabled.
+    - `cargo tree --target all` lists none of them, and the build produces no artifacts for them.
+    - Three carry "unmaintained" notices: `zbus_names` RUSTSEC-2026-0371, `zvariant` RUSTSEC-2026-0370
+      and `zvariant_derive` RUSTSEC-2026-0372. They don't affect the binary.
+  - **Unchanged from `f74ee5f`, not from Step 6:**
+    - vulnerabilities in `cookie` 0.18.2 (RUSTSEC-2026-0594) and `url` 2.5.8 (RUSTSEC-2026-0592);
+    - warnings for `chrono`, `proc-macro-error`, `glib` and the yanked `pin-project-lite`.
+  - Test-only: `dbus-secret-service` is also a Linux dev-dependency, for the real Secret Service
+    edge-case tests. It adds no package.
+- **The page** (`src/runEnv.ts`, `RunConfig.tsx`, `Ide.tsx`, `bridge.ts`, `Home.tsx`, `App.tsx`).
+  - Program arguments are kept under v2 keys, separate for local and remote projects.
+  - Run, debug and profile go through one function, `launchWithEnv`: it resolves a ticket right before
+    the launch and passes only the token (plus, for plain text, a proof read from local storage
+    immediately before the invoke). It retries once only for `ticket-missing`, `ticket-expired` or
+    `settings-changed`.
+  - The dialog shows every blocking state with its explicit ways out, and has "Remove all saved
+    variables". The browser preview keeps variables in the tab's memory only.
+
+**Tested facts**
+
+- None yet: nothing is committed and no CI run has executed these tests or the new CI steps.
+
+**Local results** (Linux development container; not CI evidence)
+
+- **`cargo test --locked`, as root, no session bus** (final run): cargo reports 203 passed, 0 failed.
+  Seven returned early and printed SKIPPED, so they are **not** counted as executed (196 executed):
+  - the five real-store tests (no store);
+  - two existing root-only checks.
+- **The same test binary, non-root (`stilluser`), no session bus:** 203 reported, 0 failed, 7 SKIPPED
+  and not counted (196 executed): the five real-store tests, plus the existing capability and setuid
+  checks.
+- **The CI credential step's Linux command** (throwaway unlocked GNOME Keyring on a private bus, no
+  display, `STILL_REQUIRE_REAL_STORE=1`): 103 passed, 0 skipped, all five required EVIDENCE lines, no
+  marker in the log. The two Secret Service edge-case tests also passed in five further fresh-keyring
+  repetitions.
+- **An existing local-history test failed intermittently**
+  (`quarantine::tests::history_keeps_ordinary_files_privately_with_meta`: `left: 1, right: 2` at its
+  version count). This is a **pre-existing production bug, not caused by Step 6**:
+  - `history.rs` names each version `"{now_ms()}.txt"`, and `quarantine::write_private` opens it with
+    create-and-truncate, so a second save to the same history folder in the same millisecond
+    overwrites the first version;
+  - the test saves two paths that share a folder (`src/app.py` and `src~app.py`) back to back;
+  - run alone 400 times, it failed 33 times, always with that signature;
+  - a temporary experiment (removed afterwards) saved one path twice back to back: 251 of 300 lost
+    the first version, while both saves reported a kept copy;
+  - the history code is byte-identical to `f74ee5f`.
+  - It is not fixed here; a separate change is proposed.
+- **What the run-variable tests cover:**
+  - naming;
+  - L1 and lost responses;
+  - session-only values and session-ended;
+  - compare-and-swap;
+  - stale and unreadable entries;
+  - ambiguous replacement;
+  - forget phases, joins, cancel and crash recovery;
+  - destination change and rebind;
+  - the index: fault injection at every write step, recovery from each file state including a newer
+    backup and same-sequence disagreement, regression, loss, the lock, 40 concurrent changes;
+  - merge rules;
+  - old-settings registration races, claims, deletes, cancel, plain-text claims and migration,
+    conflicts;
+  - tickets: binding, freshness, expiry, 8-thread single use, eviction, release;
+  - permits refused after R-1 across simulated processes (deterministic interleavings and a threaded
+    race);
+  - zeroing observed for every secret label;
+  - Docker identity with a stub `docker` (context, `DOCKER_HOST`, engine id, endpoint edits, full id);
+  - shared tag vectors;
+  - positive static checks of all six launch commands and every spawn path.
+- **`npm run test:run-env`:** 16/16. `npm run build` passes. `test:agent` 35/35, `test:sensitive` 79/79.
+- **Desktop app (`simstep6v2`), real app under tauri-driver:**
+  - **Throwaway unlocked GNOME Keyring: 28/28.** Local run, run after restart, debug and profile;
+    old-settings claim with W1; dev container; SSH run and SSH debug (destination pinned); local/remote
+    separation at the same path; project deletion removing exactly its credential.
+  - **No credential store: 15/15.** Session-only with warning; session-ended after restart; plain-text
+    claim with explicit consent and proof; changed old value blocked.
+  - The child program prints a hash of what it received, never the value.
+  - No marker appears in the tauri-driver logs, the index files, or any file of the app data folder
+    outside WebKit's local storage database.
+- **Bugs found and fixed by these tests during the implementation:**
+  - a refused claim's rollback was lost inside a failing transaction;
+  - a never-written credential name blocked its file;
+  - unparseable stored values could be overwritten without confirmation;
+  - a resolution that began before a forget's R-1 could take its stamp after it (now gated again under
+    the lock, and permits refuse whenever a forget is active);
+  - registration was discarded when the evaluation that saw the data was blocked;
+  - `ssh -G` got malformed arguments.
+- **Full desktop regression** (29 existing sims plus the end-to-end test, against the Step 6 binary):
+  - The end-to-end test passed 45/45, and 25 of the 29 sims passed in full.
+  - `simfourth` passed 30/30 this time, including the database-login check that failed in earlier
+    runs.
+  - Known environmental failures:
+    - `simtwostep` 1/3: a PAM module is missing in this container;
+    - `simstep1` 4/7: the existing kernel-keyring first-save failure for AI keys, which Step 6 doesn't
+      change.
+  - Two sims failed once and passed on rerun:
+    - `simround`: 8/10 when it aborted at its local-history step; 24/24 in each of two reruns.
+    - `simstep4b`: aborted after 4 of 17 checks when the WebDriver session ended without a reply;
+      17/17 in each of two reruns.
+- **Investigation of the `simround` and `simstep4b` failures:**
+  - **Six clean repetitions of each:**
+    - `simround` failed in runs 1 and 2 (5/7 at "ruff warns…", then 2/4 at "a new test file…",
+      both with `missing .cm-content`) and passed 24/24 in runs 3–6;
+    - `simstep4b` failed in run 1 (14/16 at "C: restored as an ordinary tab", the editor element was
+      null) and passed 17/17 in runs 2–6.
+  - **Cause, confirmed:** the sims load the page from the Vite dev server, which watches the whole
+    worktree and reloads the page on any file change.
+    - Vite's log shows reloads exactly inside the failing runs, from files being formatted and edited
+      at the time: 16:56:53–16:57:05 for `simround` run 1, 16:58:41 at the end of `simstep4b` run 1,
+      and 16:58:56–16:59:05 for `simround` run 2. There were none during the passing runs.
+  - **Controls:**
+    - three runs of each under pure CPU load (one busy loop per core) all passed, so load alone isn't
+      the cause;
+    - three runs of each while a loop touched `main.rs` and rebuilt all failed;
+    - a single `touch` of `SECURITY-REMEDIATION.md` 25 s into a run, with nothing else running,
+      failed both: `simround` 6/8 and `simstep4b` 15/17, with Vite logging a page reload at that
+      second.
+  - **Classification:** a test-harness artefact (dev server plus concurrent edits). A packaged app
+    has no dev server.
+  - **The original regression failures:** that run's Vite log was lost when the container restarted.
+    The `SECURITY-REMEDIATION.md` edits made during it make the same cause likely for `simround`, but
+    **not confirmed**. `simstep4b`'s "Session terminated without a reply" (the WebDriver session
+    dying) isn't explained by a page reload and stays **unexplained**.
+
+**Validation pass** (Linux development container; not CI evidence)
+
+- **Real Linux Secret Service** (throwaway GNOME Keyring on a private bus, no display, so no prompt
+  can appear):
+  - **Two matching items:** a second item with identical attributes was created in the session
+    collection, so it was a real duplicate.
+    - Reads gave `unreadable` (ambiguous), with no ticket.
+    - Replacing without the confirmation token, or with a wrong token, was refused and both items
+      were kept.
+    - With the token, every match was deleted, the deletion was checked, and exactly one item with
+      the new value remained.
+    - `delete_all` then removed a fresh duplicate pair completely.
+  - **Locked collection:** the login collection was locked through the Secret Service API.
+    - Reads gave `unavailable`, never empty.
+    - Evaluation was blocked, with no ticket and no fallback to anything older.
+    - A save became session-only and didn't unlock the collection.
+    - After the collection was unlocked again (by replacing the daemon with `--unlock`), the stored
+      value was byte-identical to the one before.
+  - Both tests passed and printed EVIDENCE. CI now requires both on Linux.
+- **Two real Still processes** (two still-ide processes sharing HOME, profile, index and keyring,
+  driven by two tauri-driver instances): 16 checks passed (`sims6x`).
+  - B resolved A's saved variables.
+  - After B's R-1, A was refused for each of these:
+    - redeeming a ticket it resolved before R-1 (`forget-pending`);
+    - resolving again;
+    - starting a run from the Run button.
+  - A child that A started before R-1 kept running with its variable (150 of 150 heartbeats). This is
+    the documented limitation.
+  - With R-1 committed while javac (Java's first spawn, through the permit) was running, javac
+    finished (`bin/Slow.class` was written). Java's second spawn was then refused: `$ java -cp bin Slow`
+    was followed by "Not started: RUNENV:forget-pending", and no run line appeared.
+  - An earlier attempt in which R-1 landed before javac started showed the first spawn refused the
+    same way.
+  - After B cancelled, A ran normally again.
+- **Final desktop runs on the final binary:** `simstep6v2` 28/28 with a throwaway keyring and 15/15
+  with no store; `sims6x` 25/25.
+  - The first final keyring run gave 27/29: its dev-container check failed because the Docker daemon
+    wasn't running after a container restart (`docker info` couldn't reach the socket).
+  - With dockerd started, the rerun passed 28/28, including the dev-container run.
+- **SSH destination change in the desktop app:** 9 checks passed (`sims6x`).
+  - A ticket was resolved for `stilluser@127.0.0.1`. `~/.ssh/config` was then changed to send that
+    host to `127.0.0.2`, and `ssh_run` was called with the ticket from the page.
+    - It was refused (destination check at redemption), and nothing ran.
+  - The Run button then stopped with "now connects to …".
+  - The dialog showed old and new destinations with the three choices. "Use them for the new
+    destination" (confirmed) rebound the variables, after which the run on 127.0.0.2 received them
+    and resolution was clean.
+  - The change between resolution and launch was made by calling the commands from the page, not by
+    pausing the Run button between its two calls.
+
+**What could only be compiled, or wasn't run**
+
+- **Windows:** `cargo check --target x86_64-pc-windows-gnu --all-targets` and `--tests` compile. No
+  Windows test ran (including the Credential Manager oversize test): no Windows runner was available
+  without pushing, and pushing wasn't allowed. **Unverified.**
+- **macOS:** not compiled here (the `objc2-exception-helper` build script needs Apple's toolchain).
+  Nothing ran. **Unverified.**
+- **Secret Service prompts on a real desktop:** keyring connects with no prompt timeout. Where a
+  prompter can appear (a locked collection on a desktop session), a store call waits until the person
+  answers. Only the headless case, where the prompter can't start and the call fails at once, was
+  tested.
+
+**Assumptions**
+
+- Still's own page code reads local storage fresh when it computes the plain-text proof at launch.
+  This is enforced by a static check, not by Rust, which can't read local storage.
+- Still has one window (a static test fails if that changes). Separate Still processes are isolated by
+  their own memory and coordinate only through the index files and the lock.
+
+**Known limitations**
+
+- **Copies Still can't zero:**
+  - copies left by reallocations before a buffer became a `SecretBytes` (zeroize's own caveat);
+  - the process builder's environment block, and `Command`'s own copies of arguments;
+  - the SSH command line (`export NAME='value'` in the local `ssh` process's arguments and on the
+    remote shell's command line);
+  - `docker exec -e NAME=value` in Docker's arguments (visible to other users through process
+    listings);
+  - the child process's memory;
+  - keyring, D-Bus and OS credential-store internals;
+  - Tauri IPC and serde buffers;
+  - JavaScript strings (the dialog's text, the old settings);
+  - WebKit's SQLite (or WebView2's LevelDB) remnants of deleted local-storage values;
+  - crash dumps.
+- **Another process's memory:** R-1 zeroes only the forgetting process's own tickets. Other processes'
+  tickets and permits become unusable at once (through the shared index) but stay in their memory until
+  expiry (tickets about 20 s; permits until refused, expired, stopped or finished) or until the process
+  exits. A process that aborts doesn't zero its memory.
+- **Gaps of milliseconds remain** between the final checks and SSH's own lookup (DNS and IP redirection
+  are left to host-key checking), and between the Docker pin check and `docker exec`. A process started
+  before R-1 keeps running.
+- **Index loss:** after the index is lost (both files) or a new record is started, earlier credentials
+  are unreachable, not absent. Still can't list, use or delete them. If app data and local storage are
+  both cleared, Still can't tell this apart from a fresh install. A rollback of the index files and the
+  page's storage together isn't detected.
+- **The advisory lock** binds only current Still instances; network file systems may not honour it.
+- **Old shared settings** can still be claimed for the wrong project if the person confirms W1 for it.
+- **Podman and other engines** that don't report a Docker engine id are blocked (`container-unknown`).
+- **`ssh -G`** runs the person's `Match exec` commands; that output format is required, otherwise the
+  result is `destination-unknown`.
+- **Out of scope:** the test runner gets only the project's `.env` file, never run variables. Other
+  per-root page keys (breakpoints, sessions) are still shared between local and remote projects at the
+  same path. AI keys and database passwords on Linux stay on the kernel keyring, with its first-save
+  failure.
+- **The `simfourth` database-login failure** was seen during the first implementation's regression and
+  also happened on pristine `f74ee5f`. It didn't happen in the final regression. Its cause is unknown;
+  it looks intermittent.

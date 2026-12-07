@@ -7,6 +7,7 @@ import orbitTest from '../src-tauri/sample/test_orbit.py?raw'
 import requirements from '../src-tauri/sample/requirements.txt?raw'
 import gitignore from '../src-tauri/sample/gitignore.txt?raw'
 import { sensitiveHint } from './sensitive'
+import { argsKey, forgetProject as forgetRunEnv, legacyKey } from './runEnv'
 
 export interface Workspace { root: string; name: string; sample?: boolean; remote?: string; hostName?: string; /** A single file opened on its own (relative to root). */ file?: string }
 export interface Entry { name: string; path: string; directory: boolean }
@@ -86,16 +87,29 @@ export const launcher = {
 }
 export const demo: Workspace = { root: 'orbit-lab', name: 'Orbit Lab', sample: true }
 
-/** Forgets what Still remembered for a project folder (breakpoints, watches, run settings, open
- *  files, canvas layout), so a new project created in the same place starts clean. */
-export async function forgetProject(root: string): Promise<void> {
-  const prefixes = ['still.breakpoints.', 'still.breakpointOptions.', 'still.watches.', 'still.runconfig.', 'still.session.', 'still.canvas.', 'still.container.use.', 'still.container.seen.', 'still.db.']
+/** Forgets what Still remembered for a project folder on this computer (breakpoints, watches, run
+ *  settings, its run variables in the credential store, open files, canvas layout), so a new project
+ *  created in the same place starts clean. The run variables go through Rust's forget handshake:
+ *  Rust records the request first (from then on no launch of this project can start, in any Still
+ *  window), then `between` runs (moving the folder to the trash; if it fails the request is
+ *  cancelled and nothing is lost), then the project is isolated and cleaned up. Throws when that
+ *  can't be completed. Returns a message for deletions the credential store still owes.
+ *  `deleteLegacy`: the person also chose to delete the folder's old shared settings (W2). */
+export async function forgetProject(root: string, options: { kind?: 'delete' | 'remove'; between?: () => Promise<void>; deleteLegacy?: boolean; retry?: boolean; explicit?: boolean } = {}): Promise<string | null> {
+  let warning: string | null = null
+  if (desktop) warning = await forgetRunEnv(invoke, localStorage, { root }, options.kind ?? 'remove', options.between, options.deleteLegacy ?? false, options.retry ?? false, root, options.explicit ?? true)
+  else {
+    if (options.between) await options.between()
+    try { localStorage.removeItem(argsKey({ root })); if (options.deleteLegacy) localStorage.removeItem(legacyKey(root)) } catch { /* storage unavailable */ }
+  }
+  const prefixes = ['still.breakpoints.', 'still.breakpointOptions.', 'still.watches.', 'still.session.', 'still.canvas.', 'still.container.use.', 'still.container.seen.', 'still.db.']
   try {
     for (const prefix of prefixes) localStorage.removeItem(prefix + root)
     for (const key of Object.keys(localStorage)) if (key.startsWith('still.db.sql.' + root + '.')) localStorage.removeItem(key)
   } catch { /* storage unavailable */ }
   // Unsaved edits kept for an old project in the same place mustn't come back into the new one.
   await backups.forget('|' + root).catch(() => {})
+  return warning
 }
 const demoContents: Record<string, string> = {
   'src/app.py': appSource, 'src/Main.java': javaSource, 'tests/test_orbit.py': orbitTest,

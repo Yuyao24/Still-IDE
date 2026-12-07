@@ -232,15 +232,30 @@ pub fn debug_start(
     watches: Vec<String>,
     stop_on_entry: bool,
     args: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
     pause_on: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
     let file = resolve(&cwd, &path)?;
     relative(&path)?;
     let args = parse_args(args)?;
-    let vars = crate::process::project_env(&cwd, dotenv.unwrap_or(true), env.as_deref());
+    let debugger = crate::run_env::launch::debugger_for(&path)
+        .ok_or("The debugger works with Python and Java files.")?;
+    let target = crate::run_env::FileRef {
+        root: root_path.clone(),
+        host_id: None,
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Debug(debugger),
+        "local",
+    )?;
+    let env_dir = cwd.clone();
     let pause_on = pause_on.unwrap_or_else(|| "uncaught".into());
     if path.ends_with(".java") {
         let (sender, commands) = mpsc::channel();
@@ -255,7 +270,7 @@ pub fn debug_start(
         let sessions = app.state::<Debuggers>().inner().clone();
         let session_id = id.clone();
         return jobs.start(app, id, true, move |job| {
-            job.use_env(vars);
+            job.use_permit(permit, Some(env_dir));
             let result = crate::jdebug::run(job, events, session_id.clone(), &cwd, &file, &path, setup, &args, commands);
             if let Ok(mut map) = sessions.0.lock() { map.remove(&session_id); }
             result
@@ -304,7 +319,7 @@ pub fn debug_start(
     });
     let root_for_driver = cwd.clone();
     jobs.start(app, id, true, move |job| {
-        job.use_env(vars);
+        job.use_permit(permit, Some(env_dir));
         let (program, _, _) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
         let mut cmd = command(program, &cwd);
         cmd.env("PYTHONIOENCODING", "utf-8")
@@ -314,7 +329,7 @@ pub fn debug_start(
             .arg(&file)
             .args(&args);
         job.emit("command", format!("$ debug {path}\n"));
-        let (code, _) = job.run(&mut cmd, false)?;
+        let (code, _) = job.run_last(&mut cmd, false)?;
         Ok((code, Vec::new()))
     })
 }

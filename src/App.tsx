@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -11,6 +11,7 @@ import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
 import { findTheme } from './themes'
+import { AttentionPoller, DECISION_CONFIRM, attentionActions, attentionMessage, makeReconciler, runAttentionAction, type AttentionAction, candidateLabel, chooseIndex, discardRetained, indexMessage, openIndex, reconcile, retainedMessage, type Candidate, type IndexState, type OpStatus } from './runEnv'
 import { Icon, IconButton } from './ui'
 
 // Settings load the first time they're opened.
@@ -19,6 +20,10 @@ const SettingsView = lazy(() => import('./SettingsView'))
 type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions }
 
 const darkQuery = () => matchMedia('(prefers-color-scheme: dark)')
+
+const ACTION_LABELS: Record<AttentionAction, string> = {
+  retry: 'Try again', cancel: 'Cancel', override: 'Forget variables anyway', 'keep-folder': 'Keep the folder', 'stop-checking': 'Stop checking',
+}
 
 export default function App() {
   const [settings, setSettings] = useState<Settings>(cachedSettings)
@@ -159,6 +164,57 @@ export default function App() {
 
   const notify = useCallback((message: unknown) => setToast(message instanceof Error ? message.message : String(message)), [])
 
+  // Run variables: open Rust's record with the page's evidence of earlier use, then finish every
+  // forget operation the record or the page knows about. A lost, damaged or older record blocks
+  // launches until the person chooses (Rust enforces it; this shows why and asks).
+  const [indexState, setIndexState] = useState<IndexState | null>(null)
+  const [indexNotice, setIndexNotice] = useState<string | null>(null)
+  const [attention, setAttention] = useState<OpStatus[]>([])
+  const poller = useRef<AttentionPoller | null>(null)
+  const afterOpen = async (state: IndexState) => {
+    setIndexState(state)
+    if (state.notice) setIndexNotice(state.notice)
+    if (state.status === 'ok') for (const note of await reconcile(invoke, localStorage)) notify(note)
+  }
+  useEffect(() => {
+    if (!isTauri()) return
+    void (async () => {
+      try { await afterOpen(await openIndex(invoke, localStorage)) } catch { /* shown when a launch is refused */ }
+    })()
+    const finish = makeReconciler(invoke, localStorage, notes => notes.forEach(note => notify(note)))
+    const watcher = new AttentionPoller(invoke, localStorage, items => {
+      setAttention(items)
+      // Reconcile on refresh, not only at start-up: an operation that can make progress does.
+      if (items.some(item => item.attention.includes('variables'))) void finish()
+    })
+    poller.current = watcher
+    watcher.start()
+    let unlisten: (() => void) | null = null
+    void listen('run-env-forget-changed', () => watcher.refresh()).then(stop => { unlisten = stop })
+    return () => { watcher.stop(); unlisten?.() }
+  }, [])
+  const choose = async (choice: 'new' | 'use' | 'retry', target?: Candidate) => {
+    if (!indexState) return
+    try {
+      const outcome = await chooseIndex(invoke, localStorage, indexState, choice, target)
+      // A record that changed after the person looked: nothing was written; show the new state.
+      if (!outcome.applied) notify('Still’s record of saved run variables changed meanwhile. Check the message again.')
+      await afterOpen(outcome.state)
+    } catch (error) { notify(error) }
+  }
+  const [retainedLater, setRetainedLater] = useState(false)
+  const discard = async () => {
+    if (!confirm('Delete the saved run variables kept for set-aside records? Those records can no longer be chosen afterwards. This can’t be undone.')) return
+    try { setIndexState(await discardRetained(invoke, localStorage)) } catch (error) { notify(error) }
+  }
+  const act = async (item: OpStatus, action: AttentionAction) => {
+    if (action === 'override' && item.variables.decision && !confirm(DECISION_CONFIRM(item.root))) return
+    if (action === 'override' && !item.variables.decision && !confirm(`Forget the saved run variables for ${item.root} anyway? Still can’t confirm the folder was moved to the trash; the variables are deleted from the system credential store either way, and a project created at this path later starts without them.`)) return
+    if (action === 'cancel' && !confirm(`Cancel forgetting the saved run variables for ${item.root}? The project keeps them.`)) return
+    try { const note = await runAttentionAction(invoke, localStorage, item, action); if (note) notify(note) } catch (error) { notify(error) }
+    poller.current?.refresh()
+  }
+
   const toggleTheme = useCallback(() => {
     const target = theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme
     const fallback = theme.kind === 'dark' ? 'still-light' : 'still-dark'
@@ -190,6 +246,26 @@ export default function App() {
       : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
           onHome={() => setView({ kind: 'home' })} onSwitch={workspace => setView({ kind: 'workspace', workspace })}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
+    {indexState && indexState.status !== 'ok' && <div className="update-bar run-env-index" role="alertdialog">
+      <span>{indexMessage(indexState.status)}</span>
+      <button className="text-btn" onClick={() => { void choose('retry') }}>Retry</button>
+      {(indexState.status === 'index-regressed' || indexState.status === 'index-lineage-conflict') && indexState.candidates.map(candidate =>
+        <button key={candidate.where + candidate.sum} className="text-btn" onClick={() => { if (confirm(candidateLabel(candidate) + '? The other records are set aside and never used on their own.')) void choose('use', candidate) }}>
+          {candidateLabel(candidate)}
+        </button>)}
+      <button className="text-btn primary" onClick={() => { if (confirm(indexState.status === 'index-lost' ? 'Continue without the saved variables?' : 'Start a new record of saved run variables?')) void choose('new') }}>{indexState.status === 'index-lost' ? 'Continue without saved variables' : 'Start a new record'}</button>
+    </div>}
+    {indexState && indexState.status === 'ok' && (indexState.retained ?? 0) > 0 && !retainedLater && <div className="update-bar run-env-retained" role="status">
+      <span>{retainedMessage(indexState.retained ?? 0)}</span>
+      <button className="text-btn" onClick={() => { void discard() }}>Delete them</button>
+      <button className="text-btn" onClick={() => setRetainedLater(true)}>Later</button>
+    </div>}
+    {attention.slice(0, 3).map(item => <div key={item.op} className="update-bar run-env-attention" role="status">
+      <span>{attentionMessage(item, localStorage)}</span>
+      {attentionActions(item, localStorage).map(action => <button key={action} className="text-btn" onClick={() => { void act(item, action) }}>{action === 'override' && item.variables.decision ? 'Forget them' : ACTION_LABELS[action]}</button>)}
+      <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
+    </div>)}
+    {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
     {settingsSection && <Suspense fallback={null}><SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} /></Suspense>}
     {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
       onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}

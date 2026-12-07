@@ -408,6 +408,270 @@ fn control_dir(app: &AppHandle) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The effective destination for a saved or configured host: `ssh -G` with the same options a
+/// launch uses (it applies the SSH configuration without connecting).
+pub fn effective_destination(
+    app: &AppHandle,
+    host_id: &str,
+) -> std::result::Result<crate::run_env::dest::Destination, crate::run_env::Block> {
+    use crate::run_env::Block;
+    let store = app.state::<Store>();
+    let host = find_host(&store, host_id).map_err(|_| Block::new("destination-unknown"))?;
+    let all = base_args(app, &host, true).map_err(|_| Block::new("destination-unknown"))?;
+    let args = without_control_options(&all);
+    let mut cmd = command(program(), &std::env::temp_dir());
+    cmd.arg("-G").args(&args).arg("--").arg(destination(&host));
+    let output = cmd
+        .output()
+        .map_err(|_| Block::new("destination-unknown"))?;
+    if !output.status.success() {
+        return Err(Block::new("destination-unknown"));
+    }
+    crate::run_env::dest::parse_ssh_g(&String::from_utf8_lossy(&output.stdout))
+        .ok_or(Block::new("destination-unknown"))
+}
+
+/// SSH options minus the connection-sharing ones (`-o ControlMaster=…` and friends), each removed
+/// together with its `-o`; they don't affect where a connection goes.
+fn without_control_options(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let control = |value: &str| {
+            value.starts_with("ControlMaster")
+                || value.starts_with("ControlPath")
+                || value.starts_with("ControlPersist")
+        };
+        if args[index] == "-o" && args.get(index + 1).is_some_and(|value| control(value)) {
+            index += 2;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod permit_control_tests {
+    use super::permit_control_options;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef";
+
+    #[cfg(unix)]
+    fn private(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("s{}{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    fn own() -> Vec<String> {
+        ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permit_launch_shares_only_a_destination_specific_socket() {
+        let dir = private("d4a");
+        let options = permit_control_options(Some(&dir), DIGEST);
+        assert_eq!(options[1], "ControlMaster=auto");
+        assert_eq!(options[3], format!("ControlPath={}/%C-0123456789ab", dir.display()));
+        assert_eq!(options[5], "ControlPersist=300");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_too_long_for_a_socket_opens_its_own_connection() {
+        let base = private("d4b");
+        let long = base.join("x".repeat(60));
+        std::fs::create_dir_all(&long).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(long.to_string_lossy().len() + 54 > 100);
+        assert_eq!(permit_control_options(Some(&long), DIGEST), own());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_not_private_opens_its_own_connection() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private("d4c");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(permit_control_options(Some(&dir), DIGEST), own(), "group/other access");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.with_extension("lnk");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(permit_control_options(Some(&link), DIGEST), own(), "a symbolic link");
+        assert_eq!(permit_control_options(None, DIGEST), own(), "no folder");
+        assert_eq!(permit_control_options(Some(&dir), "zz"), own(), "a malformed digest");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_connection_sharing() {
+        assert!(permit_control_options(None, DIGEST).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    #[test]
+    fn control_options_are_removed_with_their_flag() {
+        let args: Vec<String> = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPath=/x/%C",
+            "-o",
+            "ControlPersist=300",
+            "-o",
+            "ServerAliveInterval=15",
+            "-p",
+            "22",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(
+            super::without_control_options(&args),
+            vec!["-o", "ServerAliveInterval=15", "-p", "22"]
+        );
+    }
+
+    /// The prefix is built in one zeroed buffer without reallocating (a debug assertion checks the
+    /// capacity), and quotes exactly like `quote`.
+    #[test]
+    fn env_prefix_quotes_like_quote_and_fits_its_buffer() {
+        let text =
+            "A=1\nexport B = 'two words'\n# comment\nC=\"x\"\nbad-name=1\n1X=2\nD=it's\nE=''''\nF=";
+        let expected = format!(
+            "export A={} B={} C={} D={} E={} F={}; ",
+            super::quote("1"),
+            super::quote("two words"),
+            super::quote("x"),
+            super::quote("it's"),
+            super::quote("''"),
+            super::quote("")
+        );
+        assert_eq!(super::env_prefix(Some(text), false).as_str(), expected);
+        assert!(super::env_prefix(Some(text), true).starts_with("if [ -f .env ]"));
+        assert_eq!(super::env_prefix(None, false).as_str(), "");
+        // Worst cases for the buffer size: many tiny lines, and values made only of quotes.
+        for text in [
+            "A=\n".repeat(200),
+            format!("A={}", "'".repeat(500)),
+            "A=''\n".repeat(100),
+            "X=\nY='\n".repeat(50),
+            "A".repeat(10) + "=" + &"'".repeat(3),
+        ] {
+            let _ = super::env_prefix(Some(&text), true);
+        }
+        assert_eq!(super::joined(&["a", "bc", "", "d"]).as_str(), "abcd");
+    }
+}
+
+/// The pinned destination for a launch: recomputed now, and refused unless it is exactly the one
+/// the launch's ticket was resolved and redeemed for.
+fn pinned(app: &AppHandle, host_id: &str, permit_destination: &str) -> Result<Vec<String>> {
+    let destination = effective_destination(app, host_id)
+        .map_err(|block| format!("Not started: RUNENV:{}", block.code))?;
+    if destination.digest() != permit_destination {
+        return Err("Not started: RUNENV:destination-changed".into());
+    }
+    let mut options = destination.pin_options();
+    options.extend(permit_control_options(control_dir(app).as_deref(), &destination.digest()));
+    Ok(options)
+}
+
+/// D4: connection sharing for a launch that carries variables. The socket is specific to the
+/// pinned destination (`%C-<first 12 of its digest>`), so a master opened for another destination
+/// that maps to the same `%C` is never reused. When the expanded path would be too long for a Unix
+/// socket (over 100 bytes; `%C` expands to 40 characters), or the folder isn't private (mode 0700,
+/// owned by this user, not a symbolic link), the launch opens its own connection instead
+/// (`ControlMaster=no`, `ControlPath=none`). Windows has no connection sharing.
+pub(crate) fn permit_control_options(dir: Option<&std::path::Path>, destination_digest: &str) -> Vec<String> {
+    let own = || {
+        vec![
+            "-o".to_string(),
+            "ControlMaster=no".to_string(),
+            "-o".to_string(),
+            "ControlPath=none".to_string(),
+        ]
+    };
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let Some(dir) = dir else {
+        return own();
+    };
+    if !private_dir(dir) {
+        return own();
+    }
+    let short: String = destination_digest.chars().take(12).collect();
+    if short.len() != 12 || !short.chars().all(|c| c.is_ascii_hexdigit()) {
+        return own();
+    }
+    let dir_text = dir.to_string_lossy();
+    // "<dir>/" + 40 (%C) + "-" + 12
+    if dir_text.len() + 1 + 40 + 1 + 12 > 100 || dir_text.contains('%') {
+        return own();
+    }
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={dir_text}/%C-{short}"),
+        "-o".into(),
+        "ControlPersist=300".into(),
+    ]
+}
+
+#[cfg(unix)]
+fn private_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            meta.file_type().is_dir()
+                && meta.permissions().mode() & 0o777 == 0o700
+                && meta.uid() == current_uid()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn private_dir(_dir: &std::path::Path) -> bool {
+    false
+}
+
+/// This process's user id, from a file it just created (no libc call needed).
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let probe = std::env::temp_dir().join(format!("still-uid-{}", std::process::id()));
+        let uid = std::fs::File::create(&probe)
+            .and_then(|file| file.metadata())
+            .map(|meta| meta.uid())
+            .unwrap_or(u32::MAX);
+        let _ = std::fs::remove_file(&probe);
+        uid
+    })
+}
+
 fn base_args(app: &AppHandle, host: &SshHost, batch: bool) -> Result<Vec<String>> {
     validate(host)?;
     let mut args = Vec::new();
@@ -1188,13 +1452,26 @@ pub fn ssh_run(
     root: String,
     path: String,
     args: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
 ) -> Result<()> {
     let host = find_host(&store, &host_id)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
-    let prefix = env_prefix(env.as_deref(), dotenv.unwrap_or(false));
+    let target = crate::run_env::FileRef {
+        root: root.clone(),
+        host_id: Some(host_id.clone()),
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Run,
+        "ssh",
+    )?;
+    let pins = pinned(&app, &host_id, permit.target_digest())?;
     let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
     let runner = match extension.as_str() {
         "py" => "python3 -u",
@@ -1205,19 +1482,36 @@ pub fn ssh_run(
         "rb" => "ruby",
         _ => return Err("Remote run supports Python, JavaScript, shell, Java, Go, and Ruby files.".into()),
     };
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
-    ssh_args.push(format!("cd -- {} && {prefix}{runner} {}{quoted_args}", quote(&root), quote(&full)));
     let label = format!("$ ssh {} {runner} {path}{}\n", host.name, quoted_args);
     let prompts_app = app.clone();
     jobs.start(app, id, true, move |job| {
+        job.use_permit(permit, None);
         job.emit("command", label);
+        // The variables go on the remote command line (documented); the permit checks the spawn.
+        let prefix = job
+            .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+            .unwrap_or_default();
         let mut cmd = command(program(), &std::env::temp_dir());
-        cmd.args(&ssh_args);
+        let remote = joined(&[
+            "cd -- ",
+            &quote(&root),
+            " && ",
+            &prefix,
+            runner,
+            " ",
+            &quote(&full),
+            &quoted_args,
+        ]);
+        drop(prefix);
+        cmd.args(&ssh_args).arg(remote.as_str());
+        drop(remote);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let (code, _) = job.run(&mut cmd, false)?;
+        let (code, _) = job.run_last(&mut cmd, false)?;
         Ok((code, Vec::new()))
     })
 }
@@ -1315,17 +1609,29 @@ pub fn ssh_debug_start(
     stop_on_entry: bool,
     args: Option<String>,
     pause_on: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
 ) -> Result<()> {
     use base64::Engine;
-    if !path.ends_with(".py") && !path.ends_with(".java") {
-        return Err("Debugging on a server works with Python and Java files.".into());
-    }
+    let debugger = crate::run_env::launch::debugger_for(&path)
+        .ok_or("Debugging on a server works with Python and Java files.")?;
     let host = find_host(&store, &host_id)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
-    let prefix = env_prefix(env.as_deref(), dotenv.unwrap_or(false));
+    let target = crate::run_env::FileRef {
+        root: root.clone(),
+        host_id: Some(host_id.clone()),
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Debug(debugger),
+        "ssh",
+    )?;
+    let pins = pinned(&app, &host_id, permit.target_digest())?;
     if path.ends_with(".java") {
         let setup = serde_json::json!({ "breakpoints": breakpoints, "watches": watches, "stopOnEntry": stop_on_entry, "pauseOn": pause_on.unwrap_or_else(|| "uncaught".into()) });
         let (sender, commands) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -1333,22 +1639,37 @@ pub fn ssh_debug_start(
         let events = app.clone();
         let session_id = id.clone();
         return jobs.start(app, id, true, move |job| {
-            let result = java_debug(job, &events, &host, &root, &path, &args, &prefix, setup, commands, session_id.clone());
-            if let Ok(mut map) = events.state::<crate::debug::Debuggers>().0.lock() { map.remove(&session_id); }
+            job.use_permit(permit, None);
+            let result = java_debug(
+                job,
+                &events,
+                &host,
+                &root,
+                &path,
+                &args,
+                &pins,
+                setup,
+                commands,
+                session_id.clone(),
+            );
+            if let Ok(mut map) = events.state::<crate::debug::Debuggers>().0.lock() {
+                map.remove(&session_id);
+            }
             result
         });
     }
     let driver = base64::engine::general_purpose::STANDARD.encode(crate::debug::DRIVER);
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
-    ssh_args.push(format!(
-        "cd -- {root} && {prefix}STILL_DEBUG_STDIO=1 STILL_DEBUG_ROOT={root} PYTHONIOENCODING=utf-8 python3 -u -c {code} {file}{quoted_args}",
+    let remote_tail = format!(
+        "STILL_DEBUG_STDIO=1 STILL_DEBUG_ROOT={root} PYTHONIOENCODING=utf-8 python3 -u -c {code} {file}{quoted_args}",
         root = quote(&root),
         code = quote(&format!("import base64;exec(compile(base64.b64decode('{driver}'),'<still-debug>','exec'))")),
         file = quote(&full),
-    ));
+    );
     let setup = serde_json::json!({ "breakpoints": breakpoints, "watches": watches, "stopOnEntry": stop_on_entry, "pauseOn": pause_on.unwrap_or_else(|| "uncaught".into()) });
     let (sender, commands) = std::sync::mpsc::channel::<serde_json::Value>();
     app.state::<crate::debug::Debuggers>().0.lock().map_err(err)?.insert(id.clone(), sender);
@@ -1357,11 +1678,21 @@ pub fn ssh_debug_start(
     let prompts_app = app.clone();
     let session_id = id.clone();
     jobs.start(app, id, true, move |job| {
+        job.use_permit(permit, None);
         job.emit("command", label);
+        let prefix = job
+            .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+            .unwrap_or_default();
         let mut cmd = command(program(), &std::env::temp_dir());
-        cmd.args(&ssh_args);
+        let remote = joined(&["cd -- ", &quote(&root), " && ", &prefix, &remote_tail]);
+        drop(prefix);
+        cmd.args(&ssh_args).arg(remote.as_str());
+        drop(remote);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = job.spawn_child(&mut cmd, true)?;
         let slot = job.input_slot();
         if let Ok(mut input) = slot.lock() { *input = child.stdin.take(); }
         let send = |slot: &crate::process::Input, line: String| {
@@ -1420,27 +1751,84 @@ pub fn ssh_debug_start(
 
 /// Shell lines that set a run's environment on the server: the project's .env file (optional) and
 /// the run configuration's NAME=value lines.
-fn env_prefix(env: Option<&str>, dotenv: bool) -> String {
-    let mut prefix = String::new();
-    if dotenv { prefix.push_str("if [ -f .env ]; then set -a; . ./.env; set +a; fi; "); }
-    let pairs: Vec<String> = env.unwrap_or("").lines().filter_map(|line| {
+/// Joins parts into one buffer allocated at its final size (no reallocation, so no stray copy of a
+/// part that holds variables); zeroed when dropped.
+fn joined(parts: &[&str]) -> zeroize::Zeroizing<String> {
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(
+        parts.iter().map(|part| part.len()).sum(),
+    ));
+    let capacity = text.capacity();
+    for part in parts {
+        text.push_str(part);
+    }
+    debug_assert_eq!(text.capacity(), capacity, "never reallocates");
+    text
+}
+
+fn env_prefix(env: Option<&str>, dotenv: bool) -> zeroize::Zeroizing<String> {
+    const DOTENV: &str = "if [ -f .env ]; then set -a; . ./.env; set +a; fi; ";
+    let env = env.unwrap_or("");
+    // Built in one buffer sized for the worst case (every byte a quote, which becomes 4 bytes), so
+    // it never reallocates and leaves no unzeroed copy of a value behind; zeroed when dropped.
+    let capacity = DOTENV.len() + 16 + env.len() * 5;
+    let mut prefix = zeroize::Zeroizing::new(String::with_capacity(capacity));
+    if dotenv {
+        prefix.push_str(DOTENV);
+    }
+    let mut first = true;
+    for line in env.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { return None }
-        let (name, value) = line.split_once('=')?;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
         let name = name.trim().trim_start_matches("export ").trim();
-        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+        let valid = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit());
+        if !valid {
+            continue;
+        }
         let value = value.trim();
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
-        valid.then(|| format!("{name}={}", quote(value)))
-    }).collect();
-    if !pairs.is_empty() { prefix.push_str(&format!("export {}; ", pairs.join(" "))); }
+        prefix.push_str(if first { "export " } else { " " });
+        first = false;
+        // The same quoting as `quote`, written straight into the buffer.
+        prefix.push_str(name);
+        prefix.push_str("='");
+        for char in value.chars() {
+            if char == '\'' {
+                prefix.push_str(r"'\''");
+            } else {
+                prefix.push(char);
+            }
+        }
+        prefix.push('\'');
+    }
+    if !first {
+        prefix.push_str("; ");
+    }
+    debug_assert_eq!(prefix.capacity(), capacity, "never reallocates");
     prefix
 }
 
 /// Debugs a Java file on the server: compile it there with -g, then drive jdb over SSH with the
 /// same code that drives it locally.
 #[allow(clippy::too_many_arguments)]
-fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: &str, path: &str, args: &[String], prefix: &str, setup: serde_json::Value, commands: std::sync::mpsc::Receiver<serde_json::Value>, id: String) -> Result<(i32, Vec<crate::process::Diagnostic>)> {
+fn java_debug(
+    job: &crate::process::Job,
+    app: &AppHandle,
+    host: &SshHost,
+    root: &str,
+    path: &str,
+    args: &[String],
+    pins: &[String],
+    setup: serde_json::Value,
+    commands: std::sync::mpsc::Receiver<serde_json::Value>,
+    id: String,
+) -> Result<(i32, Vec<crate::process::Diagnostic>)> {
     let full = remote_path(root, path)?;
     let source = String::from_utf8_lossy(&exec(app, host, &format!("cat -- {}", quote(&full)), None, 30)?).into_owned();
     let uncommented = regex::Regex::new(r"(?s)/\*.*?\*/|//[^\r\n]*").unwrap().replace_all(&source, "").into_owned();
@@ -1455,7 +1843,8 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
     let source_path = format!("{source_root}:src:src/main/java:.");
     job.emit("command", format!("$ ssh {} javac -g -d bin {path}\n", host.name));
     let script = format!(
-        "cd -- {root} && {prefix}mkdir -p bin && javac -J-Duser.language=en -encoding UTF-8 -g -d bin -classpath bin -sourcepath {sp} {file} 2>&1; echo \"STILL-EXIT $?\"",
+        // The compile doesn't get the run variables (it doesn't need them).
+        "cd -- {root} && mkdir -p bin && javac -J-Duser.language=en -encoding UTF-8 -g -d bin -classpath bin -sourcepath {sp} {file} 2>&1; echo \"STILL-EXIT $?\"",
         root = quote(root), sp = quote(&source_path), file = quote(path),
     );
     let output = String::from_utf8_lossy(&exec(app, host, &script, None, 300)?).into_owned();
@@ -1483,17 +1872,34 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
     };
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
     job.emit("command", format!("$ ssh {} jdb {class}{quoted_args}\n", host.name));
-    let mut ssh_args = base_args(app, host, true)?;
+    let mut ssh_args = without_control_options(&base_args(app, host, true)?);
+    ssh_args.extend(pins.iter().cloned());
     ssh_args.push("--".into());
     ssh_args.push(destination(host));
-    ssh_args.push(format!(
-        "cd -- {root} && {prefix}command -v jdb >/dev/null 2>&1 || {{ echo 'jdb was not found on the server. It comes with the JDK.' >&2; exit 127; }}; exec jdb -J-Dfile.encoding=UTF-8 -J-Duser.language=en -classpath bin -sourcepath {sp} {class}{quoted_args}",
-        root = quote(root), sp = quote(&source_path), class = quote(&class),
-    ));
+    let prefix = job
+        .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+        .unwrap_or_default();
+    let tail = format!(
+        "command -v jdb >/dev/null 2>&1 || {{ echo 'jdb was not found on the server. It comes with the JDK.' >&2; exit 127; }}; exec jdb -J-Dfile.encoding=UTF-8 -J-Duser.language=en -classpath bin -sourcepath {sp} {class}{quoted_args}",
+        sp = quote(&source_path), class = quote(&class),
+    );
+    ssh_args.push(std::mem::take(&mut *joined(&[
+        "cd -- ",
+        &quote(root),
+        " && ",
+        &prefix,
+        &tail,
+    ])));
+    drop(prefix);
     let mut cmd = command(program(), &std::env::temp_dir());
     cmd.args(&ssh_args);
+    // The last argument holds the variables: zeroed, not just cleared.
+    zeroize::Zeroize::zeroize(&mut ssh_args);
     use_prompts(app, &mut cmd, host);
-    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = job.spawn_child(&mut cmd, true)?;
     crate::jdebug::follow(job, app.clone(), id, crate::jdebug::Launch { child, class, sources, read: Box::new(read), diagnostics }, setup, commands)
 }
 

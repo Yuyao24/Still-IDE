@@ -25,6 +25,7 @@ mod remote_fs;
 mod ssh;
 mod terminal;
 mod uninstall;
+mod run_env;
 mod safe_fs;
 mod sensitive;
 mod workspace;
@@ -35,6 +36,7 @@ fn main() {
     if ssh::askpass_mode() {
         return;
     }
+    run_env::keep_default_store();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -113,6 +115,25 @@ fn main() {
             ai::ai_key_status,
             ai::ai_key_get,
             ai::ai_key_set,
+            run_env::run_env_index_open,
+            run_env::run_env_index_choose,
+            run_env::run_env_index_state,
+            run_env::run_env_index_discard_retained,
+            run_env::run_env_inspect,
+            run_env::run_env_save,
+            run_env::run_env_use_stored,
+            run_env::run_env_rebind,
+            run_env::run_env_forget_request,
+            run_env::run_env_forget_cancel,
+            run_env::run_env_forget_isolate,
+            run_env::run_env_forget_confirm,
+            run_env::run_env_forget_status,
+            run_env::run_env_forget_folder,
+            run_env::run_env_forget_withdraw,
+            run_env::run_env_forget_acknowledge,
+            run_env::run_env_legacy,
+            run_env::launch::run_env_resolve,
+            run_env::launch::run_env_release,
             ai::ai_run_command,
             workspace::workspace_info,
             workspace::list_directory,
@@ -229,6 +250,7 @@ fn main() {
                 app.state::<lsp::Servers>().stop_all();
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
+                run_env::shutdown();
             }
         });
 }

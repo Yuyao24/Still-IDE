@@ -2,7 +2,7 @@
 //! sampler records the main thread's call stack about every millisecond. The stacks come back as
 //! JSON for the flame graph. Sampling keeps the overhead small and shows whole call paths.
 use crate::{
-    process::{command, parse_args, project_env, python, Jobs},
+    process::{command, parse_args, python, Jobs},
     workspace::{relative, resolve, root, Result},
 };
 use std::path::Path;
@@ -117,27 +117,59 @@ sys.exit(code)
 /// Runs a Python file under the sampler; when it ends, sends `profile-result` with the stacks.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn profile_start(app: AppHandle, jobs: State<Jobs>, id: String, root_path: String, path: String, args: Option<String>, env: Option<String>, dotenv: Option<bool>, memory: Option<bool>) -> Result<()> {
-    let script = if memory.unwrap_or(false) { MEMORY } else { SAMPLER };
+pub fn profile_start(
+    app: AppHandle,
+    jobs: State<Jobs>,
+    id: String,
+    root_path: String,
+    path: String,
+    args: Option<String>,
+    env_token: String,
+    legacy_proof: Option<String>,
+    memory: Option<bool>,
+) -> Result<()> {
+    let script = if memory.unwrap_or(false) {
+        MEMORY
+    } else {
+        SAMPLER
+    };
     let cwd = root(&root_path)?;
     let file = resolve(&cwd, &path)?;
     if !path.ends_with(".py") || !file.is_file() {
         return Err("Profiling works with Python files.".into());
     }
     let args = parse_args(args)?;
-    let vars = project_env(&cwd, dotenv.unwrap_or(true), env.as_deref());
+    let mode = if memory.unwrap_or(false) {
+        crate::run_env::launch::ProfileMode::Memory
+    } else {
+        crate::run_env::launch::ProfileMode::Cpu
+    };
+    let target = crate::run_env::FileRef {
+        root: root_path.clone(),
+        host_id: None,
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Profile(mode),
+        "local",
+    )?;
+    let env_dir = cwd.clone();
     let out = std::env::temp_dir().join(format!("still-profile-{}.json", std::process::id()));
     let events = app.clone();
     let session = id.clone();
     jobs.start(app, id, true, move |job| {
-        job.use_env(vars);
+        job.use_permit(permit, Some(env_dir));
         let (program, _, _) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
         let _ = std::fs::remove_file(&out);
         job.emit("command", format!("$ profile {}{path}\n", if script == MEMORY { "memory: " } else { "" }));
         let mut cmd = command(program, &cwd);
         cmd.env("PYTHONIOENCODING", "utf-8").env("STILL_PROFILE_OUT", &out).env("STILL_PROFILE_ROOT", &cwd)
             .args(["-u", "-c", script]).arg(Path::new(".").join(relative(&path)?)).args(&args);
-        let (code, _) = job.run(&mut cmd, false)?;
+        let (code, _) = job.run_last(&mut cmd, false)?;
         match std::fs::read_to_string(&out) {
             Ok(data) => { let _ = events.emit("profile-result", serde_json::json!({ "id": session, "path": path, "data": data })); }
             Err(_) => job.emit("stderr", "The profiler didn't record anything (the program may have stopped before it started).\n".to_owned()),

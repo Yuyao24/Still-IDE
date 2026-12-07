@@ -12,7 +12,8 @@
     "preview": "vite preview --host 127.0.0.1",
     "tauri": "tauri",
     "test:sensitive": "node scripts/check-sensitive.mjs",
-    "test:agent": "node scripts/check-agent.mjs"
+    "test:agent": "node scripts/check-agent.mjs",
+    "test:run-env": "node scripts/check-run-env.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.6.0",

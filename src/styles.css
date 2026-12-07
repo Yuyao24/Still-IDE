@@ -1288,6 +1288,11 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .run-config .run-env { font: 12.5px/1.6 var(--font-mono); resize: vertical; min-height: 96px; }
 .run-config .field-error { color: var(--red); font-size: 12px; margin: -8px 0 10px; }
 .run-config .sheet-note, .sheet-note { color: var(--muted); font-size: 12px; line-height: 1.5; margin-bottom: 12px; }
+.run-config .run-env-warning { color: var(--ink); border-left: 2px solid var(--amber); padding-left: 8px; }
+.run-config .run-env-conflict { margin-bottom: 12px; }
+.run-config .run-env-conflict .field-error { margin: 0 0 8px; }
+.run-config .run-env-choice { display: block; font-size: 12.5px; margin-bottom: 8px; cursor: pointer; }
+.run-config .run-env-version { font: 12px/1.5 var(--font-mono); margin: 4px 0 0 22px; padding: 6px 8px; max-height: 96px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap; }
 .tests-filter.is-next { margin-left: 12px; }
 .cm-inlay-hint { display: inline-block; padding: 0 3px; margin: 0 1px; color: var(--muted); background: color-mix(in srgb, var(--ink) 5%, transparent); font-family: var(--font-sans); font-size: 0.8em; line-height: 1.35; vertical-align: 1px; user-select: none; }
 .cm-inlay-hint.pad-left { margin-left: 4px; }

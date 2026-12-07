@@ -116,7 +116,7 @@ fn report_dir() -> PathBuf {
 #[allow(clippy::too_many_arguments)]
 pub fn tests_run(app: AppHandle, jobs: State<Jobs>, root_path: String, id: String, target: Option<String>, language: String, dotenv: Option<bool>, coverage: Option<bool>) -> Result<()> {
     let cwd = root(&root_path)?;
-    let vars = crate::process::project_env(&cwd, dotenv.unwrap_or(true), None);
+    let vars = crate::process::project_env(&cwd, dotenv.unwrap_or(true));
     let want_coverage = coverage.unwrap_or(false);
     let target = target.filter(|value| !value.trim().is_empty());
     if let Some(value) = &target {
@@ -127,7 +127,7 @@ pub fn tests_run(app: AppHandle, jobs: State<Jobs>, root_path: String, id: Strin
     let events = app.clone();
     let report_id = id.clone();
     jobs.start(app, id, true, move |job| {
-        job.use_env(vars);
+        job.use_dotenv(vars);
         let reports = report_dir();
         let _ = std::fs::remove_dir_all(&reports);
         std::fs::create_dir_all(&reports).map_err(err)?;

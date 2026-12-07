@@ -46,6 +46,9 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
           # For the remote file tests: BusyBox (a minimal server's tools), ACLs, extended attributes, capabilities.
           sudo apt-get install -y busybox acl attr libcap2-bin
+          # Run environment variables use the Secret Service (libdbus to build); the tests run against
+          # a throwaway GNOME Keyring in its own session bus.
+          sudo apt-get install -y libdbus-1-dev gnome-keyring dbus-x11
 
       - uses: actions/setup-node@v4
         with:
@@ -71,6 +74,12 @@ jobs:
       - name: Agent protection checks
         if: runner.os == 'Linux'
         run: npm run test:agent
+
+      # Run environment variables, interface side: separate local and remote settings, the old plain-text
+      # copy kept until verified, conflicts left alone, forgetting only the exact project, no logging.
+      - name: Run environment interface checks
+        if: runner.os == 'Linux'
+        run: npm run test:run-env
 
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       - name: Stamp the version
@@ -127,6 +136,62 @@ jobs:
         if: runner.os == 'Windows' || runner.os == 'Linux'
         working-directory: src-tauri
         run: cargo test --locked sensitive -- --nocapture
+
+      # macOS: a temporary, unlocked keychain for the real-store run-variable tests, so they run
+      # instead of skipping. The previous keychain list and default are saved first and restored by
+      # the clean-up step below (it always runs). Its password is a fixed test word, not a secret.
+      - name: Temporary keychain for the credential tests (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          security list-keychains -d user | tr -d '"' | xargs > "$RUNNER_TEMP/keychains-before"
+          security default-keychain -d user | tr -d '" ' > "$RUNNER_TEMP/default-keychain-before"
+          security create-keychain -p still-ci-throwaway still-ci.keychain
+          security set-keychain-settings still-ci.keychain
+          security unlock-keychain -p still-ci-throwaway still-ci.keychain
+          security list-keychains -d user -s still-ci.keychain $(cat "$RUNNER_TEMP/keychains-before")
+          security default-keychain -d user -s still-ci.keychain
+
+      # Run environment variables in the system credential store, with output shown. The real-store
+      # tests use only disposable entries (service "dev.still.editor.test-runenv"), delete them, and
+      # print fixed EVIDENCE or SKIPPED lines, never values. STILL_REQUIRE_REAL_STORE turns a skip into
+      # a failure, so each platform must give the evidence listed below:
+      #   Linux:   a throwaway, unlocked GNOME Keyring in a private session bus (including two
+      #            matching items and a locked collection);
+      #   Windows: the Credential Manager (including keyring's own oversize refusal);
+      #   macOS:   the temporary keychain made above.
+      - name: Run environment credential tests
+        working-directory: src-tauri
+        shell: bash
+        env:
+          STILL_REQUIRE_REAL_STORE: '1'
+        run: |
+          set -o pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            export XDG_DATA_HOME="$RUNNER_TEMP/run-env-keyring"; mkdir -p "$XDG_DATA_HOME"
+            # The locked-collection test locks this throwaway keyring, then unlocks it again with
+            # this (throwaway, non-secret) password; DISPLAY is unset so no prompt can appear.
+            export STILL_TEST_KEYRING_PASSWORD=still-ci-throwaway
+            env -u DISPLAY dbus-run-session -- sh -c 'printf still-ci-throwaway | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo test --locked run_env -- --nocapture --test-threads=1' | tee run-env.log
+          else
+            cargo test --locked run_env -- --nocapture --test-threads=1 | tee run-env.log
+          fi
+          required="real_store_first_save_update_readback_and_delete real_store_save_resolve_redeem_and_forget real_store_changed_credential_is_refused_at_redemption"
+          if [ "$RUNNER_OS" = Linux ]; then required="$required real_secret_service_two_matching_items_need_confirmation_then_are_all_replaced real_secret_service_locked_collection_fails_closed_and_keeps_the_stored_value"; fi
+          if [ "$RUNNER_OS" = Windows ]; then required="$required windows_oversize_values_are_refused_by_the_credential_manager"; fi
+          missing=""
+          for test in $required; do grep -q "EVIDENCE $test" run-env.log || missing="$missing $test"; done
+          if grep -q 'first-marker\|second-marker' run-env.log; then echo "::error::A test marker value appeared in the log."; exit 1; fi
+          if [ -n "$missing" ]; then echo "REAL-STORE EVIDENCE: incomplete (missing:$missing)"; exit 1; fi
+          echo "REAL-STORE EVIDENCE: complete ($(grep -c 'EVIDENCE' run-env.log) lines; SKIPPED lines: $(grep -c 'SKIPPED' run-env.log || true))"
+
+      - name: Restore the keychain configuration (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/keychains-before" ]; then security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains-before"); fi
+          if [ -s "$RUNNER_TEMP/default-keychain-before" ]; then security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain-before")"; fi
+          security delete-keychain still-ci.keychain || true
 
       # macOS: the assistant's safe file operations, run for real (the atomic swap with RENAME_SWAP,
       # a file substituted just before it, and a failed swap back), not just compiled; the remote

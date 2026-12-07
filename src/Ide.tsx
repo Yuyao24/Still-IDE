@@ -22,6 +22,7 @@ import { Preview, docKind, type DocKind } from './Preview'
 import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
 import { Minimap } from './Minimap'
 import { RunConfigDialog } from './RunConfig'
+import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
 import { Notebook } from './Notebook'
 import { PullRequests } from './PullRequests'
 import { GitGraph } from './GitGraph'
@@ -213,11 +214,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [jobReady, setJobReady] = useState(!desktop)
   const [gitBusy, setGitBusy] = useState(false)
   const [commit, setCommit] = useState('')
-  // Run configurations, per file: program arguments and environment variables (kept for the project).
-  const runKey = 'still.runconfig.' + workspace.root
-  const [runArgs, setRunArgs] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem(runKey) ?? '{}').args ?? {} } catch { return {} } })
-  const [runEnv, setRunEnv] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem(runKey) ?? '{}').env ?? {} } catch { return {} } })
-  const [runConfig, setRunConfig] = useState<string | null>(null)
+  // Run configurations, per file: program arguments (kept for the project) and environment
+  // variables (in the system credential store; see runEnv.ts). Local and remote projects at the
+  // same path have separate settings.
+  const runProject = useMemo(() => ({ root: workspace.root, hostId: workspace.remote ?? null }), [workspace.root, workspace.remote])
+  const [runArgs, setRunArgs] = useState<Record<string, string>>(() => readArgs(localStorage, { root: workspace.root, hostId: workspace.remote ?? null }))
+  // The browser preview has no credential store: variables stay in this tab's memory only.
+  const previewEnv = useRef<Record<string, string>>({})
+  const envWarned = useRef(new Set<string>())
+  const [runConfig, setRunConfig] = useState<{ path: string } | null>(null)
   const [palette, setPalette] = useState<string | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
@@ -1701,7 +1706,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   useEffect(() => { try { localStorage.setItem('still.breakpoints.' + workspace.root, JSON.stringify(breakpoints)) } catch { /* ignore */ } }, [breakpoints])
   useEffect(() => { try { localStorage.setItem('still.breakpointOptions.' + workspace.root, JSON.stringify(breakpointOptions)) } catch { /* ignore */ } }, [breakpointOptions])
-  useEffect(() => { try { localStorage.setItem(runKey, JSON.stringify({ args: runArgs, env: runEnv })) } catch { /* ignore */ } }, [runArgs, runEnv])
+  useEffect(() => { writeArgs(localStorage, runProject, runArgs) }, [runArgs, runProject])
+  // Closing the project drops this process's launch tickets for it (zeroed in Rust).
+  useEffect(() => () => { if (desktop) invoke('run_env_release', { root: workspace.root, hostId: workspace.remote ?? null }).catch(() => {}) }, [])
   const breakpointItems = (lines: Record<string, number[]> = breakpoints, options = breakpointOptions) =>
     Object.entries(lines).flatMap(([file, list]) => list.map(line => ({ file, line, ...options[file + ':' + line] })))
   function breakpointMenu(path: string, line: number, event: MouseEvent) {
@@ -1853,7 +1860,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     await store(active)
     setProfiling(true)
     setDrawer('profile'); setDrawerOpen(true)
-    await launch('run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, env: runEnv[active.path] || null, dotenv: settings.loadDotEnv, memory }, { path: active.path })
+    const started = await launchWithEnv(active.path, { kind: 'profile', target: 'local', memory }, 'run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, memory }, { path: active.path })
+    if (!started) setProfiling(false)
   }
   // Language servers: one per language in use, started when a file of that language is open.
   const [langServers, setLangServers] = useState<Record<string, LanguageServer | 'starting' | 'none' | 'stopped'>>({})
@@ -1990,14 +1998,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     await store(active)
     const items = breakpointItems()
     putDebug({ id: '', state: 'starting', stop: null, evals: [] })
-    const options = { path: active.path, breakpoints: items, watches, stopOnEntry: false, args: runArgs[active.path] || null, env: runEnv[active.path] || null, dotenv: settings.loadDotEnv, pauseOn: settings.pauseOnExceptions }
-    const started = remote
-      ? launch('run', 'debug', 'ssh_debug_start', { ...options, hostId: workspace.remote, root: workspace.root }, { path: active.path })
-      : launch('run', 'debug', 'debug_start', { ...options, rootPath: workspace.root }, { path: active.path })
-    const id = (activeJob.current as Job | null)?.id ?? ''
-    putDebug({ id, state: 'starting', stop: null, evals: [] })
-    setDrawer('debug'); setDrawerOpen(true)
-    await started
+    const options = { path: active.path, breakpoints: items, watches, stopOnEntry: false, args: runArgs[active.path] || null, pauseOn: settings.pauseOnExceptions }
+    const onJob = (id: string) => { putDebug({ id, state: 'starting', stop: null, evals: [] }); setDrawer('debug'); setDrawerOpen(true) }
+    await (remote
+      ? launchWithEnv(active.path, { kind: 'debug', target: 'ssh' }, 'run', 'debug', 'ssh_debug_start', { ...options, hostId: workspace.remote, root: workspace.root }, { path: active.path }, onJob)
+      : launchWithEnv(active.path, { kind: 'debug', target: 'local' }, 'run', 'debug', 'debug_start', { ...options, rootPath: workspace.root }, { path: active.path }, onJob))
     if (!activeJob.current) putDebug(null)
   }
   function debugSend(command: Record<string, unknown>) {
@@ -2050,28 +2055,84 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return () => removeEventListener('keydown', keys, true)
   })
 
-  async function launch(kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'> = {}) {
-    if (activeJob.current || !jobReady) { notify('The process runner is busy or still starting.'); return }
+  /** Starts a job. `prepare` runs immediately before the invoke and adds arguments computed then
+   *  (a launch ticket's proof read fresh from local storage). Resolves to the error, or null. */
+  async function launch(kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'> = {}, prepare?: () => Promise<object>, onJob?: (id: string) => void): Promise<string | null> {
+    if (activeJob.current || !jobReady) { notify('The process runner is busy or still starting.'); return 'busy' }
     const current: Job = { id: crypto.randomUUID(), kind, action, ...extra }
     activeJob.current = current
     setJob(current)
     setOutput([])
     setSampleRun(false)
+    onJob?.(current.id)
     if (focusMode) { setFocusOutput(true); setDrawer('output') }
     else showDrawer(action === 'debug' ? 'debug' : 'output')
-    try { await invoke(command, { ...args, id: current.id }) }
-    catch (error) {
+    try {
+      const fresh = prepare ? await prepare() : {}
+      await invoke(command, { ...args, ...fresh, id: current.id })
+      return null
+    } catch (error) {
       if (activeJob.current?.id === current.id) {
         activeJob.current = null
         setJob(null)
-        setOutput([{ kind: 'stderr', text: errorText(error) }])
+        setOutput([{ kind: 'stderr', text: refusalCode(error) ? blockMessage({ code: refusalCode(error)! }, fileName(extra.path ?? '')) : errorText(error) }])
       }
+      return errorText(error)
     }
   }
 
-  // `config` carries arguments and environment just saved in the run configuration, before the
-  // state holding them has re-rendered.
-  async function run(buildOnly = false, config?: { args: string; env: string }) {
+  /** Asks Rust for a launch ticket for a file. Null means don't start: the reason has been shown,
+   *  and where the person has to decide something, the run configuration is open. */
+  async function prepareEnv(path: string, request: LaunchRequest): Promise<{ token: string; proofSalt: string | null } | null> {
+    const file = fileName(path)
+    for (let pass = 0; pass < 2; pass++) {
+      let resolved
+      try { resolved = await resolveLaunch(invoke, localStorage, runProject, path, request) } catch (error) { notify(error); return null }
+      // This project's own unfinished steps on old shared settings come first (they change Rust's
+      // record, so the ticket is resolved again afterwards).
+      const legacy = resolved.legacy
+      if (pass === 0 && legacy?.action === 'finish-claim' && legacy.op) { await finishClaim(invoke, localStorage, runProject, path, legacy.op).catch(() => false); continue }
+      if (pass === 0 && legacy?.action === 'remove' && (legacy.state === 'claimed' || legacy.state === 'deleted')) { removeLegacyPath(localStorage, runProject.root, path); continue }
+      if (resolved.token && RUN_ALLOWED.includes(resolved.state)) {
+        const warning = envWarning(resolved.state, file)
+        const seen = path + '|' + resolved.state
+        if (warning && !envWarned.current.has(seen)) { envWarned.current.add(seen); notify(warning) }
+        return { token: resolved.token, proofSalt: resolved.proofSalt ?? null }
+      }
+      const block = resolved.block ?? { code: resolved.state }
+      notify(blockMessage(block, file))
+      if (block.code.startsWith('legacy-') || ['missing', 'session-ended', 'stale', 'unreadable', 'destination-changed'].includes(block.code)) setRunConfig({ path })
+      return null
+    }
+    return null
+  }
+
+  /** The one way run, debug and profile (local, container and SSH) start with run variables: a
+   *  ticket resolved just now, redeemed by the launch command itself. Refusals that only need a
+   *  fresh ticket are retried once, visibly; nothing ever starts without its ticket. */
+  async function launchWithEnv(path: string, request: LaunchRequest, kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'>, onJob?: (id: string) => void): Promise<boolean> {
+    if (!desktop) return false
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // Defence in depth only (Rust decides): a pending or unreadable forget record stops here.
+      const pending = forgetPendingState(localStorage, runProject)
+      if (pending !== 'none') { notify(pending === 'pending' ? blockMessage({ code: 'forget-pending' }, fileName(path)) : 'Couldn’t confirm that this project isn’t being forgotten. Retry.'); return false }
+      const env = await prepareEnv(path, request)
+      if (!env) return false
+      const error = await launch(kind, action, command, args, extra, async () => ({
+        envToken: env.token,
+        // Read from local storage now, immediately before the invoke (plain-text launches only).
+        legacyProof: env.proofSalt ? await legacyProof(localStorage, runProject.root, path, env.proofSalt) : null,
+      }), onJob)
+      const code = error ? refusalCode(error) : null
+      if (code && RETRY_ONCE.includes(code) && attempt === 0) { notify('The run settings had to be prepared again.'); continue }
+      return error === null
+    }
+    return false
+  }
+
+  // `config` carries arguments just saved in the run configuration, before the state holding them
+  // has re-rendered. Environment variables always come through launchWithEnv (a Rust ticket).
+  async function run(buildOnly = false, config?: { args: string }) {
     if (!active || !runnable || runningRequest || activeJob.current) return
     if (!desktop) {
       if (focusMode) setFocusOutput(true); else showDrawer('output')
@@ -2084,20 +2145,20 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       await store(active)
       setDiagnostics([])
       const args = (config ? config.args : runArgs[active.path]) || null
-      const env = (config ? config.env : runEnv[active.path]) || null
-      if (remote) await launch('run', 'run', 'ssh_run', { hostId: workspace.remote, root: workspace.root, path: active.path, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+      // The ticket is resolved right before each launch (after any container start).
+      if (remote) await launchWithEnv(active.path, { kind: 'run', target: 'ssh' }, 'run', 'run', 'ssh_run', { hostId: workspace.remote, root: workspace.root, path: active.path, args }, { path: active.path })
       else if (containerOn && !buildOnly) {
         if (container?.state !== 'running') { afterContainer.current = () => { void run(false, config) }; await startContainer(false); return }
-        await launch('run', 'run', 'container_run', { rootPath: workspace.root, path: active.path, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+        await launchWithEnv(active.path, { kind: 'run', target: 'container' }, 'run', 'run', 'container_run', { rootPath: workspace.root, path: active.path, args }, { path: active.path })
       }
-      else await launch('run', buildOnly ? 'build' : 'run', 'run_file', { rootPath: workspace.root, path: active.path, buildOnly, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+      else await launchWithEnv(active.path, { kind: buildOnly ? 'build' : 'run', target: 'local' }, 'run', buildOnly ? 'build' : 'run', 'run_file', { rootPath: workspace.root, path: active.path, buildOnly, args }, { path: active.path })
     } catch (error) { notify(error) }
     finally { setRunningRequest(false) }
   }
 
-  function askArguments() {
+  async function askArguments() {
     if (!active || !runnable) return
-    setRunConfig(active.path)
+    setRunConfig({ path: active.path })
   }
 
   async function updateStage(change: Change, index: boolean) {
@@ -3221,13 +3282,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
     {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}
-    {runConfig && <RunConfigDialog file={fileName(runConfig)} args={runArgs[runConfig] ?? ''} env={runEnv[runConfig] ?? ''} dotenv={settings.loadDotEnv} onClose={() => setRunConfig(null)}
+    {runConfig && <RunConfigDialog file={fileName(runConfig.path)} path={runConfig.path} project={runProject} args={runArgs[runConfig.path] ?? ''} preview={!desktop} previewEnv={previewEnv.current[runConfig.path] ?? ''} onClose={() => setRunConfig(null)}
       onSave={(args, env, andRun) => {
-        const path = runConfig
+        const path = runConfig.path
+        // Only the browser preview keeps variables here (in this tab's memory); the desktop app's
+        // are saved by Rust from the dialog.
+        if (env !== null && !desktop) previewEnv.current[path] = env
         setRunArgs(previous => ({ ...previous, [path]: args }))
-        setRunEnv(previous => ({ ...previous, [path]: env }))
         setRunConfig(null)
-        if (andRun && active?.path === path) void run(false, { args, env })
+        if (andRun && active?.path === path) void run(false, { args })
       }} />}
     {menu && <Menu {...menu} onClose={() => setMenu(null)} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}

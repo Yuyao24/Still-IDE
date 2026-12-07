@@ -6,6 +6,7 @@ import {
   api, demo, desktop, forgetProject, home, hostLabel, mod, pickFile, pickFolder, recentFiles, ssh, type RecentFile,
 } from './bridge'
 import { ConnectDialog, HostDialog, OpenRemoteDialog } from './Remote'
+import { legacyKey, warningDelete } from './runEnv'
 import { useSettings } from './settings'
 import { StillMark } from './Mark'
 import { entryText, JournalSheet, useJournal } from './Journal'
@@ -356,7 +357,10 @@ function NewProjectDialog({ root, homeDir, onClose, onCreated, onChooseRoot, not
     setError('')
     try {
       const workspace = await home.create(name.trim(), template, custom || null, git, readme, requirements)
-      await forgetProject(workspace.root)
+      // Forget anything a deleted project left at this path before opening the new one.
+      // Automatic: it never decides a forget that waits for the person (F-4).
+      const leftover = await forgetProject(workspace.root, { kind: 'remove', explicit: false })
+      if (leftover) notify(leftover)
       update({ newProjectTemplate: template, newProjectGit: git, newProjectReadme: readme, ...(template === 'python' ? { newProjectRequirements: requirements } : {}) })
       onCreated(workspace, { venv: venv && template === 'python' })
     } catch (failure) { setError(String(failure)) } finally { setBusy(false) }
@@ -445,16 +449,24 @@ function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project:
   const [typed, setTyped] = useState('')
   const [busy, setBusy] = useState(false)
   const matches = typed === project.name
+  // Old shared settings from earlier versions for this folder (W2): deleted only if ticked.
+  const [deleteLegacy, setDeleteLegacy] = useState(false)
+  const hasLegacy = (() => { try { return localStorage.getItem(legacyKey(project.path)) !== null } catch { return false } })()
   async function remove() {
     if (!matches || busy) return
     setBusy(true)
-    try { await home.remove(project.path); await forgetProject(project.path); onDeleted() } catch (error) { notify(error); setBusy(false) }
+    try {
+      const leftover = await forgetProject(project.path, { kind: 'delete', between: () => home.remove(project.path), deleteLegacy })
+      if (leftover) notify(leftover)
+      onDeleted()
+    } catch (error) { notify(error); setBusy(false) }
   }
   return <Modal title={'Delete ' + project.name + '?'} onClose={onClose} className="delete-sheet">
     <p className="sheet-text">The folder <code>{project.path}</code> and everything in it go to the system trash. You can restore it from there.</p>
     <label className="field-label" htmlFor="delete-confirm">Type <b>{project.name}</b> to confirm</label>
     <input id="delete-confirm" className="field field-lg" value={typed} onChange={event => setTyped(event.target.value)} autoFocus spellCheck={false} autoComplete="off"
       onKeyDown={event => { if (event.key === 'Enter') void remove() }} placeholder={project.name} />
+    {hasLegacy && <label className="sheet-note"><input type="checkbox" checked={deleteLegacy} onChange={event => setDeleteLegacy(event.target.checked)} /> Also delete old shared settings for this folder. {warningDelete({ root: project.path }, 'this folder')}</label>}
     <div className="sheet-actions">
       <button className="paper-btn" onClick={onClose}>Cancel</button>
       <button className="paper-btn danger" disabled={!matches || busy} onClick={() => { void remove() }}>{busy ? 'Deleting…' : 'Delete project'}</button>
