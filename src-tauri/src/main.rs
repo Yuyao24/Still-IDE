@@ -190,6 +190,7 @@ fn main() {
             ssh::ssh_resolve,
             ssh::ssh_browse,
             ssh::ssh_prompt_answer,
+            ssh::ssh_before_update,
             ssh::ssh_list,
             ssh::ssh_files,
             ssh::ssh_read,
@@ -250,6 +251,7 @@ fn main() {
                 app.state::<lsp::Servers>().stop_all();
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
+                ssh::shut_down(app);
                 run_env::shutdown();
             }
         });

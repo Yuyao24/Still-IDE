@@ -44,6 +44,20 @@ const TOKEN_ENV: &str = "STILL_ASKPASS_TOKEN";
 const ATTEMPT_ENV: &str = "STILL_ASKPASS_ATTEMPT";
 const HOST_ENV: &str = "STILL_ASKPASS_HOST";
 const LABEL_ENV: &str = "STILL_ASKPASS_LABEL";
+/// Set instead of the port and token when the prompt relay couldn't be started: the helper then
+/// refuses every prompt, so a login that needs one fails instead of asking some other way.
+const REFUSE_ENV: &str = "STILL_ASKPASS_REFUSE";
+
+/// The listener's limits (Step 7). A request is one JSON line, read with these bounds.
+const MAX_REQUEST: usize = 8 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 32;
+/// Rejected connections wait here for their (throttled) reply; beyond this many the reply goes at once.
+const MAX_THROTTLED: usize = 256;
+/// After this long without a failure the throttle starts again from its shortest delay.
+const THROTTLE_RESET: Duration = Duration::from_secs(30);
+/// The one reply every rejection gets, byte for byte the same as a cancelled prompt's.
+const REJECT_REPLY: &[u8] = b"{\"answer\":null}\n";
 
 #[derive(Serialize, Deserialize)]
 struct PromptRequest {
@@ -62,6 +76,11 @@ struct PromptReply {
 /// When OpenSSH runs Still as its askpass helper, relay the prompt to the app, print the
 /// answer and exit before any window is created. Returns true if this process was an askpass call.
 pub fn askpass_mode() -> bool {
+    // OpenSSH always passes SSH_ASKPASS_REQUIRE through to the helper; requiring both keeps a
+    // stray variable from making the app itself exit.
+    if std::env::var_os(REFUSE_ENV).is_some() && std::env::var_os("SSH_ASKPASS_REQUIRE").is_some() {
+        std::process::exit(1);
+    }
     let Ok(port) = std::env::var(PORT_ENV) else { return false };
     let prompt = std::env::args().nth(1).unwrap_or_default();
     let request = PromptRequest {
@@ -101,10 +120,33 @@ struct Attempt {
 
 #[derive(Default)]
 pub struct Prompts {
-    bridge: Mutex<Option<(u16, String)>>,
+    bridge: Mutex<Option<Bridge>>,
     waiting: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
     attempts: Mutex<HashMap<String, Attempt>>,
     next: std::sync::atomic::AtomicU64,
+}
+
+/// The prompt relay of this run: its port, its token and the gate that guards it.
+struct Bridge {
+    port: u16,
+    token: String,
+    gate: std::sync::Arc<Gate>,
+}
+
+impl Prompts {
+    /// Closes the relay and cancels any prompt still on screen. A later login starts a new relay
+    /// with a new port and token.
+    fn shut_down(&self) {
+        let bridge = self.bridge.lock().ok().and_then(|mut bridge| bridge.take());
+        if let Some(bridge) = bridge {
+            bridge.gate.close(bridge.port);
+        }
+        if let Ok(mut waiting) = self.waiting.lock() {
+            for (_, sender) in waiting.drain() {
+                let _ = sender.send(None);
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -117,57 +159,276 @@ struct PromptEvent {
     retry: bool,
 }
 
-fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut text = String::new();
-    for salt in 0..2u64 {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(salt ^ std::process::id() as u64);
-        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default());
-        text.push_str(&format!("{:016x}", hasher.finish()));
+/// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
+/// hex characters. None if the system can't provide randomness: callers then fail closed.
+fn random_token() -> Option<String> {
+    use ring::rand::SecureRandom;
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
     }
-    text
+    bytes.fill(0);
+    Some(text)
 }
 
-/// Starts the local prompt relay on first use. Returns its port and the secret token.
+/// Constant-time comparison of a presented token with the expected one. The length is public (a
+/// token is always 64 characters); an empty expected token never matches.
+fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    !expected.is_empty() && given.len() == expected.len() && bool::from(given.ct_eq(expected))
+}
+
+/// Guards the prompt relay: who may talk to it, how much they may send and how fast they may guess.
+struct Gate {
+    token: Vec<u8>,
+    closed: std::sync::atomic::AtomicBool,
+    /// Connections still being read or checked. Authenticated ones stop counting at once.
+    active: std::sync::atomic::AtomicUsize,
+    throttle: std::sync::Arc<Throttle>,
+}
+
+/// Rejected connections get their reply only after a delay that grows while failures keep coming
+/// (250 ms, 500 ms, 1 s, then 2 s), and resets after 30 seconds without one. They wait in a queue
+/// served by one thread, so a throttled connection holds neither a connection slot nor a thread.
+#[derive(Default)]
+struct Throttle {
+    state: Mutex<ThrottleState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ThrottleState {
+    failures: u32,
+    last: Option<Instant>,
+    queue: std::collections::VecDeque<(Instant, std::net::TcpStream)>,
+    serving: bool,
+    closed: bool,
+}
+
+fn throttle_delay(failures: u32) -> Duration {
+    Duration::from_millis(250u64 << failures.saturating_sub(1).min(3))
+}
+
+/// Writes the rejection reply and closes. Errors are ignored: the other end may already be gone.
+fn reject_now(mut stream: std::net::TcpStream) {
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let _ = stream.write_all(REJECT_REPLY);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+impl Throttle {
+    fn reject(self: &std::sync::Arc<Self>, stream: std::net::TcpStream) {
+        let now = Instant::now();
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return reject_now(stream),
+        };
+        if state.last.is_none_or(|last| now.duration_since(last) > THROTTLE_RESET) {
+            state.failures = 0;
+        }
+        state.failures = state.failures.saturating_add(1);
+        state.last = Some(now);
+        if state.closed || state.queue.len() >= MAX_THROTTLED {
+            drop(state);
+            return reject_now(stream);
+        }
+        if !state.serving {
+            let throttle = self.clone();
+            if thread::Builder::new().spawn(move || throttle.serve()).is_err() {
+                // No thread to wait on: reply at once rather than hold the connection.
+                drop(state);
+                return reject_now(stream);
+            }
+            state.serving = true;
+        }
+        let due = now + throttle_delay(state.failures);
+        state.queue.push_back((due, stream));
+        self.ready.notify_one();
+    }
+
+    fn serve(&self) {
+        let Ok(mut state) = self.state.lock() else { return };
+        loop {
+            let Some(due) = state.queue.front().map(|(due, _)| *due) else {
+                state.serving = false;
+                return;
+            };
+            let now = Instant::now();
+            if due > now && !state.closed {
+                state = match self.ready.wait_timeout(state, due - now) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                };
+                continue;
+            }
+            if let Some((_, stream)) = state.queue.pop_front() {
+                drop(state);
+                reject_now(stream);
+                state = match self.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+        self.ready.notify_all();
+    }
+}
+
+/// Releases a connection slot when the connection is done with the gate (however it ends).
+struct Slot(std::sync::Arc<Gate>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Reads one request line, never more than MAX_REQUEST bytes, within READ_TIMEOUT in total.
+/// None for a timeout, an over-long or unterminated line, or a connection that ends early.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut line = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        let count = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => count,
+        };
+        let part = &chunk[..count];
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let take = end.unwrap_or(count);
+        if line.len() + take > MAX_REQUEST {
+            return None;
+        }
+        line.extend_from_slice(&part[..take]);
+        if end.is_some() {
+            return Some(line);
+        }
+    }
+}
+
+impl Gate {
+    fn new(token: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Gate {
+            token: token.as_bytes().to_vec(),
+            closed: Default::default(),
+            active: Default::default(),
+            throttle: Default::default(),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Reads and checks one request. Only a well-formed request with the right token comes back.
+    fn authenticate(&self, stream: &mut std::net::TcpStream) -> Option<PromptRequest> {
+        let line = read_request(stream)?;
+        let request = serde_json::from_slice::<PromptRequest>(&line).ok()?;
+        tokens_match(request.token.as_bytes(), &self.token).then_some(request)
+    }
+
+    /// Stops accepting: marks the gate closed and wakes the accept loop so the listener is dropped.
+    fn close(&self, port: u16) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.throttle.close();
+        let _ = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500));
+    }
+}
+
+/// Accepts connections until the gate closes. Each is read and checked within the limits above;
+/// a request with the right token goes to `handle`, which owns the reply. Everything else gets
+/// the same rejection reply, after the throttle's delay (or at once when every slot is busy).
+fn serve<H>(listener: std::net::TcpListener, gate: std::sync::Arc<Gate>, handle: std::sync::Arc<H>)
+where
+    H: Fn(PromptRequest, std::net::TcpStream) + Send + Sync + 'static,
+{
+    use std::sync::atomic::Ordering;
+    for stream in listener.incoming() {
+        if gate.is_closed() {
+            break;
+        }
+        let Ok(mut stream) = stream else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if gate.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            gate.active.fetch_sub(1, Ordering::SeqCst);
+            reject_now(stream);
+            continue;
+        }
+        let slot = Slot(gate.clone());
+        let handle = handle.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let gate = slot.0.clone();
+            let request = gate.authenticate(&mut stream);
+            drop(slot);
+            match request {
+                Some(request) => {
+                    let _ = stream.set_read_timeout(None);
+                    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+                    handle(request, stream);
+                }
+                None => gate.throttle.reject(stream),
+            }
+        });
+        if spawned.is_err() {
+            // No thread for it: the closure (and its slot) was dropped with the error.
+            continue;
+        }
+    }
+}
+
+/// Binds the relay on 127.0.0.1 and starts serving it. None if the listener or the token can't
+/// be created; prompts then fail closed (see `use_prompts`).
+fn start_bridge<H>(bind: impl FnOnce() -> std::io::Result<std::net::TcpListener>, handle: H) -> Option<Bridge>
+where
+    H: Fn(PromptRequest, std::net::TcpStream) + Send + Sync + 'static,
+{
+    let token = random_token()?;
+    let listener = bind().ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let gate = Gate::new(&token);
+    let serving = gate.clone();
+    let handle = std::sync::Arc::new(handle);
+    thread::Builder::new().spawn(move || serve(listener, serving, handle)).ok()?;
+    Some(Bridge { port, token, gate })
+}
+
+/// The relay for this run, started on first use. Returns its port and the secret token.
 fn bridge(app: &AppHandle) -> Option<(u16, String)> {
     let prompts = app.try_state::<Prompts>()?;
     let mut bridge = prompts.bridge.lock().ok()?;
-    if let Some(found) = bridge.clone() {
-        return Some(found);
+    if let Some(found) = bridge.as_ref().filter(|found| !found.gate.is_closed()) {
+        return Some((found.port, found.token.clone()));
     }
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
-    let token = random_token();
     let handle = app.clone();
-    let expected = token.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let handle = handle.clone();
-            let expected = expected.clone();
-            thread::spawn(move || answer_prompt(&handle, stream, &expected));
-        }
-    });
-    *bridge = Some((port, token.clone()));
-    Some((port, token))
+    let started = start_bridge(|| std::net::TcpListener::bind(("127.0.0.1", 0)), move |request, stream| answer_prompt(&handle, request, stream))?;
+    let found = (started.port, started.token.clone());
+    *bridge = Some(started);
+    Some(found)
 }
 
-fn answer_prompt(app: &AppHandle, stream: std::net::TcpStream, token: &str) {
-    use std::io::BufRead;
-    let Ok(mut writer) = stream.try_clone() else { return };
-    let mut line = String::new();
-    if std::io::BufReader::new(stream).read_line(&mut line).is_err() {
-        return;
-    }
+/// Answers one authenticated request: fills in the saved password, or asks the person.
+fn answer_prompt(app: &AppHandle, request: PromptRequest, mut writer: std::net::TcpStream) {
     let reply = |writer: &mut std::net::TcpStream, answer: Option<String>| {
         let text = serde_json::to_string(&PromptReply { answer }).unwrap_or_else(|_| "{}".into());
         let _ = writer.write_all(format!("{text}\n").as_bytes());
     };
-    let Ok(request) = serde_json::from_str::<PromptRequest>(&line) else { return reply(&mut writer, None) };
     let Some(prompts) = app.try_state::<Prompts>() else { return reply(&mut writer, None) };
-    if request.token != token {
-        return reply(&mut writer, None);
-    }
     let text = request.prompt.trim().to_owned();
     let lower = text.to_lowercase();
     // New host keys are accepted by StrictHostKeyChecking=accept-new; a *changed* key must be
@@ -241,22 +502,50 @@ fn password_for(app: &AppHandle, id: &str) -> Option<String> {
 
 /// Route `cmd`'s login prompts through the app. Returns the attempt id, to check afterwards
 /// whether the person cancelled or is still typing.
+///
+/// If the relay, the helper's path or a random attempt id isn't available, the command still
+/// runs but every prompt is refused (no port or token is passed), so key and agent logins work
+/// while a login that needs a password or code fails. It never falls back to asking elsewhere.
 fn use_prompts(app: &AppHandle, cmd: &mut Command, host: &SshHost) -> Option<String> {
-    let (port, token) = bridge(app)?;
-    let exe = std::env::current_exe().ok()?;
-    let attempt = random_token();
-    cmd.env("SSH_ASKPASS", exe)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env(PORT_ENV, port.to_string())
-        .env(TOKEN_ENV, token)
-        .env(ATTEMPT_ENV, &attempt)
-        .env(HOST_ENV, &host.id)
-        .env(LABEL_ENV, &host.name);
+    let relay = bridge(app);
+    let exe = std::env::current_exe().ok();
+    apply_prompt_env(cmd, exe, relay, random_token(), host)
+}
+
+fn apply_prompt_env(cmd: &mut Command, exe: Option<PathBuf>, relay: Option<(u16, String)>, attempt: Option<String>, host: &SshHost) -> Option<String> {
     if std::env::var_os("DISPLAY").is_none() {
         cmd.env("DISPLAY", "still:0");
     }
-    Some(attempt)
+    for name in [PORT_ENV, TOKEN_ENV, ATTEMPT_ENV, HOST_ENV, LABEL_ENV, REFUSE_ENV] {
+        cmd.env_remove(name);
+    }
+    // "force": OpenSSH asks only through SSH_ASKPASS, never on a terminal.
+    cmd.env("SSH_ASKPASS_REQUIRE", "force");
+    match (exe, relay, attempt) {
+        (Some(exe), Some((port, token)), Some(attempt)) => {
+            cmd.env("SSH_ASKPASS", exe)
+                .env(PORT_ENV, port.to_string())
+                .env(TOKEN_ENV, token)
+                .env(ATTEMPT_ENV, &attempt)
+                .env(HOST_ENV, &host.id)
+                .env(LABEL_ENV, &host.name);
+            Some(attempt)
+        }
+        (Some(exe), _, _) => {
+            // Still itself, told to refuse every prompt.
+            cmd.env("SSH_ASKPASS", exe).env(REFUSE_ENV, "1");
+            None
+        }
+        (None, _, _) => {
+            // No helper to run: point at one that can't exist, so each prompt simply fails.
+            cmd.env("SSH_ASKPASS", std::env::temp_dir().join("still-askpass-unavailable"));
+            None
+        }
+    }
 }
+
+/// Shown when a login failed while the prompt relay wasn't available.
+const NO_RELAY: &str = "Still couldn't start its sign-in prompt, so it couldn't send a password or code. Restart Still and try again.";
 
 /// True while someone is answering a prompt for this attempt (or did so in the last few minutes).
 fn prompting(app: &AppHandle, attempt: &Option<String>) -> bool {
@@ -880,19 +1169,129 @@ struct Relay {
 }
 
 struct Worker {
-    child: std::process::Child,
+    child: Tracked,
     stdin: std::sync::Arc<Mutex<std::process::ChildStdin>>,
     replies: std::sync::mpsc::Receiver<String>,
     next: u64,
 }
 
+/// A running ssh process, also listed in `Workers::live` so quitting can stop it without waiting
+/// for whoever is using it. Only ever locked briefly (to poll, kill or reap), never across a request.
+struct Tracked {
+    id: u64,
+    child: std::sync::Arc<Mutex<std::process::Child>>,
+}
+
+impl Tracked {
+    fn try_wait(&self) -> Option<std::process::ExitStatus> {
+        self.child.lock().ok().and_then(|mut child| child.try_wait().ok().flatten())
+    }
+
+    /// Stops the process, reaps it and takes it off the list.
+    fn end(self, workers: Option<&Workers>) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(workers) = workers {
+            workers.untrack(self.id);
+        }
+    }
+}
+
+/// One connection per server (`slots`), plus every ssh process started for them, including
+/// one-off commands (`live`). `stopping` is set when the app quits, so nothing new starts.
 #[derive(Default)]
-pub struct Workers(Mutex<HashMap<String, std::sync::Arc<Mutex<Option<Worker>>>>>);
+pub struct Workers {
+    slots: Mutex<HashMap<String, std::sync::Arc<Mutex<Option<Worker>>>>>,
+    live: Mutex<HashMap<u64, std::sync::Arc<Mutex<std::process::Child>>>>,
+    next: std::sync::atomic::AtomicU64,
+    stopping: std::sync::atomic::AtomicBool,
+}
+
+impl Workers {
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lists a freshly started process. If the app started quitting meanwhile, the process is
+    /// stopped at once and None comes back.
+    fn track(&self, child: std::process::Child) -> Option<Tracked> {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let child = std::sync::Arc::new(Mutex::new(child));
+        let tracked = Tracked { id, child: child.clone() };
+        let listed = self.live.lock().map(|mut live| {
+            // Checked under the lock that stop_all drains, so no process slips past it.
+            if self.is_stopping() { false } else { live.insert(id, child); true }
+        });
+        if !matches!(listed, Ok(true)) {
+            tracked.end(None);
+            return None;
+        }
+        Some(tracked)
+    }
+
+    fn untrack(&self, id: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(&id);
+        }
+    }
+
+    /// Kills and reaps every listed ssh process. It never takes a server's slot lock, so it
+    /// returns promptly even while a request (or a login prompt) is holding one; that request
+    /// then just sees its connection close.
+    pub fn stop_all(&self) {
+        let children: Vec<_> = self.live.lock().map(|mut live| live.drain().map(|(_, child)| child).collect()).unwrap_or_default();
+        for child in children {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// For the app quitting: refuse new ssh processes, then stop the running ones.
+    pub fn shut_down(&self) {
+        if let Ok(_live) = self.live.lock() {
+            self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.stop_all();
+    }
+}
 
 fn worker_slot(app: &AppHandle, id: &str) -> Option<std::sync::Arc<Mutex<Option<Worker>>>> {
     let state = app.try_state::<Workers>()?;
-    let mut map = state.0.lock().ok()?;
+    let mut map = state.slots.lock().ok()?;
     Some(map.entry(id.to_owned()).or_default().clone())
+}
+
+/// Stops Still's SSH helpers: the per-server connections and one-off commands, the relays riding
+/// on them, and the prompt relay (cancelling any prompt on screen). With `quitting`, nothing new
+/// may start afterwards. Never waits for a busy connection or a login in progress.
+fn stop_helpers(app: &AppHandle, quitting: bool) {
+    if let Some(workers) = app.try_state::<Workers>() {
+        if quitting { workers.shut_down() } else { workers.stop_all() }
+    }
+    if let Some(relays) = app.try_state::<Relays>() {
+        if let Ok(mut map) = relays.0.lock() { map.clear(); }
+    }
+    if let Some(prompts) = app.try_state::<Prompts>() {
+        prompts.shut_down();
+    }
+}
+
+/// Called when the whole app quits (`RunEvent::Exit`).
+pub fn shut_down(app: &AppHandle) {
+    stop_helpers(app, true);
+}
+
+/// Called by the page just before an update is installed. On Windows the updater closes Still
+/// straight away to run the installer, so `RunEvent::Exit` never comes; the helpers stop here.
+/// Elsewhere Still restarts after installing, which runs the usual clean-up as well. New
+/// connections are still allowed, so if installing fails Still keeps working as before.
+#[tauri::command]
+pub fn ssh_before_update(app: AppHandle) {
+    stop_helpers(&app, false);
 }
 
 fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
@@ -906,6 +1305,10 @@ fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
 }
 
 fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worker> {
+    let workers = app.try_state::<Workers>().ok_or_else(|| "WORKER: unavailable".to_string())?;
+    if workers.is_stopping() {
+        return Err("WORKER: Still is closing".into());
+    }
     let mut cmd: Command = command(program(), &std::env::temp_dir());
     let launch = format!("{}if command -v python3 >/dev/null 2>&1; then exec python3 -u -c {}; else exec sh -c {}; fi", if tty { "stty raw -echo -opost 2>/dev/null; " } else { "" }, quote(RELAY_PY), quote(WORKER_LOOP));
     cmd.args(base_args(app, host, true)?).arg(if tty { "-tt" } else { "-T" }).arg("--").arg(destination(host)).arg(format!("sh -c {}", quote(&launch)));
@@ -917,10 +1320,11 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
     })?;
     let stdin = std::sync::Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let Some(child) = workers.track(child) else { return Err("WORKER: Still is closing".into()) };
     let sessions: std::sync::Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
     let terminal_app = app.clone();
     let open_sessions = sessions.clone();
-    let mut stderr = child.stderr.take().unwrap();
     let (sender, replies) = std::sync::mpsc::channel::<String>();
     thread::spawn(move || {
         use base64::Engine;
@@ -978,7 +1382,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
             Ok(_) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if matches!(child.try_wait(), Ok(Some(_))) || (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330) {
+                if child.try_wait().is_some() || (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330) {
                     break false;
                 }
             }
@@ -992,11 +1396,14 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
         }
         return Ok(Worker { child, stdin, replies, next: 1 });
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    child.end(Some(&workers));
     let stderr = errors.lock().map(|text| text.clone()).unwrap_or_default();
     if cancelled(app, &attempt) {
         Err("LOGIN: Login cancelled.".into())
+    } else if workers.is_stopping() {
+        Err("WORKER: Still is closing".into())
+    } else if attempt.is_none() && stderr.contains("Permission denied") {
+        Err(format!("LOGIN: {NO_RELAY}"))
     } else if stderr.trim().is_empty() {
         Err("WORKER: no reply".into())
     } else {
@@ -1056,9 +1463,8 @@ pub(crate) fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<
                 Ok(result) => return result,
                 Err(reason) => {
                     // The connection broke (or hung): drop it and try once more on a new one.
-                    if let Some(mut dead) = guard.take() {
-                        let _ = dead.child.kill();
-                        let _ = dead.child.wait();
+                    if let Some(dead) = guard.take() {
+                        dead.child.end(app.try_state::<Workers>().as_deref());
                     }
                     if reason == "timeout" {
                         return Err("The server took too long to answer.".into());
@@ -1077,9 +1483,8 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
     }
     if let Some(slot) = worker_slot(app, id) {
         if let Ok(mut guard) = slot.lock() {
-            if let Some(mut worker) = guard.take() {
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
+            if let Some(worker) = guard.take() {
+                worker.child.end(app.try_state::<Workers>().as_deref());
             }
         }
     }
@@ -1087,6 +1492,10 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
 
 /// Run a short script on the server with a one-off ssh command.
 fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
+    let workers = app.try_state::<Workers>().ok_or_else(|| "Still is closing.".to_string())?;
+    if workers.is_stopping() {
+        return Err("Still is closing.".into());
+    }
     let mut cmd: Command = command(program(), &std::env::temp_dir());
     cmd.args(base_args(app, host, true)?).arg("--").arg(destination(host)).arg(script);
     let attempt = use_prompts(app, &mut cmd, host);
@@ -1102,6 +1511,7 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     }
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
+    let Some(child) = workers.track(child) else { return Err("Still is closing.".into()) };
     let out = thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
@@ -1114,21 +1524,23 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     });
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(err)? {
+        if let Some(status) = child.try_wait() {
             break status;
         }
-        if Instant::now() > deadline && !prompting(app, &attempt) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("The server took too long to answer.".into());
+        if workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
+            let closing = workers.is_stopping();
+            child.end(Some(&workers));
+            return Err(if closing { "Still is closing." } else { "The server took too long to answer." }.into());
         }
         thread::sleep(Duration::from_millis(15));
     };
+    child.end(Some(&workers));
     let bytes = out.join().unwrap_or_default();
     let stderr = errors.join().unwrap_or_default();
     match status.code() {
         Some(0) => Ok(bytes),
         Some(255) if cancelled(app, &attempt) => Err("Login cancelled.".into()),
+        Some(255) if attempt.is_none() && stderr.contains("Permission denied") => Err(NO_RELAY.into()),
         Some(255) => Err(friendly(&stderr)),
         _ => Err(stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The remote command failed.").trim().to_owned()),
     }
@@ -1581,11 +1993,11 @@ pub fn relay_terminal(app: &AppHandle, store: &Store, host_id: &str, id: &str, c
 
 /// Login prompts for an interactive ssh in a terminal go through the app too, so a saved
 /// password is filled in for you.
+/// If the relay isn't available these settings refuse every prompt (see `use_prompts`), as for
+/// every other SSH command.
 pub fn prompt_env(app: &AppHandle, host: &SshHost) -> Vec<(String, String)> {
     let mut probe = Command::new("ssh");
-    if use_prompts(app, &mut probe, host).is_none() {
-        return Vec::new();
-    }
+    use_prompts(app, &mut probe, host);
     probe.get_envs().filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))).collect()
 }
 
@@ -2162,4 +2574,394 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
         crate::tests::emit_report(&events, report_id, "pytest".into(), results, None);
         Ok((code, Vec::new()))
     })
+}
+
+// ---- Step 7: the prompt relay's token, gate and clean-up ------------------------------------
+
+#[cfg(test)]
+mod step7_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    const OK_REPLY: &[u8] = b"{\"answer\":\"ok\"}\n";
+
+    /// A relay whose handler answers every authenticated request with "ok".
+    fn relay() -> Bridge {
+        start_bridge(
+            || TcpListener::bind(("127.0.0.1", 0)),
+            |_request, mut stream: TcpStream| {
+                let _ = stream.write_all(OK_REPLY);
+            },
+        )
+        .expect("relay starts")
+    }
+
+    fn request(token: &str, prompt: &str) -> Vec<u8> {
+        let mut line = serde_json::to_vec(&serde_json::json!({ "token": token, "attempt": "a", "host": "h", "label": "l", "prompt": prompt })).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    /// Sends `bytes` and reads until the relay closes. Returns the reply and how long it took.
+    fn ask(port: u16, bytes: &[u8]) -> (Vec<u8>, Duration) {
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = stream.write_all(bytes);
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        (reply, started.elapsed())
+    }
+
+    #[test]
+    fn tokens_are_64_lowercase_hex_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let token = random_token().expect("system randomness");
+            assert_eq!(token.len(), 64);
+            assert!(token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{token}");
+            assert!(seen.insert(token), "duplicate token");
+        }
+    }
+
+    #[test]
+    fn token_comparison() {
+        let token = random_token().unwrap();
+        assert!(tokens_match(token.as_bytes(), token.as_bytes()));
+        let mut other = token.clone().into_bytes();
+        other[63] = if other[63] == b'0' { b'1' } else { b'0' };
+        assert!(!tokens_match(&other, token.as_bytes()));
+        assert!(!tokens_match(&token.as_bytes()[..63], token.as_bytes()));
+        assert!(!tokens_match(format!("{token}0").as_bytes(), token.as_bytes()));
+        assert!(!tokens_match(b"", token.as_bytes()));
+        assert!(!tokens_match(b"", b""), "an empty expected token never matches");
+        assert!(!tokens_match(b"x", b""));
+    }
+
+    #[test]
+    fn the_rejection_reply_matches_a_cancelled_prompt() {
+        let cancelled = format!("{}\n", serde_json::to_string(&PromptReply { answer: None }).unwrap());
+        assert_eq!(cancelled.as_bytes(), REJECT_REPLY);
+    }
+
+    #[test]
+    fn a_request_with_the_right_token_is_answered_at_once() {
+        let bridge = relay();
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, OK_REPLY);
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    #[test]
+    fn every_bad_request_gets_the_same_reply_and_a_closed_connection() {
+        let bridge = relay();
+        let wrong = random_token().unwrap();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("wrong token", request(&wrong, "Password:")),
+            ("empty token", request("", "Password:")),
+            ("short token", request(&bridge.token[..32], "Password:")),
+            ("missing token", b"{\"attempt\":\"a\",\"host\":\"h\",\"label\":\"l\",\"prompt\":\"Password:\"}\n".to_vec()),
+            ("broken JSON", b"{\"token\": \n".to_vec()),
+            ("not JSON", b"hello\n".to_vec()),
+            ("empty line", b"\n".to_vec()),
+            ("no newline before closing", request(&bridge.token, "Password:").split_last().unwrap().1.to_vec()),
+        ];
+        for (name, bytes) in cases {
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            stream.write_all(&bytes).unwrap();
+            if name == "no newline before closing" {
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_size_limit_is_enforced_while_reading() {
+        let bridge = relay();
+        // Exactly MAX_REQUEST bytes before the newline is accepted.
+        let base = request(&bridge.token, "").len() - 1;
+        let fits = request(&bridge.token, &"p".repeat(MAX_REQUEST - base));
+        assert_eq!(fits.len(), MAX_REQUEST + 1);
+        assert_eq!(ask(bridge.port, &fits).0, OK_REPLY);
+        // One more byte is refused.
+        let over = request(&bridge.token, &"p".repeat(MAX_REQUEST - base + 1));
+        assert_eq!(ask(bridge.port, &over).0, REJECT_REPLY);
+        // A line that never ends is refused as soon as it passes the limit, without waiting for a
+        // newline, the end of the stream or the read timeout.
+        let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let started = Instant::now();
+        let _ = stream.write_all(&vec![b'x'; MAX_REQUEST + 2048]);
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(started.elapsed() < READ_TIMEOUT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_after_the_read_timeout() {
+        let bridge = relay();
+        let (reply, took) = ask(bridge.port, b"");
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took >= READ_TIMEOUT && took < READ_TIMEOUT + Duration::from_secs(3), "{took:?}");
+        // A connection that sends part of a line and then stalls is also closed on time.
+        let (reply, took) = ask(bridge.port, b"{\"token\":");
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took >= READ_TIMEOUT && took < READ_TIMEOUT + Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn failed_tokens_are_throttled_with_a_growing_delay_up_to_two_seconds() {
+        let bridge = relay();
+        let wrong = request(&random_token().unwrap(), "Password:");
+        let floor = Duration::from_millis(20);
+        for expected in [250u64, 500, 1000, 2000, 2000] {
+            let (reply, took) = ask(bridge.port, &wrong);
+            assert_eq!(reply, REJECT_REPLY);
+            let expected = Duration::from_millis(expected);
+            assert!(took + floor >= expected && took < expected + Duration::from_millis(600), "expected about {expected:?}, took {took:?}");
+        }
+        assert_eq!(throttle_delay(1), Duration::from_millis(250));
+        assert_eq!(throttle_delay(100), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn a_correct_request_is_not_slowed_by_failures() {
+        let bridge = relay();
+        // Many failures in flight at once, more than there are connection slots.
+        let wrong = request(&random_token().unwrap(), "Password:");
+        let mut pending = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS + 8) {
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.write_all(&wrong).unwrap();
+            pending.push(stream);
+        }
+        thread::sleep(Duration::from_millis(200));
+        // Throttled connections hold no slot, so the correct request gets in, and isn't delayed.
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, OK_REPLY);
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        // The failures all get the rejection reply in the end.
+        for mut stream in pending {
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY);
+        }
+    }
+
+    #[test]
+    fn at_most_32_connections_are_read_at_once_and_slots_come_back() {
+        let bridge = relay();
+        // Fill every slot with a connection that sends nothing.
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), MAX_CONNECTIONS);
+        // One more is refused at once with the same reply, even with the right token.
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        // The idle ones are dropped after the read timeout, which frees their slots.
+        thread::sleep(READ_TIMEOUT + Duration::from_millis(500));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(ask(bridge.port, &request(&bridge.token, "Password:")).0, OK_REPLY);
+        drop(idle);
+    }
+
+    #[test]
+    fn closing_the_gate_stops_the_listener() {
+        let bridge = relay();
+        assert_eq!(ask(bridge.port, &request(&bridge.token, "Password:")).0, OK_REPLY);
+        bridge.gate.close(bridge.port);
+        assert!(bridge.gate.is_closed());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(("127.0.0.1", bridge.port)).is_ok() {
+            assert!(Instant::now() < deadline, "the old port still accepts connections");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn each_relay_has_its_own_port_and_token() {
+        let first = relay();
+        let second = relay();
+        assert_ne!(first.port, second.port);
+        assert_ne!(first.token, second.token);
+        // One relay's token is useless on the other.
+        assert_eq!(ask(second.port, &request(&first.token, "Password:")).0, REJECT_REPLY);
+    }
+
+    fn envs(cmd: &Command) -> HashMap<String, Option<String>> {
+        cmd.get_envs().map(|(key, value)| (key.to_string_lossy().into_owned(), value.map(|value| value.to_string_lossy().into_owned()))).collect()
+    }
+
+    fn host() -> SshHost {
+        SshHost { id: "saved:1".into(), name: "Test".into(), host: "example.invalid".into(), source: "saved".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_failed_bind_starts_no_relay() {
+        let started = start_bridge(|| Err(std::io::Error::other("bind refused")), |_request, _stream: TcpStream| {});
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn without_a_relay_prompts_are_refused_and_no_secret_is_passed() {
+        let exe = PathBuf::from("/opt/still/still-ide");
+        for (relay, attempt) in [(None, random_token()), (Some((1234u16, random_token().unwrap())), None), (None, None)] {
+            let mut cmd = Command::new("ssh");
+            cmd.env(TOKEN_ENV, "inherited").env(PORT_ENV, "1");
+            assert_eq!(apply_prompt_env(&mut cmd, Some(exe.clone()), relay, attempt, &host()), None);
+            let env = envs(&cmd);
+            for name in [PORT_ENV, TOKEN_ENV, ATTEMPT_ENV, HOST_ENV, LABEL_ENV] {
+                assert_eq!(env.get(name), Some(&None), "{name} must be removed");
+            }
+            assert_eq!(env.get(REFUSE_ENV), Some(&Some("1".into())));
+            assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+            assert_eq!(env.get("SSH_ASKPASS"), Some(&Some(exe.to_string_lossy().into_owned())));
+        }
+        // Without Still's own path, the helper points at one that can't exist.
+        let mut cmd = Command::new("ssh");
+        assert_eq!(apply_prompt_env(&mut cmd, None, Some((1234, random_token().unwrap())), random_token(), &host()), None);
+        let env = envs(&cmd);
+        assert_eq!(env.get(TOKEN_ENV), Some(&None));
+        assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+        let helper = env.get("SSH_ASKPASS").cloned().flatten().unwrap();
+        assert!(helper.ends_with("still-askpass-unavailable") && !std::path::Path::new(&helper).exists());
+    }
+
+    #[test]
+    fn with_a_relay_the_helper_gets_its_port_and_token() {
+        let token = random_token().unwrap();
+        let attempt = random_token().unwrap();
+        let mut cmd = Command::new("ssh");
+        cmd.env(REFUSE_ENV, "1");
+        let got = apply_prompt_env(&mut cmd, Some(PathBuf::from("/opt/still/still-ide")), Some((4321, token.clone())), Some(attempt.clone()), &host());
+        assert_eq!(got, Some(attempt.clone()));
+        let env = envs(&cmd);
+        assert_eq!(env.get(PORT_ENV), Some(&Some("4321".into())));
+        assert_eq!(env.get(TOKEN_ENV), Some(&Some(token)));
+        assert_eq!(env.get(ATTEMPT_ENV), Some(&Some(attempt)));
+        assert_eq!(env.get(HOST_ENV), Some(&Some("saved:1".into())));
+        assert_eq!(env.get(REFUSE_ENV), Some(&None));
+        assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+    }
+
+    /// A harmless local process standing in for ssh: it just waits.
+    fn fake_child() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("fake child starts")
+    }
+
+    fn fake_worker(workers: &Workers) -> Worker {
+        let mut child = fake_child();
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let (_sender, replies) = std::sync::mpsc::channel();
+        Worker { child: workers.track(child).unwrap(), stdin, replies, next: 1 }
+    }
+
+    #[test]
+    fn stop_all_returns_promptly_while_a_request_holds_the_worker_lock() {
+        let workers = Arc::new(Workers::default());
+        let worker = fake_worker(&workers);
+        let handle = worker.child.child.clone();
+        let slot: Arc<Mutex<Option<Worker>>> = Arc::new(Mutex::new(Some(worker)));
+        workers.slots.lock().unwrap().insert("host".into(), slot.clone());
+        // A "request" (or a login prompt) holds the server's lock for a long time.
+        let (held, holding) = std::sync::mpsc::channel();
+        let busy = slot.clone();
+        let holder = thread::spawn(move || {
+            let _guard = busy.lock().unwrap();
+            held.send(()).unwrap();
+            thread::sleep(Duration::from_secs(8));
+        });
+        holding.recv().unwrap();
+        let started = Instant::now();
+        workers.stop_all();
+        assert!(started.elapsed() < Duration::from_secs(2), "stop_all waited {:?}", started.elapsed());
+        assert!(handle.lock().unwrap().try_wait().unwrap().is_some(), "the worker's process was stopped");
+        assert!(workers.live.lock().unwrap().is_empty());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn shut_down_stops_every_process_and_refuses_new_ones() {
+        let workers = Workers::default();
+        let one = fake_worker(&workers);
+        let two = workers.track(fake_child()).unwrap();
+        let (a, b) = (one.child.child.clone(), two.child.clone());
+        workers.shut_down();
+        assert!(workers.is_stopping());
+        assert!(a.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(b.lock().unwrap().try_wait().unwrap().is_some());
+        // A process started after quitting began is stopped straight away.
+        let late = fake_child();
+        let pid = late.id();
+        assert!(workers.track(late).is_none());
+        assert!(workers.live.lock().unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            let alive = Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|status| status.success()).unwrap_or(false);
+            assert!(!alive, "the late process is gone");
+        }
+        let _ = pid;
+    }
+
+    #[test]
+    fn stop_all_without_quitting_still_allows_new_connections() {
+        let workers = Workers::default();
+        let one = workers.track(fake_child()).unwrap();
+        workers.stop_all();
+        assert!(!workers.is_stopping());
+        assert!(one.try_wait().is_some());
+        let two = workers.track(fake_child()).expect("new processes are still allowed");
+        two.end(Some(&workers));
+        assert!(workers.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ending_a_process_takes_it_off_the_list() {
+        let workers = Workers::default();
+        let tracked = workers.track(fake_child()).unwrap();
+        assert_eq!(workers.live.lock().unwrap().len(), 1);
+        tracked.end(Some(&workers));
+        assert!(workers.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shutting_down_the_prompts_closes_the_relay_and_cancels_waiting_prompts() {
+        let prompts = Prompts::default();
+        let bridge = relay();
+        let (port, gate) = (bridge.port, bridge.gate.clone());
+        *prompts.bridge.lock().unwrap() = Some(bridge);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        prompts.waiting.lock().unwrap().insert(1, sender);
+        prompts.shut_down();
+        assert!(gate.is_closed());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        assert!(prompts.bridge.lock().unwrap().is_none());
+        assert!(prompts.waiting.lock().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

@@ -34,6 +34,8 @@ webpki-roots = "1"
 
 # Hashes and random ids for the assistant's approved file operations (the ring version rustls already uses).
 ring = "0.17"
+# Constant-time comparison of the SSH prompt relay's token (ssh.rs; already in Cargo.lock through rustls).
+subtle = "2.6"
 
 # Opening files without following links, and asking where an open file really is (safe_fs.rs).
 [target.'cfg(unix)'.dependencies]

@@ -12,8 +12,10 @@ and what is still assumed, unverified or limited. It is updated with every step.
 - **Assumptions** are relied on but not tested. **Unverified** items could not be run anywhere
   yet. **Known limitations** are accepted gaps.
 
-All work is on the branch `security/step1-windows-credential-tests`. Nothing has been merged into
-`main`, released, tagged or added to the updater manifest.
+Steps 1–5 are on the branch `security/step1-windows-credential-tests`. Step 6 is on
+`security/step6-run-env` (one commit on top of it) and Step 7 on `security/step7-ssh-token` (one
+commit on top of Step 6). Nothing has been merged into `main`, released, tagged or added to the
+updater manifest.
 
 | Step | Topic | Status | Commit | CI |
 |---|---|---|---|---|
@@ -24,8 +26,8 @@ All work is on the branch `security/step1-windows-credential-tests`. Nothing has
 | 3-local | Detect or refuse metadata loss in Step 3's local atomic swap | Scheduled | | |
 | 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
-| 6 | Run environment variables in the credential store | Implemented and tested locally on branch `security/step6-run-env` (separate worktree from `f74ee5f`); not committed, CI not run | | |
-| 7 | SSH helper token, safe exit clean-up | Not started | | |
+| 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
+| 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally, CI not run | see Step 7 | |
 | 8 | Signing-key permissions (verified ACLs) | Not started | | |
 | 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
 
@@ -697,7 +699,7 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
   removed key from being used.
 - 3-local stays scheduled and separate; it isn't part of Step 5.
 
-## Step 6: Run environment variables in the credential store (not committed; no CI run yet)
+## Step 6: Run environment variables in the credential store (`39bb686`; no CI run yet)
 
 **Process note**
 
@@ -1287,3 +1289,157 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
 - **The `simfourth` database-login failure** was seen during the first implementation's regression and
   also happened on pristine `f74ee5f`. It didn't happen in the final regression. Its cause is unknown;
   it looks intermittent.
+
+---
+
+## Step 7: SSH helper token and safe exit clean-up (branch `security/step7-ssh-token`; no CI run yet)
+
+**Findings (audit at `39bb686`)**
+
+- When a server asks for a password or code, OpenSSH runs Still itself as its askpass helper. The
+  helper sends the prompt and a token to a listener on `127.0.0.1` and prints the answer. For a
+  password prompt Still answers by itself with the password saved this session, so anyone holding
+  the token and a host id could get that password without anything appearing on screen.
+- The token came from the standard library's hash function (fed with the process id and the time).
+  It is seeded with a secret random key, so there is no evidence it was practically guessable, but its
+  strength rested on a standard-library detail rather than on a secure random source.
+- The token was compared with `!=` (not constant-time).
+- The listener started one thread per connection with no limit, and read each request with
+  `read_line` without a timeout or a size limit. Failed tokens were not slowed down. The listener is
+  reachable by every user of the machine.
+- Quitting stopped terminals, jobs, language servers, notebooks and port forwards, but not the
+  per-server SSH connections. They ended only because their input pipe closed with the process.
+- On Windows, installing an update ends the process with `std::process::exit(0)` from the updater
+  plugin, so the quit handler never runs on that path.
+- If the listener couldn't start, SSH commands ran without Still's prompt handling.
+
+**What is implemented** (`src-tauri/src/ssh.rs` unless stated)
+
+- **Token:** 32 bytes from `ring::rand::SystemRandom` (the operating system's secure random source,
+  through `getrandom`), as 64 lowercase hex characters. If randomness isn't available there is no
+  weaker fallback: prompts fail closed (below). The per-attempt id uses the same function.
+- **Comparison:** constant-time with `subtle` (`ConstantTimeEq`), after a length check; the length is
+  public. An empty expected token never matches. `subtle` 2.6.1 was already in `Cargo.lock` through
+  rustls; it is now a direct dependency (`Cargo.toml`), with nothing new downloaded.
+- **Listener limits:**
+  - A request is one line of at most 8 KiB, read in pieces with the limit checked while reading. A
+    line that passes the limit is refused at once, without waiting for a newline or the end of the
+    stream.
+  - The whole request must arrive within 5 seconds (one deadline, not per read).
+  - At most 32 connections are read and checked at once. A connection beyond that gets the rejection
+    reply immediately. A connection stops counting as soon as its token is accepted, so an
+    authenticated prompt waiting for the person doesn't take a slot.
+  - Every rejection (timeout, too long, broken JSON, missing, empty or wrong token, and every slot
+    busy) gets the same reply, `{"answer":null}` and a newline, byte for byte the reply to a cancelled
+    prompt, and the connection is closed. The checks after the token (refusing host-key questions,
+    filling in the saved password) are unchanged.
+  - Failed requests are throttled: their reply waits 250 ms, 500 ms, 1 s, then 2 s while failures
+    keep coming, back to 250 ms after 30 seconds without one. A throttled connection is handed to a
+    single queue thread and releases its slot first, so failures can't fill the slots for longer than
+    the 5-second read limit, and they never delay a request with the right token. Up to 256
+    connections can wait in the queue; beyond that the reply goes at once.
+- **Per run:** the relay starts on the first login prompt of a run, with a new port and token, and
+  stays for the rest of the run. Closing it (on quit, or before an update) wakes its accept loop so
+  the listener is dropped; a later login starts a new relay with a new port and token.
+- **Fail closed:** if the relay, Still's own path or a random attempt id isn't available, SSH still
+  runs (so key and agent logins work) but with `SSH_ASKPASS_REQUIRE=force` and a helper that refuses
+  every prompt (`STILL_ASKPASS_REFUSE`); no port or token is passed. OpenSSH then never asks any
+  other way, so a login that needs a password or code fails with "Still couldn't start its sign-in
+  prompt…". This applies to interactive SSH terminals too.
+- **Exit clean-up:**
+  - Every ssh process Still starts for a server connection or a one-off command is listed with its
+    own small lock, separate from the server's connection lock. `Workers::stop_all` kills and reaps
+    them without taking the connection lock, so it returns at once even while a request or a login
+    prompt (up to 330 seconds) holds that lock; the interrupted request just sees the connection
+    close.
+  - On `RunEvent::Exit` (`main.rs`), `ssh::shut_down` refuses new ssh processes, stops the listed
+    ones, clears the relays and closes the prompt relay, cancelling any prompt on screen.
+  - Going Home, switching projects and the overview call none of this, so remote sessions continue
+    as before. `ControlPersist=300` is unchanged.
+- **Windows update path:** the page now downloads the update, then, on Windows only, calls
+  `ssh_before_update`, then installs (`src/updates.ts`; `download` + `install` instead of
+  `downloadAndInstall`, same behaviour otherwise). `ssh_before_update` does the same clean-up but
+  still allows new connections, so if installing fails Still keeps working. On macOS and Linux the
+  restart after installing runs the normal quit clean-up.
+
+**Security properties and their limits**
+
+- **What this protects against:** other users of the same machine (who can reach `127.0.0.1`) and
+  blind guessing of the token.
+- **What it doesn't:** malware running as the same user. The token travels in the environment of
+  the `ssh` process and of the helper, which other processes of the same user can read (for example
+  through `/proc/<pid>/environ` on Linux), and such a process can read Still's memory anyway. A
+  different channel would be needed to change that; it is out of scope.
+- **`SendEnv`:** an SSH configuration with `SendEnv *` (or a pattern matching `STILL_*`) would send
+  `STILL_ASKPASS_TOKEN` to the server, if the server also accepts it (`AcceptEnv`). That is rare;
+  the token is only useful for this run and only on `127.0.0.1` of this machine.
+- **Denial of service by a local user:** another user can still occupy the 32 read slots (each for at
+  most 5 seconds at a time) and so make login prompts fail while they keep doing it. This can't be
+  prevented on a shared loopback port; it reveals nothing.
+
+**Known limitations**
+
+- On macOS and Linux the shared master connection (`ControlPersist=300`) is a separate background
+  process and stays up to 300 seconds after quitting, by design.
+- The Windows update path stops only Still's SSH helpers. Terminals, running jobs and the other quit
+  clean-ups are still skipped there, as before (outside Step 7's scope).
+- A process killed from outside (Task Manager, `kill -9`) runs no clean-up; its ssh children end when
+  their input pipe closes.
+- Deleting a server still leaves its connection running until quit, and the per-attempt records are
+  never pruned (D5 and R4 in the audit; left out by decision).
+
+**Tests added** (`ssh::step7_tests`, 20 tests; they use a local test listener and harmless stand-in
+processes, never a server)
+
+- Tokens: 64 lowercase hex characters, no duplicates in 10,000.
+- Comparison: equal, unequal, shorter, longer, empty, and empty expected.
+- The rejection reply is byte for byte the cancelled-prompt reply.
+- A right token is answered at once; a wrong, empty, short or missing token, broken JSON, plain text,
+  an empty line and a line closed without a newline all get the same reply and a closed connection.
+- Exactly 8 KiB is accepted and one byte more refused; an endless line is refused before the read
+  timeout.
+- An idle connection, and one that stalls mid-line, are closed after 5 seconds.
+- The throttle grows 250 ms → 500 ms → 1 s → 2 s and stays at 2 s.
+- With 40 failures in flight (more than the 32 slots), a right token still gets in at once.
+- 32 idle connections fill the slots, a 33rd is refused at once, and the slots come back after the
+  timeout.
+- Closing the gate stops the listener; each relay has its own port and token, and one relay's token
+  is refused by another.
+- A failed bind starts no relay; without a relay (or attempt id, or helper path) no port or token is
+  passed and every prompt is refused; with one, the helper gets its port, token and attempt.
+- `stop_all` returns in under 2 seconds while another thread holds the server's lock (a stand-in
+  process is stopped); `shut_down` stops everything and refuses processes started afterwards;
+  `stop_all` alone still allows new ones; ending a process unlists it.
+- Shutting down the prompts closes the relay and cancels a waiting prompt.
+
+**Local results** (Linux container, worktree binary; not CI evidence)
+
+- `cargo test`: 349 passed, 0 failed, 2 ignored (the existing ignored tests); Step 7's 20 pass.
+- Mutation checks, each restored afterwards: removing the throttle delay, dropping the size check,
+  making `stop_all` wait for the connection locks, and keeping the slot during the throttle each make
+  the matching test fail.
+- `cargo check --target x86_64-pc-windows-gnu --all-targets` passes. The macOS target can't be
+  checked here (its C build step needs Apple's toolchain).
+- Clippy: no new warning (the one in `ssh.rs` is existing code).
+- TypeScript check passes; `test:sensitive` 79/79, `test:agent` 35/35, `test:run-env` 39/39.
+- Desktop sims against the local test servers (fake credentials only):
+  - New `simstep7` 29/29: password login through the relay; the worker carries a 64-character hex
+    token; a wrong token gets the null reply after the throttle delay, malformed and over-long input
+    the same reply, and a right token is not throttled; no prompt appears from the probes; the token
+    is not in the page, its local storage or the app's output; going Home keeps the same worker
+    process, and coming back needs no password; `ssh_before_update` stops the worker and closes the
+    relay, after which files still open over a new connection with a new port and token and the old
+    token is refused; after **Quit** no worker or one-off ssh process of Still remains (one shared
+    master stays, as designed) and the old relay port refuses connections.
+  - Regression: `simtwostep` 10/10 (password then verification code, wrong code, terminal on the
+    same connection), `simconnect` 8/8, `simstep3a` 15/15, `simremote2` 9/9, `simrdebug` 9/9.
+  - Test-environment notes: this container had lost the two-step test server's PAM configuration,
+    which was restored before `simtwostep` passed. Earlier sims had left Step 6 run-variable index
+    files behind; they were moved aside, and `simrdebug` was run from a copy that accepts Step 6's
+    resulting "record missing" banner. Neither was a Step 7 defect.
+
+**Unverified**
+
+- Anything on Windows or macOS at runtime: CI hasn't run (the Actions allowance is used up), and no
+  Windows manual check has been done yet.
+- The Windows update path (`ssh_before_update` before the installer) on a real update.

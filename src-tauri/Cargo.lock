@@ -4731,6 +4731,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-words",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
