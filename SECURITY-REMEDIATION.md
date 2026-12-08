@@ -27,7 +27,7 @@ updater manifest.
 | 4 | History and backup filtering, safe quarantine clean-up | Done (all three platforms pass in run #31) | `4777fd9` | [run #31](https://github.com/Yuyao24/Still-IDE/actions/runs/46926482296) |
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
-| 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally, CI not run | see Step 7 | |
+| 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Not started | | |
 | 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
 
@@ -1438,8 +1438,20 @@ processes, never a server)
     files behind; they were moved aside, and `simrdebug` was run from a copy that accepts Step 6's
     resulting "record missing" banner. Neither was a Step 7 defect.
 
+**Manual Windows runtime results** (done by hand on a Windows PC, with a local release build of
+commit `e4e8372` made with `npm run tauri build -- --no-bundle`, against a password-protected SSH
+server; not CI evidence)
+
+- The Windows release build completed, and Still launched.
+- Password-protected SSH sign-in through Still's own prompt worked.
+- Remote files and the remote terminal worked.
+- Going Home and reopening the same remote project (Connect to server, same address and folder)
+  kept the session: no second password prompt.
+- A normal **Quit** left no `ssh.exe` and no `still-ide.exe` helper process (Task Manager).
+- Ending Still from Task Manager (force quit, so no clean-up runs) left no `ssh.exe` process either.
+
 **Unverified**
 
-- Anything on Windows or macOS at runtime: CI hasn't run (the Actions allowance is used up), and no
-  Windows manual check has been done yet.
-- The Windows update path (`ssh_before_update` before the installer) on a real update.
+- Windows CI: Step 7's Rust tests haven't run on Windows in CI (the Actions allowance is used up).
+- macOS: no build or test has run (CI not run; the macOS target can't be checked locally).
+- The Windows update path (`ssh_before_update` before the installer) during a real update.
