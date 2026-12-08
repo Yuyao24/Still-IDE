@@ -13,8 +13,8 @@ and what is still assumed, unverified or limited. It is updated with every step.
   yet. **Known limitations** are accepted gaps.
 
 Steps 1–5 are on the branch `security/step1-windows-credential-tests`. Step 6 is on
-`security/step6-run-env` (one commit on top of it) and Step 7 on `security/step7-ssh-token` (one
-commit on top of Step 6). Nothing has been merged into `main`, released, tagged or added to the
+`security/step6-run-env` (one commit on top of it), Step 7 on `security/step7-ssh-token` (on top of
+Step 6) and Step 8 on `security/step8-signing-key-permissions` (on top of Step 7). Nothing has been merged into `main`, released, tagged or added to the
 updater manifest.
 
 | Step | Topic | Status | Commit | CI |
@@ -28,7 +28,7 @@ updater manifest.
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
-| 8 | Signing-key permissions (verified ACLs) | Not started | | |
+| 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux, Windows code compiled only, CI not run | see Step 8 | |
 | 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
 
 ---
@@ -1455,3 +1455,142 @@ server; not CI evidence)
 - Windows CI: Step 7's Rust tests haven't run on Windows in CI (the Actions allowance is used up).
 - macOS: no build or test has run (CI not run; the macOS target can't be checked locally).
 - The Windows update path (`ssh_before_update` before the installer) during a real update.
+
+---
+
+## Step 8: Signing-key permissions (branch `security/step8-signing-key-permissions`; no CI run yet)
+
+**Findings (audit at `5eb3d51`)**
+
+- Still signs commits with its own SSH key, `~/.ssh/still_signing` (made by `ssh-keygen` with no
+  passphrase; git uses it through `gpg.format ssh`). Still never checked or set who could read the
+  private key file.
+- macOS and Linux: the mode was whatever `ssh-keygen` chose (normally 0600), never checked.
+- Windows: the file inherited the permissions of `%USERPROFILE%\.ssh` (typically you, SYSTEM and
+  Administrators). Nothing applied or verified an access list.
+- A key made by an earlier version was reused as it was and never looked at again.
+- Nothing refused a symbolic link or junction in place of the key, so a permission change would
+  have followed it to another file.
+
+**Decisions** (approved before implementation)
+
+1. If the private key can't be protected **and** independently verified, signing is not turned on
+   and git's settings are not changed; Settings shows the reason. (Stricter than the roadmap's
+   "warn and keep signing".)
+2. Windows uses the Windows API directly: the user's SID from the process token, and the access
+   list set on an open handle. No `whoami`, no `icacls`, no shell.
+3. Verification checks inheritance, the single rule, full control, the owner and effective access.
+4. Keys from earlier versions are checked read-only when Settings opens; Settings shows a warning
+   and an explicit "Protect the key file" action. Opening Settings never changes permissions.
+5. The roadmap's sentence "The key has no passphrase. It can sign commits but can't sign in or
+   push." is shown next to the signing toggle.
+
+**What is implemented**
+
+- **`src-tauri/src/key_protect.rs`** (new): `protect` (restrict, then verify independently; success
+  only after verification), `check` (verify only) and `refuse_link`. Neither reads, copies, moves,
+  deletes or recreates the key. Failure reasons are short ("its permissions are 644, not 600", "it
+  is a link, not a file", "Everyone can still open it") and never contain any part of the key.
+- **macOS and Linux:**
+  - The file must be a regular file owned by this user; a symbolic link is refused (`lstat`).
+  - It is opened with `O_NOFOLLOW` (nothing is read), the mode set to 0600 on that handle, and the
+    result verified on the handle **and** through the path, which must still name the same file
+    (device and inode). The mode must be exactly 0600; any other bit fails.
+  - The public key is left alone (normally 0644).
+- **Windows:**
+  - The user's SID comes from the process token (`OpenProcessToken`, `GetTokenInformation`).
+  - The file is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link or junction is
+    opened itself, never followed, and then refused; a directory is refused.
+  - `SetSecurityInfo` on that handle sets the owner to the user's SID and a protected access list
+    (no inheritance) with one rule: allow full control (`FILE_ALL_ACCESS`) to that SID.
+  - Then `GetSecurityInfo` reads it back and every rule is checked: the owner is the user's SID;
+    the access list is protected; there is exactly one rule; it is a plain allow rule (not
+    inherit-only) for the user's SID with full control; and `GetEffectiveRightsFromAclW` gives the
+    user read and write, and Everyone, Authenticated Users and Users nothing. A successful
+    `SetSecurityInfo` is never taken as proof.
+- **Turning signing on** (`signing_enable`, `git.rs`): links at the private or public key's place
+  are refused first; a missing key is made with `ssh-keygen` as before; then the private key is
+  protected and verified; only then is a missing public key rebuilt and git's three settings
+  written. Any failure before that returns "Couldn't restrict who can read the signing key file
+  (reason), so Still didn't turn signing on or change your git settings." An existing key is never
+  deleted, recreated or rewritten (a key made just before a failure is kept, unchanged, for the
+  next attempt).
+- **Status** (`git_signing`): when git's `user.signingkey` is Still's key, `protection` is
+  "protected" or "needed: reason", from the read-only check.
+- **Explicit action** (`git_signing_protect`, new command): protects and verifies Still's key file
+  and changes nothing else.
+- **Settings** (`src/SettingsView.tsx`): the passphrase sentence; "Only your account can read the
+  key file." when protected; otherwise a warning with the reason, "Still hasn't changed it.", and a
+  "Protect the key file" button.
+- **`src-tauri/Cargo.toml`:** three more features of the same `windows-sys` 0.60 crate
+  (`Win32_Security`, `Win32_Security_Authorization`, `Win32_System_Threading`); no new package,
+  `Cargo.lock` unchanged.
+
+**Known limitations**
+
+- **Windows administrators** can always take ownership of a file and change its access list. The
+  protection is against other ordinary accounts, not administrators.
+- **SYSTEM loses access** to the key file, so backup, indexing or antivirus tools running as SYSTEM
+  can't read it (by design: only your account remains).
+- **Account types:** domain, Microsoft and non-ASCII accounts are covered by the SID-based design
+  but are not tested beyond the CI account and the manual check.
+- **A key made just before a protection failure** stays on disk unprotected until the next attempt
+  or the "Protect the key file" action succeeds; it is not deleted (the roadmap forbids that), and
+  git is not set up to use it.
+- **The `~/.ssh` folder's own permissions** are outside this step.
+- **Other keys:** only Still's own key is checked or changed; a key you configured yourself in git
+  is never touched (`protection` is empty for it).
+
+**Tests added**
+
+- `key_protect` (all platforms): a missing file is neither protected nor created; a directory is
+  refused.
+- `key_protect` (macOS and Linux): an open key (0644) becomes 0600 with its contents unchanged, and
+  checking alone changes nothing; every extra bit (0640, 0604, 0700, 4600, 0400) fails the check and
+  is corrected; a symbolic link (and a dangling one) is refused, its target keeps its mode and
+  contents, and nothing is created through it; a key owned by another account is refused and left
+  unchanged (runs as root only).
+- `key_protect` (Windows only): a new file inherits and fails the check; protecting a file in a path
+  **with a space** leaves a protected list with one rule, owned by the user (checked independently,
+  by name, with `GetNamedSecurityInfoW`), contents unchanged; an added "Everyone: read" rule is
+  rejected by the check and removed by protecting again; a symbolic link is refused and its target's
+  permissions untouched (skipped if the account can't make links).
+- `signing_tests` (all platforms, a temporary home whose path has a space): signing makes the key,
+  reports "protected" only after verification, and a signed commit verifies; a forced protection
+  failure leaves git's three settings unchanged and the key untouched, then a working protection
+  reuses the same key; the status check changes nothing, and the explicit action protects an
+  opened-up key without changing the key or git's settings (on Windows the test opens the key up
+  by restoring inheritance through the API).
+- `signing_tests` (macOS and Linux): an existing 0644 key with no public key becomes 0600, unchanged,
+  and signs; a link in place of the private or public key is refused with git and the target
+  unchanged; an unwritable `.ssh` folder fails with nothing changed (skipped as root).
+
+**Local results** (Linux container; not CI evidence)
+
+- `cargo test`: 360 passed, 0 failed, 2 ignored (the existing ones). That includes Step 8's 11 new
+  tests that run on Linux and the updated existing signing test; the 4 Windows-only tests don't run
+  here.
+- The signing and `key_protect` tests also pass as a non-root user (11/11, before the root-only
+  owner test was added), where the unwritable-folder test runs instead of skipping.
+- Mutation checks, each restored afterwards: ignoring a protection failure, writing git's settings
+  before protecting, chmod-ing through links, and a check that always passes each make the matching
+  test fail.
+- `cargo check` and clippy for `x86_64-pc-windows-gnu --all-targets` pass with no new warning: the
+  Windows code and its tests **compile**; they have **not run**.
+- Clippy (Linux): no new warning. TypeScript check passes; `test:sensitive` 79/79, `test:agent`
+  35/35, `test:run-env` 39/39.
+- Desktop check `simstep8` 17/17, with a throwaway home (the container's own git settings and
+  `~/.ssh` were verified unchanged): the passphrase sentence shows; turning signing on reports
+  "protected" and the key is 0600; after loosening it to 0644, opening Settings shows the warning
+  with the reason and the button **without** changing the file; the button makes it 0600 again
+  with the contents and git settings unchanged; with a link in place of the key, turning signing
+  on is refused with the reason, git settings unchanged, the link's target untouched and the
+  switch left off.
+
+**Unverified**
+
+- **Windows:** none of the Windows code or tests has run (CI not run; no manual check yet).
+- **macOS:** no build or test has run.
+- **Manual on Windows:** after turning signing on, `icacls %USERPROFILE%\.ssh\still_signing`
+  should list only your account, with no inherited entries; Settings should say the key file is
+  protected; a signed commit should verify.

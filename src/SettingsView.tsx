@@ -1107,7 +1107,8 @@ function GithubAccount() {
   </section>
 }
 
-type Signing = { enabled: boolean; publicKey: string; github: string }
+/** `protection`: Still's own key file, checked without changing it: 'protected', 'needed: <reason>', or '' when signing doesn't use Still's key. */
+type Signing = { enabled: boolean; publicKey: string; github: string; protection: string }
 
 /** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. */
 function SignedCommits({ signedIn }: { signedIn: boolean }) {
@@ -1119,11 +1120,23 @@ function SignedCommits({ signedIn }: { signedIn: boolean }) {
     setBusy(true); setError('')
     try { setSigning(await invoke<Signing>('git_signing_set', { enable, title: 'Still' })) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
   }
+  // Only on request: restricts the key file to your account, then checks it. Nothing else changes.
+  async function protect() {
+    setBusy(true); setError('')
+    try { setSigning(await invoke<Signing>('git_signing_protect')) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
+  }
+  const protection = signing?.protection ?? ''
   const outcome = signing?.github ?? ''
   const manual = signing?.enabled && (outcome === 'no-token' || outcome === 'no-permission' || outcome.startsWith('failed'))
   return <>
     <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (signedIn ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
+    <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
+    {signing?.enabled && protection.startsWith('needed: ') && <div className="signing-key">
+      <p className="help" role="alert">Other accounts on this computer may be able to read the signing key file ({protection.slice('needed: '.length)}). Still hasn't changed it.</p>
+      <div className="flex items-center gap-3 mt-1"><button className="text-btn" disabled={busy} onClick={() => { void protect() }}>Protect the key file</button></div>
+    </div>}
     {signing?.enabled && outcome === 'added' && <p className="help" role="status">Added to your GitHub account as a signing key. New commits show as Verified.</p>}
     {signing?.enabled && outcome === 'already' && <p className="help" role="status">The key is already on your GitHub account. New commits show as Verified.</p>}
     {manual && <div className="signing-key">

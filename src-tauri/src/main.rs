@@ -9,6 +9,7 @@ mod db;
 mod debug;
 mod docs;
 mod history;
+mod key_protect;
 mod jdebug;
 mod lsp;
 mod notebook;
@@ -227,6 +228,7 @@ fn main() {
             git::git_identity,
             git::git_signing,
             git::git_signing_set,
+            git::git_signing_protect,
             git::github_account_set,
             git::github_account_clear,
             git::git_commit_detail,

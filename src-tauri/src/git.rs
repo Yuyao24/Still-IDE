@@ -693,6 +693,37 @@ pub struct Signing {
     public_key: String,
     /// What happened on GitHub when signing was turned on: added, already, no-token, no-permission or failed.
     github: String,
+    /// Still's own key file (Step 8), checked without changing anything: "protected", or
+    /// "needed: <reason>". Empty when signing isn't set up with Still's key.
+    protection: String,
+}
+
+/// Still's signing key: (private, public).
+fn still_key() -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = home_dir().join(".ssh");
+    (dir.join("still_signing"), dir.join("still_signing.pub"))
+}
+
+/// Whether git's `user.signingkey` is Still's own public key.
+fn uses_still_key(configured: &str) -> bool {
+    let configured = configured.trim().replace('\\', "/");
+    let (_, public) = still_key();
+    configured == public.to_string_lossy().replace('\\', "/") || configured == "~/.ssh/still_signing.pub"
+}
+
+/// Read-only: whether Still's key file is restricted to its owner.
+fn protection_now(configured: &str) -> String {
+    if !uses_still_key(configured) {
+        return String::new();
+    }
+    match crate::key_protect::check(&still_key().0) {
+        Ok(()) => "protected".into(),
+        Err(reason) => format!("needed: {reason}"),
+    }
+}
+
+fn protect_failed(reason: &str) -> String {
+    format!("Couldn't restrict who can read the signing key file ({reason}), so Still didn't turn signing on or change your git settings.")
 }
 
 fn home_dir() -> std::path::PathBuf {
@@ -720,18 +751,28 @@ fn signing_key_text(key: &str) -> String {
 fn signing_now() -> Signing {
     let key = global_value("user.signingkey");
     let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
-    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new() }
+    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), protection: protection_now(&key) }
 }
 
 /// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
 fn signing_enable() -> Result<String> {
-    let dir = home_dir().join(".ssh");
+    signing_enable_with(crate::key_protect::protect)
+}
+
+/// Step 8: the private key is restricted to its owner, and that is verified, before git is told to
+/// use it. If that fails nothing in git's settings changes; an existing key is never deleted,
+/// recreated or rewritten, and links are refused, never followed.
+fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String>) -> Result<String> {
+    let (private, public) = still_key();
+    let dir = private.parent().map(Path::to_path_buf).unwrap_or_else(home_dir);
     std::fs::create_dir_all(&dir).map_err(err)?;
-    let private = dir.join("still_signing");
-    let public = dir.join("still_signing.pub");
-    if !private.is_file() {
+    crate::key_protect::refuse_link(&private).map_err(|reason| protect_failed(&reason))?;
+    crate::key_protect::refuse_link(&public).map_err(|reason| protect_failed(&reason))?;
+    if std::fs::symlink_metadata(&private).is_err() {
         check(command(ssh_keygen(), &dir).args(["-q", "-t", "ed25519", "-N", "", "-C", "Still commit signing", "-f"]).arg(&private).output().map_err(err)?)?;
-    } else if !public.is_file() {
+    }
+    protect(&private).map_err(|reason| protect_failed(&reason))?;
+    if !public.is_file() {
         let out = command(ssh_keygen(), &dir).args(["-y", "-f"]).arg(&private).output().map_err(err)?;
         check(out.clone())?;
         std::fs::write(&public, &out.stdout).map_err(err)?;
@@ -785,6 +826,18 @@ pub async fn git_signing() -> Result<Signing> {
     tauri::async_runtime::spawn_blocking(|| Ok(signing_now())).await.map_err(err)?
 }
 
+/// Restricts Still's signing key file to its owner (the explicit "Protect" action in Settings) and
+/// verifies it. Changes nothing else: not the key, not git's settings.
+#[tauri::command]
+pub async fn git_signing_protect() -> Result<Signing> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::key_protect::protect(&still_key().0).map_err(|reason| format!("Couldn't restrict who can read the signing key file ({reason}). Nothing else was changed."))?;
+        Ok(signing_now())
+    })
+    .await
+    .map_err(err)?
+}
+
 /// Turns commit signing on (making Still's key, and adding it to the GitHub account git is signed in to) or off.
 #[tauri::command]
 pub async fn git_signing_set(enable: bool, title: String) -> Result<Signing> {
@@ -808,9 +861,15 @@ pub async fn git_signing_set(enable: bool, title: String) -> Result<Signing> {
 mod signing_tests {
     use super::*;
 
-    #[test]
-    fn signing_makes_a_key_configures_git_and_uploads() {
-        let home = std::env::temp_dir().join(format!("still-signing-{}", std::process::id()));
+    /// These tests change HOME and git's global settings for the process: one at a time.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Runs `body` with a fresh home folder (its path has a space, as in "C:\\Users\\First Last")
+    /// and git reading only that home's global settings. Restores everything afterwards.
+    fn with_home(name: &str, body: impl FnOnce(&Path)) {
+        let _lock = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let home = std::env::temp_dir().join(format!("still signing {name} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "USERPROFILE", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "GIT_CONFIG_COUNT"].iter().map(|key| (*key, std::env::var_os(key))).collect();
         std::env::set_var("HOME", &home);
@@ -819,16 +878,26 @@ mod signing_tests {
         std::env::remove_var("GIT_CONFIG_GLOBAL");
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("GIT_CONFIG_COUNT");
-        assert!(!signing_now().enabled);
-        let key = signing_enable().unwrap();
-        assert!(key.starts_with("ssh-ed25519 ") && key.ends_with("Still commit signing"));
-        let now = signing_now();
-        assert!(now.enabled);
-        assert_eq!(now.public_key, key);
-        // A second time keeps the same key.
-        assert_eq!(signing_enable().unwrap(), key);
-        // A commit made now is signed with it, and verifies against it.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&home)));
+        for (key, value) in saved { match value { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) } }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(home.join(".ssh"), std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::remove_dir_all(&home).ok();
+        if let Err(panic) = outcome { std::panic::resume_unwind(panic) }
+    }
+
+    /// git's three signing settings, as they are now.
+    fn git_signing_settings() -> [String; 3] {
+        [global_value("gpg.format"), global_value("user.signingkey"), global_value("commit.gpgsign")]
+    }
+
+    /// A commit signed now verifies against `key`.
+    fn signed_commit_verifies(home: &Path, key: &str) -> bool {
         let repo = home.join("repo");
+        let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| { let out = global_git().current_dir(&repo).args(args).output().unwrap(); assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr)); String::from_utf8_lossy(&out.stdout).to_string() };
         git(&["init", "-q"]);
@@ -837,7 +906,154 @@ mod signing_tests {
         std::fs::write(home.join("allowed"), format!("test@example.com {key}\n")).unwrap();
         git(&["config", "gpg.ssh.allowedSignersFile", &home.join("allowed").to_string_lossy()]);
         git(&["commit", "-q", "--allow-empty", "-m", "signed"]);
-        assert_eq!(git(&["log", "-1", "--format=%G?"]).trim(), "G");
+        git(&["log", "-1", "--format=%G?"]).trim() == "G"
+    }
+
+    #[test]
+    fn signing_fails_closed_when_the_key_cant_be_protected() {
+        with_home("closed", |_home| {
+            let untouched = git_signing_settings();
+            let (private, _) = still_key();
+            let error = signing_enable_with(|_| Err("forced failure".into())).unwrap_err();
+            assert!(error.contains("forced failure") && error.contains("didn't turn signing on or change your git settings"), "{error}");
+            assert_eq!(git_signing_settings(), untouched, "git's settings are unchanged");
+            assert!(!signing_now().enabled);
+            // The key that was made is kept, and a second failure leaves it exactly as it was.
+            let before = std::fs::read(&private).unwrap();
+            assert!(signing_enable_with(|_| Err("forced failure".into())).is_err());
+            assert!(std::fs::read(&private).unwrap() == before, "the key is untouched");
+            assert_eq!(git_signing_settings(), untouched);
+            // Once protection works, the same key is used and signing turns on.
+            let key = signing_enable().unwrap();
+            assert!(std::fs::read(&private).unwrap() == before, "the same key, not a new one");
+            let now = signing_now();
+            assert!(now.enabled);
+            assert_eq!(now.protection, "protected");
+            assert_eq!(now.public_key, key);
+        });
+    }
+
+    #[test]
+    fn checking_changes_nothing_and_protect_fixes_an_open_key() {
+        with_home("check", |home| {
+            let key = signing_enable().unwrap();
+            assert_eq!(signing_now().protection, "protected");
+            let (private, _) = still_key();
+            let before = std::fs::read(&private).unwrap();
+            let settings = git_signing_settings();
+            // Loosen the file the way an older version or another tool might have left it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let status = signing_now();
+                assert_eq!(status.protection, "needed: its permissions are 644, not 600");
+                assert_eq!(std::fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o644, "the status check changed nothing");
+            }
+            #[cfg(windows)]
+            {
+                // Put the folder's inherited rules back: an empty, unprotected access list.
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+                use windows_sys::Win32::Security::{InitializeAcl, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION};
+                let name: Vec<u16> = private.as_os_str().encode_wide().chain(Some(0)).collect();
+                let mut acl = [0u64; 2];
+                let acl_ptr = acl.as_mut_ptr() as *mut ACL;
+                unsafe {
+                    assert_ne!(InitializeAcl(acl_ptr, std::mem::size_of::<ACL>() as u32, ACL_REVISION), 0);
+                    assert_eq!(SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), acl_ptr, std::ptr::null()), 0);
+                }
+                assert!(signing_now().protection.starts_with("needed: "), "{}", signing_now().protection);
+            }
+            // The explicit action protects it, and changes nothing else.
+            crate::key_protect::protect(&private).unwrap();
+            assert_eq!(signing_now().protection, "protected");
+            assert!(std::fs::read(&private).unwrap() == before, "the key is untouched");
+            assert_eq!(git_signing_settings(), settings);
+            assert!(signed_commit_verifies(home, &key));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_open_key_is_protected_when_signing_is_turned_on() {
+        use std::os::unix::fs::PermissionsExt;
+        with_home("existing", |home| {
+            let dir = home.join(".ssh");
+            std::fs::create_dir_all(&dir).unwrap();
+            let private = dir.join("still_signing");
+            assert!(command(ssh_keygen(), &dir).args(["-q", "-t", "ed25519", "-N", "", "-C", "Still commit signing", "-f"]).arg(&private).output().unwrap().status.success());
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_file(dir.join("still_signing.pub")).unwrap();
+            let before = std::fs::read(&private).unwrap();
+            let key = signing_enable().unwrap();
+            assert_eq!(std::fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(std::fs::read(&private).unwrap() == before, "the contents are unchanged");
+            assert_eq!(std::fs::metadata(dir.join("still_signing.pub")).unwrap().permissions().mode() & 0o777 & 0o044, 0o044, "the public key stays readable");
+            assert!(signed_commit_verifies(home, &key));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_key_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        with_home("link", |home| {
+            let dir = home.join(".ssh");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = home.join("elsewhere");
+            std::fs::write(&target, b"not a key").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("still_signing")).unwrap();
+            let untouched = git_signing_settings();
+            let error = signing_enable().unwrap_err();
+            assert!(error.contains("it is a link, not a file"), "{error}");
+            assert_eq!(git_signing_settings(), untouched);
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+            assert!(std::fs::read(&target).unwrap() == b"not a key");
+            // The same for the public key's place.
+            std::fs::remove_file(dir.join("still_signing")).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("still_signing.pub")).unwrap();
+            assert!(signing_enable().unwrap_err().contains("it is a link, not a file"));
+            assert_eq!(git_signing_settings(), untouched);
+            assert!(std::fs::read(&target).unwrap() == b"not a key");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_key_folder_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("SKIP: running as root, which can write to any folder");
+            return;
+        }
+        with_home("unwritable", |home| {
+            let dir = home.join(".ssh");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let untouched = git_signing_settings();
+            assert!(signing_enable().is_err());
+            assert_eq!(git_signing_settings(), untouched);
+            assert!(!dir.join("still_signing").exists());
+        });
+    }
+
+    #[test]
+    fn signing_makes_a_key_configures_git_and_uploads() {
+        with_home("make", |home| {
+        assert!(!signing_now().enabled);
+        let key = signing_enable().unwrap();
+        assert!(key.starts_with("ssh-ed25519 ") && key.ends_with("Still commit signing"));
+        let now = signing_now();
+        assert!(now.enabled);
+        assert_eq!(now.public_key, key);
+        assert_eq!(now.protection, "protected", "only after verification");
+        // A second time keeps the same key.
+        assert_eq!(signing_enable().unwrap(), key);
+        // A commit made now is signed with it, and verifies against it.
+        assert!(signed_commit_verifies(home, &key));
         // Turning it off stops signing.
         check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().unwrap()).unwrap();
         assert!(!signing_now().enabled);
@@ -870,7 +1086,6 @@ mod signing_tests {
             assert!(request.contains("Bearer tok") || request.contains("bearer tok"));
             assert!(request.contains("Still commit signing"));
         }
-        std::fs::remove_dir_all(&home).ok();
-        for (key, value) in saved { match value { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) } }
+        });
     }
 }
