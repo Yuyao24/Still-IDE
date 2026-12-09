@@ -1501,8 +1501,14 @@ server; not CI evidence)
   - The user's SID comes from the process token (`OpenProcessToken`, `GetTokenInformation`).
   - The file is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link or junction is
     opened itself, never followed, and then refused; a directory is refused.
-  - `SetSecurityInfo` on that handle sets the owner to the user's SID and a protected access list
-    (no inheritance) with one rule: allow full control (`FILE_ALL_ACCESS`) to that SID.
+  - The file is first opened with only `READ_CONTROL | WRITE_DAC` (a file's owner always has both,
+    even when its own rule is just Modify), and its owner is read. If the owner is already the
+    user, `SetSecurityInfo` replaces only the access list: protected (no inheritance), one rule,
+    allow full control (`FILE_ALL_ACCESS`) to that SID. Only if the owner differs is the file
+    reopened asking for `WRITE_OWNER` too, and the owner set to the user in the same call; if Windows
+    refuses that, the reason says the file is owned by another account.
+  - Failure reasons say which step was refused: "Windows denied opening it to change its
+    permissions", "… to change its owner", "Windows denied changing its permissions", and so on.
   - Then `GetSecurityInfo` reads it back and every rule is checked: the owner is the user's SID;
     the access list is protected; there is exactly one rule; it is a plain allow rule (not
     inherit-only) for the user's SID with full control; and `GetEffectiveRightsFromAclW` gives the
@@ -1587,9 +1593,36 @@ server; not CI evidence)
   on is refused with the reason, git settings unchanged, the link's target untouched and the
   switch left off.
 
+**Manual Windows result, first build (`62eac44`): failed safely**
+
+- On a Windows PC, the key made by Windows OpenSSH's `ssh-keygen` had a protected access list with
+  three rules, `BUILTIN\Administrators:(F)`, `NT AUTHORITY\SYSTEM:(F)` and the user `(M)`, owned
+  by the user. Settings correctly reported "it has 3 access rules, not one".
+- **Protect the key file** failed with "Windows denied access to it" and changed nothing.
+- **Cause:** that message comes only from opening the file, so `CreateFileW` failed with error 5
+  before `SetSecurityInfo` was reached. It was opened asking for `WRITE_OWNER` every time. Modify
+  doesn't include `WRITE_OWNER`, ownership doesn't imply it, the Administrators rule doesn't apply
+  to a non-elevated process, and the take-ownership privilege isn't available, so the whole open
+  was denied, although the user already owned the file and only needed to replace its access list.
+- **Why the tests missed it:** the Windows tests hadn't run (CI not run), and their files inherit
+  full control from the temporary folder; on CI's elevated administrator account the Administrators
+  rule would also have granted `WRITE_OWNER`.
+- **Fix:** described under Windows above: open with only `READ_CONTROL | WRITE_DAC`, ask for
+  `WRITE_OWNER` only when the owner differs, and set the owner only then. All checks after the
+  change are unchanged.
+- **Tests added for it:** a platform-independent test that `WRITE_OWNER` is requested only when the
+  owner must change (and that removing that rule fails it); Windows-only tests that the numbers
+  match Windows' own constants, that the reported list (Administrators F, SYSTEM F, user Modify,
+  owned by the user, no inheritance) is reported as three rules and then protected to one
+  full-control rule for the user, owner unchanged, contents unchanged; and that with only "user:
+  Modify" the old request (with `WRITE_OWNER`) is denied with error 5 while the new one is allowed
+  and protection succeeds (the denial part is skipped, with a note, if the process has
+  take-ownership, restore or backup enabled).
+
 **Unverified**
 
-- **Windows:** none of the Windows code or tests has run (CI not run; no manual check yet).
+- **Windows:** none of the Windows code or tests has run in CI, and the fix hasn't been re-tested on
+  the PC yet; the Windows tests above are compiled only.
 - **macOS:** no build or test has run.
 - **Manual on Windows:** after turning signing on, `icacls %USERPROFILE%\.ssh\still_signing`
   should list only your account, with no inherited entries; Settings should say the key file is

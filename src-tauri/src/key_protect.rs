@@ -24,6 +24,25 @@ pub fn check(private: &Path) -> Result<(), String> {
     imp::check(private)
 }
 
+/// Windows access rights, as numbers so the rule below can be tested on every platform.
+const READ_CONTROL_RIGHT: u32 = 0x0002_0000;
+const WRITE_DAC_RIGHT: u32 = 0x0004_0000;
+const WRITE_OWNER_RIGHT: u32 = 0x0008_0000;
+
+/// The rights to request when opening the key to protect it. The owner of a file may always read
+/// and replace its access list (implicit READ_CONTROL and WRITE_DAC), even when its own rule grants
+/// only Modify, as Windows OpenSSH's ssh-keygen leaves new keys. WRITE_OWNER is not implied by
+/// ownership and isn't needed to keep the same owner, so it is asked for only when the owner has
+/// to change; asking for it anyway makes the whole open fail for an ordinary (non-elevated) user.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rights_to_request(owner_is_user: bool) -> u32 {
+    if owner_is_user {
+        READ_CONTROL_RIGHT | WRITE_DAC_RIGHT
+    } else {
+        READ_CONTROL_RIGHT | WRITE_DAC_RIGHT | WRITE_OWNER_RIGHT
+    }
+}
+
 /// Err if something is at `path` and it is a symbolic link or reparse point (never followed).
 /// A missing file is fine: the caller is about to create it.
 pub fn refuse_link(path: &Path) -> Result<(), String> {
@@ -124,7 +143,7 @@ mod imp {
         AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenUser, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -203,15 +222,16 @@ mod imp {
 
     /// Opens the file itself, never what a link or junction points to (FILE_FLAG_OPEN_REPARSE_POINT),
     /// with only the rights needed to read or change its security. The contents are never read.
-    fn open(path: &Path, access: u32) -> Result<Handle, String> {
+    /// `purpose` finishes "Windows denied opening it …" so a refusal says which step it was.
+    fn open(path: &Path, access: u32, purpose: &str) -> Result<Handle, String> {
         let name = wide(path);
         // SAFETY: `name` is NUL-terminated; the other arguments are documented values.
         let handle = unsafe { CreateFileW(name.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
         if handle == INVALID_HANDLE_VALUE {
             return Err(match last_error() {
                 2 | 3 => "the key file can't be found".to_string(),
-                5 => "Windows denied access to it".to_string(),
-                code => format!("it couldn't be opened (error {code})"),
+                5 => format!("Windows denied opening it {purpose}"),
+                code => format!("it couldn't be opened {purpose} (error {code})"),
             });
         }
         let handle = Handle(handle);
@@ -306,13 +326,36 @@ mod imp {
     }
 
     pub fn check(private: &Path) -> Result<(), String> {
-        let handle = open(private, READ_CONTROL)?;
+        let handle = open(private, READ_CONTROL, "to read its permissions")?;
         verify(&handle, &user_sid()?)
+    }
+
+    /// Whether the open file's owner is `user`.
+    fn owned_by(handle: &Handle, user: &[u8]) -> Result<bool, String> {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: valid handle and out pointers; the descriptor is freed by `Local`.
+        let status = unsafe { GetSecurityInfo(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor) };
+        if status != ERROR_SUCCESS {
+            return Err(format!("its owner couldn't be read (error {status})"));
+        }
+        let _descriptor = Local(descriptor);
+        // SAFETY: both SIDs are valid for the duration of the call.
+        Ok(!owner.is_null() && unsafe { EqualSid(owner, user.as_ptr() as PSID) } != 0)
     }
 
     pub fn protect(private: &Path) -> Result<(), String> {
         let user = user_sid()?;
-        let handle = open(private, READ_CONTROL | WRITE_DAC | WRITE_OWNER)?;
+        // First only what is needed to read the owner and replace the access list.
+        let handle = open(private, super::rights_to_request(true), "to change its permissions")?;
+        let owner_is_user = owned_by(&handle, &user)?;
+        // Only when the owner really differs: reopen asking to change the owner too.
+        let handle = if owner_is_user {
+            handle
+        } else {
+            drop(handle);
+            open(private, super::rights_to_request(false), "to change its owner").map_err(|reason| format!("it is owned by another account and {reason}"))?
+        };
         // One rule: allow full control to this user. Protected, so nothing is inherited.
         let size = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + user.len();
         let mut acl = vec![0u64; size.div_ceil(8)];
@@ -323,13 +366,20 @@ mod imp {
                 return Err(format!("the new permissions couldn't be built (error {})", last_error()));
             }
         }
-        // SAFETY: valid handle, owner SID and DACL; the group and SACL are left alone.
-        let status = unsafe { SetSecurityInfo(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, user.as_ptr() as PSID, std::ptr::null_mut(), acl_ptr, std::ptr::null()) };
+        // The owner is set only when it has to change; the group and SACL are left alone.
+        let (information, owner) = if owner_is_user {
+            (DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut())
+        } else {
+            (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, user.as_ptr() as PSID)
+        };
+        // SAFETY: valid handle, DACL and (when given) owner SID.
+        let status = unsafe { SetSecurityInfo(handle.0, SE_FILE_OBJECT, information, owner, std::ptr::null_mut(), acl_ptr, std::ptr::null()) };
         if status != ERROR_SUCCESS {
+            let what = if owner_is_user { "its permissions" } else { "its owner and permissions" };
             return Err(match status {
-                5 => "Windows denied the change".to_string(),
+                5 => format!("Windows denied changing {what}"),
                 1307 => "Windows wouldn't make you its owner".to_string(),
-                code => format!("Windows refused the change (error {code})"),
+                code => format!("Windows refused to change {what} (error {code})"),
             });
         }
         // Success is not proof: read it back and check everything.
@@ -359,6 +409,15 @@ mod tests {
 
     fn same(path: &Path, expected: &[u8]) -> bool {
         std::fs::read(path).map(|bytes| bytes == expected).unwrap_or(false)
+    }
+
+    #[test]
+    fn write_owner_is_requested_only_when_the_owner_must_change() {
+        let keep = rights_to_request(true);
+        assert_eq!(keep & WRITE_OWNER_RIGHT, 0, "no WRITE_OWNER when the owner is already this user");
+        assert_eq!(keep, READ_CONTROL_RIGHT | WRITE_DAC_RIGHT, "just enough to read the owner and replace the access list");
+        let change = rights_to_request(false);
+        assert_eq!(change, READ_CONTROL_RIGHT | WRITE_DAC_RIGHT | WRITE_OWNER_RIGHT);
     }
 
     #[test]
@@ -471,10 +530,143 @@ mod tests {
     #[cfg(windows)]
     mod windows {
         use super::*;
-        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LUID};
         use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT};
-        use windows_sys::Win32::Security::{AddAccessAllowedAceEx, EqualSid, GetSecurityDescriptorControl, InitializeAcl, WinWorldSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED};
-        use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
+        use windows_sys::Win32::Security::{
+            AddAccessAllowedAceEx, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, LookupPrivilegeValueW, TokenPrivileges, WinBuiltinAdministratorsSid, WinLocalSystemSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        /// The "Modify" right as icacls shows it, (M): read, write, execute and delete, but not
+        /// change permissions or take ownership.
+        const MODIFY: u32 = 0x0013_01BF;
+
+        /// Sets the file's owner to this user and a protected access list with `rules`, as Windows
+        /// OpenSSH's ssh-keygen leaves a new key. Works while the file still inherits full control.
+        fn set_acl(path: &Path, rules: &[(&[u8], u32)]) {
+            let user = super::super::imp::user_sid().unwrap();
+            let size = std::mem::size_of::<ACL>() + rules.iter().map(|(sid, _)| std::mem::size_of::<ACCESS_ALLOWED_ACE>() - 4 + sid.len()).sum::<usize>();
+            let mut acl = vec![0u64; size.div_ceil(8)];
+            let acl_ptr = acl.as_mut_ptr() as *mut ACL;
+            let name = wide(path);
+            unsafe {
+                assert_ne!(InitializeAcl(acl_ptr, size as u32, ACL_REVISION), 0);
+                for (sid, mask) in rules {
+                    assert_ne!(AddAccessAllowedAceEx(acl_ptr, ACL_REVISION, 0, *mask, sid.as_ptr() as PSID), 0);
+                }
+                assert_eq!(SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, user.as_ptr() as PSID, std::ptr::null_mut(), acl_ptr, std::ptr::null()), ERROR_SUCCESS);
+            }
+        }
+
+        /// The single rule's access mask and whether it is for this user (read independently, by name).
+        fn only_rule(path: &Path) -> (u32, bool) {
+            let user = super::super::imp::user_sid().unwrap();
+            let name = wide(path);
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut descriptor), ERROR_SUCCESS);
+                assert_eq!((*dacl).AceCount, 1);
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                assert_ne!(GetAce(dacl, 0, &mut ace), 0);
+                let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+                let result = (allowed.Mask, EqualSid(std::ptr::addr_of!(allowed.SidStart) as PSID, user.as_ptr() as PSID) != 0);
+                LocalFree(descriptor);
+                result
+            }
+        }
+
+        /// Opens the file the way `protect` does, asking for `access`. Ok, or the Windows error code.
+        fn try_open(path: &Path, access: u32) -> Result<(), i32> {
+            let name = wide(path);
+            let handle = unsafe { CreateFileW(name.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            unsafe { CloseHandle(handle) };
+            Ok(())
+        }
+
+        /// Whether this process has a privilege enabled that overrides file security
+        /// (take ownership, restore or backup): then Windows grants WRITE_OWNER anyway.
+        fn file_security_overridden() -> bool {
+            unsafe {
+                let mut token: HANDLE = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return false }
+                let mut needed = 0u32;
+                GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed);
+                let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+                let ok = GetTokenInformation(token, TokenPrivileges, buffer.as_mut_ptr().cast(), needed, &mut needed) != 0;
+                CloseHandle(token);
+                if !ok { return false }
+                let count = *(buffer.as_ptr() as *const u32) as usize;
+                let first = (buffer.as_ptr() as *const u8).add(4) as *const LUID_AND_ATTRIBUTES;
+                let held: Vec<LUID_AND_ATTRIBUTES> = (0..count).map(|index| std::ptr::read_unaligned(first.add(index))).collect();
+                ["SeTakeOwnershipPrivilege", "SeRestorePrivilege", "SeBackupPrivilege"].iter().any(|name| {
+                    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                    let mut luid = LUID { LowPart: 0, HighPart: 0 };
+                    LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0
+                        && held.iter().any(|entry| entry.Luid.LowPart == luid.LowPart && entry.Luid.HighPart == luid.HighPart && entry.Attributes & SE_PRIVILEGE_ENABLED != 0)
+                })
+            }
+        }
+
+        #[test]
+        fn the_rights_rule_uses_the_real_windows_values() {
+            assert_eq!(super::super::READ_CONTROL_RIGHT, READ_CONTROL);
+            assert_eq!(super::super::WRITE_DAC_RIGHT, WRITE_DAC);
+            assert_eq!(super::super::WRITE_OWNER_RIGHT, WRITE_OWNER);
+        }
+
+        #[test]
+        fn the_reported_key_acl_is_protected_without_changing_its_owner() {
+            // The access list from the report: Administrators (F), SYSTEM (F), the user (M), owned by
+            // the user, nothing inherited.
+            let dir = dir("reported");
+            let key = dir.join("still_signing");
+            let bytes = contents();
+            std::fs::write(&key, &bytes).unwrap();
+            let user = super::super::imp::user_sid().unwrap();
+            let admins = super::super::imp::well_known(WinBuiltinAdministratorsSid).unwrap();
+            let system = super::super::imp::well_known(WinLocalSystemSid).unwrap();
+            set_acl(&key, &[(&admins, FILE_ALL_ACCESS), (&system, FILE_ALL_ACCESS), (&user, MODIFY)]);
+            assert_eq!(inspect(&key), (true, 3, true), "protected, three rules, owned by this user");
+            assert_eq!(check(&key).unwrap_err(), "it has 3 access rules, not one");
+            protect(&key).unwrap();
+            assert_eq!(inspect(&key), (true, 1, true), "protected, one rule, still owned by this user");
+            let (mask, mine) = only_rule(&key);
+            assert!(mine, "the one rule is for this user");
+            assert_eq!(mask & FILE_ALL_ACCESS, FILE_ALL_ACCESS, "with full control");
+            check(&key).unwrap();
+            assert!(same(&key, &bytes), "the contents are unchanged");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn the_old_write_owner_request_fails_where_the_new_one_succeeds() {
+            // The user owns the file and has only Modify; no group rule could grant WRITE_OWNER, so
+            // this reproduces the report even on an administrator account.
+            let dir = dir("old request");
+            let key = dir.join("still_signing");
+            let bytes = contents();
+            std::fs::write(&key, &bytes).unwrap();
+            let user = super::super::imp::user_sid().unwrap();
+            set_acl(&key, &[(&user, MODIFY)]);
+            if file_security_overridden() {
+                println!("SKIP (old request): this process has take-ownership, restore or backup enabled, so Windows grants WRITE_OWNER regardless");
+            } else {
+                assert_eq!(try_open(&key, READ_CONTROL | WRITE_DAC | WRITE_OWNER), Err(5), "the old request (with WRITE_OWNER) is denied");
+            }
+            assert_eq!(try_open(&key, super::super::rights_to_request(true)), Ok(()), "the new request (owner's implicit rights only) is allowed");
+            protect(&key).unwrap();
+            assert_eq!(inspect(&key), (true, 1, true));
+            let (mask, mine) = only_rule(&key);
+            assert!(mine && mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS);
+            assert!(same(&key, &bytes), "the contents are unchanged");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
 
         fn wide(path: &Path) -> Vec<u16> {
             use std::os::windows::ffi::OsStrExt;
