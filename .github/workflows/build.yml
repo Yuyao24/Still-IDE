@@ -81,6 +81,12 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:run-env
 
+      # Provider requests through Rust (Step 9), page side: no key ever in the page, the SDK working with
+      # exactly the headers Rust allows, all six providers, stopping requests, Ollama staying local.
+      - name: Provider request checks
+        if: runner.os == 'Linux'
+        run: npm run test:provider-fetch
+
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       - name: Stamp the version
         shell: bash

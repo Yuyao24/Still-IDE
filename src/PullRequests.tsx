@@ -2,10 +2,9 @@
 // conversation, check one out locally to try it, and reply. Uses the GitHub token from Settings → AI
 // (needed for private repositories and for commenting; public ones can be read without it).
 import { useEffect, useMemo, useState } from 'react'
-import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
-import { api, desktop } from './bridge'
-import { keys } from './ai'
+import { api } from './bridge'
+import { keys, providerFetch } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
 
@@ -18,11 +17,13 @@ export function repoFrom(url: string): { owner: string; repo: string } | null {
   return found ? { owner: found[1], repo: found[2] } : null
 }
 
+/** A GitHub API call for pull requests. On desktop it goes through Rust, which allows only the calls this
+ *  view makes and adds the saved GitHub token itself (Step 9). */
 async function github<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  const token = await keys.get('github').catch(() => null)
-  const response = await (desktop ? appFetch : fetch)('https://api.github.com' + path, {
+  const token = await keys.status('github').catch(() => false)
+  const response = await providerFetch('github-api')('https://api.github.com' + path, {
     method: init.method ?? 'GET',
-    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
     body: init.body ? JSON.stringify(init.body) : undefined,
   })
   if (!response.ok) {

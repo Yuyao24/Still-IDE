@@ -30,9 +30,10 @@ fn entry_in(service: &str, provider: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(service, &format!("{provider}-api-key")).map_err(err)
 }
 
-/// Whether a key is saved, without returning it.
+/// Whether a key is saved, without returning it. Only the main window may ask (Step 9).
 #[tauri::command]
-pub fn ai_key_status(provider: String) -> Result<bool> {
+pub fn ai_key_status(webview: tauri::Webview, provider: String) -> Result<bool> {
+    crate::ai_http::main_window_only(&webview)?;
     key_status(&entry(&provider)?)
 }
 
@@ -44,10 +45,11 @@ fn key_status(entry: &keyring::Entry) -> Result<bool> {
     }
 }
 
-/// The saved key, for the chat to send with its requests.
-#[tauri::command]
-pub fn ai_key_get(provider: String) -> Result<Option<String>> {
-    key_get(&entry(&provider)?)
+/// The saved key, for Rust only (Step 9): provider requests add it themselves, and there is no
+/// command that returns it to the page. Errors are a fixed message, never the store's own text.
+pub(crate) fn stored_key(provider: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let entry = entry(provider)?;
+    key_get(&entry).map(|key| key.filter(|value| !value.is_empty()).map(zeroize::Zeroizing::new)).map_err(|_| "The saved key couldn't be read from the system keychain.".to_string())
 }
 
 fn key_get(entry: &keyring::Entry) -> Result<Option<String>> {
@@ -58,8 +60,10 @@ fn key_get(entry: &keyring::Entry) -> Result<Option<String>> {
     }
 }
 
+/// Saves or removes a key. Only the main window may do this (Step 9).
 #[tauri::command]
-pub fn ai_key_set(provider: String, key: Option<String>) -> Result<()> {
+pub fn ai_key_set(webview: tauri::Webview, provider: String, key: Option<String>) -> Result<()> {
+    crate::ai_http::main_window_only(&webview)?;
     key_set(&entry(&provider)?, key)
 }
 

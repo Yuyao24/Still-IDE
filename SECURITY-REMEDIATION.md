@@ -14,7 +14,8 @@ and what is still assumed, unverified or limited. It is updated with every step.
 
 Steps 1–5 are on the branch `security/step1-windows-credential-tests`. Step 6 is on
 `security/step6-run-env` (one commit on top of it), Step 7 on `security/step7-ssh-token` (on top of
-Step 6) and Step 8 on `security/step8-signing-key-permissions` (on top of Step 7). Nothing has been merged into `main`, released, tagged or added to the
+Step 6), Step 8 on `security/step8-signing-key-permissions` (on top of Step 7) and Step 9 on
+`security/step9-provider-requests` (on top of Step 8). Nothing has been merged into `main`, released, tagged or added to the
 updater manifest.
 
 | Step | Topic | Status | Commit | CI |
@@ -29,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests`; tested locally on Linux, Windows code compiled only, CI not run; ships as its own release | see Step 9 | |
 
 ---
 
@@ -1656,3 +1657,200 @@ evidence)
 - **macOS:** no build or test has run.
 - **Account types:** domain accounts and accounts with non-ASCII names are not tested, nor any
   account type other than the one used above.
+
+---
+
+## Step 9: Provider requests through Rust (branch `security/step9-provider-requests`; no CI run yet)
+
+**Findings (audit at `e2d8b5d`)**
+
+- Every AI provider request (Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GitHub Models) and the
+  pull-request view's GitHub API calls were made **from the page**, with the key first fetched into the
+  page through `ai_key_get`, which returned any saved key in plain text. A script injection or a
+  compromised front-end dependency could have read all of them.
+- Redirects weren't checked against the HTTP plugin's allow-list: the plugin checks each hop only when
+  `scopeRedirects` is on, and Still didn't turn it on. A redirect from an allowed host was followed to
+  any host (up to 10 hops), including an HTTPS-to-HTTP downgrade, an IP address or `localhost`.
+- On a cross-host redirect `reqwest` 0.12 drops only `Authorization`, `Cookie`, `Proxy-Authorization`
+  and `WWW-Authenticate`; with a 307 or 308 the **request body** (prompts with code) is sent again to
+  the new host.
+- **Correction to the audit:** the audit said the Anthropic key travels in `x-api-key` and so would
+  survive a cross-host redirect. The SDK version Still uses (1.6.0) sends it as
+  `Authorization: Bearer`, so the key itself would have been dropped; the request body would not.
+- GitHub's device-flow sign-in ran in the page, so the access token was returned to the page.
+- The inline-suggestion cache kept a copy of a key in page memory.
+
+**Decisions** (approved before implementation)
+
+1. Move only the transport into Rust; the page keeps its provider logic, parsing, SDK behaviour and
+   error messages.
+2. `reqwest` 0.12 (already in `Cargo.lock` through the HTTP plugin).
+3. GitHub's device-flow exchange in Rust, so the token doesn't return to the page.
+4. Provider hosts removed from the page's HTTP allow-list, and `scopeRedirects` on for the rest.
+5. The browser preview build has none of the desktop app's credential isolation (documented below).
+6. Timeouts: connect 15 s, first response 60 s, 120 s idle between chunks.
+7. Its own branch from `e2d8b5d`, and its own release once the criteria below are met.
+8. The body is pulled chunk by chunk (back-pressure). Exact headers only, no wildcards. `github-api`
+   is limited to the operations Still uses; `github-models` and `github-api` are separate.
+
+**What is implemented**
+
+- **`src-tauri/src/ai_http.rs`** (new), with the policy in **`src-tauri/src/ai_http_policy.json`**
+  (new; read by Rust and by the Node check, so there is one list).
+  - **Providers:** `anthropic` (`api.anthropic.com`), `openai` (`api.openai.com`), `gemini`
+    (`generativelanguage.googleapis.com`), `deepseek` (`api.deepseek.com`), `kimi` (`api.moonshot.ai`),
+    `github-models` (`models.github.ai`) and `github-api` (`api.github.com`). Anything else, Ollama
+    included, is refused.
+  - **Addresses** (the first one and every redirect): HTTPS only, the default port only, the host
+    exactly on that provider's list (case and a trailing dot ignored), no IP address, no `localhost`
+    or `.localhost`, no user name or password. Methods: `GET` and `POST` only.
+  - **`github-api` operations:** list open pull requests (`state=open`, `per_page` 1–100), a pull
+    request's files, its comments, and posting a comment, by `/repos/{owner}/{repo}/…` or the
+    `/repositories/{id}/…` form GitHub uses when it redirects a renamed repository. Owner and
+    repository names are limited to letters, digits, `.`, `_` and `-`; any other path, method or
+    query parameter is refused. `github-models` can't reach `api.github.com` and the other way round;
+    both read the same saved "github" token, as before.
+  - **Headers:** an exact list per provider, measured from what the code sends today: Anthropic
+    `accept`, `content-type`, `anthropic-version`, `anthropic-beta` (Still sends a `betas` list);
+    OpenAI, Gemini, DeepSeek and Kimi `accept`, `content-type`; both GitHub ids `accept`,
+    `content-type`, `x-github-api-version`. Everything else the page sends is dropped, including
+    `authorization`, `x-api-key`, `cookie`, the SDK's `x-stainless-*` telemetry, `user-agent` (Rust
+    sends `Still/<version>`) and `anthropic-dangerous-direct-browser-access` (only needed for browser
+    cross-origin requests). Values must be printable ASCII, at most 512 characters.
+  - **Keys:** read by Rust from the credential store (`ai::stored_key`, held in `Zeroizing`), and added
+    as `Authorization: Bearer <key>` (how the SDK and the other providers send them today) on each
+    allowed hop, marked sensitive. A provider that needs a key sends nothing without one;
+    `github-api` without a token sends none, as before (public repositories).
+  - **Redirects:** `reqwest`'s own following is off. For 301, 302, 303, 307 and 308 Still resolves the
+    `Location` and checks it with the same rules for the same provider **before** connecting; a
+    refused destination is never contacted, so it gets neither key nor body. At most 3 redirects.
+    303, and 301 or 302 after a `POST`, become `GET` without the body; 307 and 308 keep it.
+  - **Bodies:** text up to 32 MiB; a `GET` with a body is refused.
+  - **Timeouts:** connect 15 s (client), first response 60 s per hop, 120 s idle between chunks.
+  - **Cancellation:** every request is registered under an id the page chooses before any network
+    activity; connecting, waiting for headers, each redirect hop and each chunk read race against its
+    cancel signal, and cancelling drops the connection. A cancel that arrives before its request
+    starts is remembered for 5 minutes, so the start is refused. Unread requests are cancelled after
+    30 minutes, and all are cancelled when Still quits.
+  - **What goes back:** status, status text and headers minus `set-cookie`, `set-cookie2`,
+    `www-authenticate` and `proxy-authenticate`; the body as raw bytes, one chunk per
+    `ai_fetch_read`. Errors are fixed sentences (never a key, header, body or address; transport
+    errors are mapped to a phrase, never their own text). Nothing is logged. No production code path
+    unwraps or panics; only types without secrets implement `Debug`.
+  - **Commands:** `ai_fetch_start`, `ai_fetch_read`, `ai_fetch_cancel`, `github_device_start`,
+    `github_device_poll`, `github_device_cancel` and `github_sign_in_token`, all limited to the `main`
+    window.
+- **GitHub sign-in in Rust:** the device code stays in Rust; on approval Rust looks the account up
+  (`/user`, `/user/emails`), signs git in (the existing `github_account_set`) and returns only login,
+  name and email. A pasted token goes into Rust once (it is typed into the page) and is never
+  returned. The Client ID is checked; the scopes are fixed in Rust; `verification_uri` must be on
+  `https://github.com/`. No redirects are followed.
+- **`ai.rs`:** `ai_key_get` is removed; `ai_key_status` and `ai_key_set` accept only the main window.
+- **Page:** `providerFetch(remote)` in `src/ai.ts` is a `fetch` that sends through Rust and returns a
+  real `Response` (status, headers, `json()`, `text()`, `body.getReader()`), with a `ReadableStream`
+  body that pulls each chunk from Rust; aborting calls `ai_fetch_cancel` and rejects with
+  `AbortError`, as `fetch` does. The Anthropic SDK gets a placeholder key and this fetch; every other
+  provider call, the model lists, inline suggestions (including DeepSeek fill-in-the-middle) and the
+  pull-request view use it too. No call site builds a key header. `keys.get` is gone; `keyCache`
+  remembers only whether a key is saved (Step 5's invalidation still applies). Chat, inline
+  suggestions and Settings check `keys.status` instead.
+- **Ollama** stays on the page's HTTP plugin, limited to `http://localhost:*` and
+  `http://127.0.0.1:*`, never through `ai_http`, never with a key.
+- **`capabilities/main.json`:** the seven provider hosts and `github.com/login/*` are removed; only
+  the two localhost entries remain (`gen/schemas/capabilities.json` regenerated). **`tauri.conf.json`:**
+  `plugins.http.scopeRedirects` is `true`.
+- **`Cargo.toml`:** `reqwest` 0.12 (`rustls-tls`, `http2`, `charset`, `system-proxy`: the features
+  already compiled for the HTTP plugin), `tokio` and `url` as direct dependencies; `Cargo.lock` gains
+  only those three dependency lines, no new package.
+- **CI:** a "Provider request checks" step (Linux) runs the new Node check; the Rust tests run in the
+  existing `cargo test` steps on Windows and Linux.
+
+**Known limitations**
+
+- **Browser preview build:** keys are kept in the page's session storage and requests use the page's
+  own `fetch`; it has none of the desktop app's protection and is for trying the interface only.
+- **Typed keys and pasted tokens** pass through the page once, when you type them.
+- **Proxies:** `reqwest` honours the system's `HTTPS_PROXY` settings, like the plugin did; a proxy
+  sees only the encrypted tunnel.
+- **Same-user malware** can still read keys from the credential store or Still's memory; Step 9 keeps
+  them out of the page, not out of the user's account.
+- **Hosts only, not paths,** for the model providers (the roadmap's rule); only `github-api` is limited
+  to operations.
+- **The Step 5 desktop sim** (`simstep5`) now fails three of its checks by design: it confirmed saved
+  keys with `ai_key_get`, which no longer exists, and mocked the page-side GitHub sign-in, which now
+  runs in Rust. Its Step 5 property still held in that run (the fields were cleared). Because Rust
+  bypasses page mocks, that run made the app try to reach `api.openai.com` (loading the model list
+  after the sim saved a fake key); this sandbox's proxy refused the connection before it was opened,
+  so nothing was sent. The sim needs a Rust-side stand-in before it is used again.
+
+**Tests added**
+
+- `ai_http::tests` (24, real requests to local recording servers that log every connection, header
+  and body; plain HTTP to `127.0.0.1` is allowed only through a test-only policy field):
+  - the policy lists exactly the seven providers, no credential or wildcard header, and only
+    `github-api` has operations; production address rules (downgrade, other port, user name, user name
+    hiding another host, other host, look-alike host, another provider's host, IPv4, IPv6,
+    `localhost`, `.localhost`, and every method but GET and POST);
+  - `github-api` operations allowed and refused (other paths, methods, query values, repeated or extra
+    parameters, trailing slash, encoded slash, non-numeric number, the Models host);
+  - header filtering per provider, and a line break in a value refused;
+  - Rust adds the key and nothing the page claimed as a credential arrives; no key, no connection;
+    bad methods and bodies refused before connecting;
+  - **refused redirects:** for each of 301, 302, 303, 307 and 308, a redirect to a refused listener
+    fails and that listener **accepts zero connections**, while the allowed origin did receive the
+    marker key and body (so the test can see them); redirects to `localhost`, HTTPS, a user name,
+    another scheme, an IPv6 literal or another provider's host are stopped before any connection;
+  - allowed redirects: 307 keeps the method, body and key; 303 becomes GET without the body, with the
+    key; a fourth redirect is refused and its destination never contacted;
+  - **cancellation:** while connecting (a loopback listener whose accept queue is full), while waiting
+    for headers, during a redirect (on the second hop, and before the redirect arrives, when the next
+    hop is never contacted), and while streaming; each ends at once and the server sees the
+    connection closed; the registry handles a cancel before start, duplicate and invalid ids, and
+    reading after the end or after a cancel;
+  - **timeouts:** connect (on loopback), first response and idle;
+  - errors carry no key, address or port, also for a real connection failure; `set-cookie` and
+    `www-authenticate` aren't passed back;
+  - GitHub sign-in: the device code and the token stay in Rust (checked on what is serialised for the
+    page), pending, slow-down, denied and expired are mapped, the private primary address isn't used,
+    bad Client IDs never reach GitHub, a rejected pasted token isn't kept.
+- `scripts/check-provider-fetch.mjs` (new, 50 checks, against `scripts/provider-transport-mock.mjs`,
+  a stand-in for Rust that applies the same policy file): the real Anthropic SDK streams through the
+  transport with exactly the listed headers reaching the provider and only its placeholder leaving
+  the page; for OpenAI, Gemini, DeepSeek, Kimi and GitHub Models a streamed reply, the provider's own
+  host and key, no key from the page, the model list and an inline suggestion (DeepSeek's at
+  `/beta/completions`); error messages for 401, 403, 404, 429, 500, a non-JSON body, GitHub Models'
+  401 and Claude's 401; aborting before the answer, mid-stream and mid-reply in the SDK; a
+  pull-request list with the GitHub token added; no `keys.get`, no `ai_key_get`; the suggestion
+  cache holds a boolean; no marker key in anything the page sent; no `set-cookie` reaching the page;
+  Ollama only on localhost, never with a key, and refused by the transport.
+- `scripts/check-agent.mjs` now runs through the same stand-in.
+
+**Local results** (Linux container; not CI evidence)
+
+- `cargo test`: 385 passed, 0 failed, 2 ignored (the existing ones), including the 24 new
+  `ai_http` tests. The loopback connecting-phase cancellation and connect-timeout tests ran here
+  (no skip); the extra test against an unroutable address skipped, because this network refuses it
+  at once.
+- Mutation checks, each restored afterwards: following a redirect without checking it, not filtering
+  headers, not cancelling while waiting for headers, removing the `github-api` operation limit, and
+  raising the redirect limit each make the matching test fail.
+- `cargo check` and clippy for `x86_64-pc-windows-gnu --all-targets` pass with no warning in the new
+  code; clippy on Linux too. The Windows tests (including the loopback redirect and cancellation
+  tests) are **compiled only** here.
+- TypeScript check passes; `test:sensitive` 79/79, `test:agent` 35/35, `test:run-env` 39/39,
+  `test:provider-fetch` 50/50.
+- Desktop check `simstep9` 11/11 (throwaway home, no request left the machine): Still starts with the
+  new plugin settings; `ai_key_get` doesn't exist; `ai_key_status` works; requests without a key, to a
+  GitHub API path outside the list, to plain HTTP or an IP, and for Ollama are refused by Rust before
+  sending; the device sign-in checks the Client ID; the page can no longer reach a provider through
+  the HTTP plugin; Settings → AI opens with the key field. `simconnect` 8/8.
+
+**Unverified**
+
+- **Windows:** the `ai_http` tests (redirects and cancellation on loopback included) haven't run on
+  Windows; CI hasn't run.
+- **macOS:** no build or test has run.
+- **Real providers:** no request to a real provider has been made from this branch (no keys, and the
+  sandbox blocks those hosts). A manual check with a real key is needed: a reply streams, stopping
+  works, model lists load, a wrong key gives the usual message, GitHub sign-in (device flow and pasted
+  token) works, and the pull-request view lists, shows and comments.

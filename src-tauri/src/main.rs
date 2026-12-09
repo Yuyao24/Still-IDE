@@ -3,6 +3,7 @@
 mod agent;
 mod backup;
 mod ai;
+mod ai_http;
 mod check;
 mod container;
 mod db;
@@ -55,6 +56,8 @@ fn main() {
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
         .manage(agent::Ops::default())
+        .manage(ai_http::Requests::default())
+        .manage(ai_http::DeviceFlows::default())
         .manage(quarantine::Gate::default())
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
@@ -114,8 +117,14 @@ fn main() {
             ssh::ssh_set_password,
             ssh::ssh_command,
             ai::ai_key_status,
-            ai::ai_key_get,
             ai::ai_key_set,
+            ai_http::ai_fetch_start,
+            ai_http::ai_fetch_read,
+            ai_http::ai_fetch_cancel,
+            ai_http::github_device_start,
+            ai_http::github_device_poll,
+            ai_http::github_device_cancel,
+            ai_http::github_sign_in_token,
             run_env::run_env_index_open,
             run_env::run_env_index_choose,
             run_env::run_env_index_state,
@@ -254,6 +263,7 @@ fn main() {
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
                 ssh::shut_down(app);
+                ai_http::shut_down(app);
                 run_env::shutdown();
             }
         });

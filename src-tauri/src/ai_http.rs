@@ -1,0 +1,839 @@
+//! Step 9: AI provider requests go through Rust, so saved keys never reach the page.
+//!
+//! The page keeps its provider logic (the Anthropic SDK, stream parsing, tool loops, messages) and
+//! hands each request here through a `fetch`-shaped wrapper. Rust decides everything that matters:
+//!
+//! - **Where:** each provider has a fixed list of host names (`ai_http_policy.json`): HTTPS on the
+//!   default port only, no IP addresses, no `localhost`, no user name in the address. `github-api`
+//!   is further limited to the few GitHub operations Still uses.
+//! - **What:** `GET` or `POST`, and only the headers listed for that provider. Anything else the page
+//!   sends, every credential header included, is dropped; Rust adds the saved key itself.
+//! - **Redirects:** never followed automatically. Each `Location` must pass the same checks for the
+//!   same provider before anything is sent to it, at most 3 hops; otherwise the request fails and
+//!   neither the key nor the body goes anywhere else.
+//! - **Time:** connect 15 s, first response 60 s, then at most 120 s between body chunks.
+//! - **Cancellation:** at any point (connecting, waiting for headers, between redirects, streaming).
+//!
+//! The body is pulled by the page one chunk at a time (`ai_fetch_read`), so it only gets what it
+//! reads. Errors are fixed sentences: never a key, a header, a body or an address.
+
+use crate::workspace::Result;
+use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION},
+    Method, Url,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+/// At most this many redirects are followed (each one checked first).
+const MAX_REDIRECTS: usize = 3;
+/// Request bodies larger than this are refused.
+const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Header values longer than this are refused.
+const MAX_HEADER_VALUE: usize = 512;
+
+// ---- Policy ------------------------------------------------------------------------------------
+
+const POLICY_JSON: &str = include_str!("ai_http_policy.json");
+
+#[derive(Deserialize)]
+struct PolicyFile {
+    providers: HashMap<String, Spec>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Spec {
+    hosts: Vec<String>,
+    headers: Vec<String>,
+    key: String,
+    key_required: bool,
+    #[serde(default)]
+    operations: Option<Vec<Operation>>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Operation {
+    method: String,
+    path: Vec<String>,
+    query: HashMap<String, QueryRule>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum QueryRule {
+    /// One of these exact values.
+    Values(Vec<String>),
+    /// "number": 1 to 100.
+    Kind(String),
+}
+
+fn specs() -> &'static HashMap<String, Spec> {
+    static SPECS: OnceLock<HashMap<String, Spec>> = OnceLock::new();
+    SPECS.get_or_init(|| serde_json::from_str::<PolicyFile>(POLICY_JSON).map(|file| file.providers).unwrap_or_default())
+}
+
+/// Where and how one provider's requests may go.
+#[derive(Clone)]
+pub(crate) struct Policy {
+    spec: Spec,
+    /// Tests only: plain-HTTP `(host, port)` pairs (IP addresses included) used instead of the
+    /// HTTPS rules. Never set outside `#[cfg(test)]`.
+    test_hosts: Option<Vec<(String, u16)>>,
+}
+
+impl Policy {
+    /// The fixed policy for a provider id; anything not in the list (Ollama included) is refused.
+    pub(crate) fn for_provider(provider: &str) -> std::result::Result<Policy, Failure> {
+        specs().get(provider).cloned().map(|spec| Policy { spec, test_hosts: None }).ok_or(Failure::BadRequest("that provider isn't one Still sends keys to"))
+    }
+
+    /// The credential-store entry this provider's key is read from.
+    fn key_entry(&self) -> &str {
+        &self.spec.key
+    }
+
+    /// Checks an address (the first one, and every redirect) for this provider and method.
+    fn check_url(&self, method: &Method, url: &Url) -> std::result::Result<(), &'static str> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("addresses with a user name aren't allowed");
+        }
+        match &self.test_hosts {
+            None => {
+                if url.scheme() != "https" {
+                    return Err("only HTTPS addresses are allowed");
+                }
+                let host = match url.host() {
+                    Some(url::Host::Domain(name)) => name.trim_end_matches('.').to_ascii_lowercase(),
+                    Some(_) => return Err("IP addresses aren't allowed"),
+                    None => return Err("the address has no host"),
+                };
+                if host == "localhost" || host.ends_with(".localhost") {
+                    return Err("local addresses aren't allowed");
+                }
+                if !self.spec.hosts.iter().any(|allowed| allowed == &host) {
+                    return Err("that host isn't on this provider's list");
+                }
+                if url.port().is_some() {
+                    return Err("only the standard HTTPS port is allowed");
+                }
+            }
+            Some(allowed) => {
+                if url.scheme() != "http" {
+                    return Err("only the test servers are allowed");
+                }
+                let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+                if host == "localhost" || host.ends_with(".localhost") {
+                    return Err("local addresses aren't allowed");
+                }
+                let port = url.port_or_known_default().unwrap_or(0);
+                if !allowed.iter().any(|(name, number)| name == &host && *number == port) {
+                    return Err("that host isn't on this provider's list");
+                }
+            }
+        }
+        if method != Method::GET && method != Method::POST {
+            return Err("only GET and POST are allowed");
+        }
+        if let Some(operations) = &self.spec.operations {
+            if !operations.iter().any(|operation| operation_matches(operation, method, url)) {
+                return Err("that GitHub operation isn't one Still uses");
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps only this provider's listed headers (credentials are never listed), with plain values.
+    fn filter_headers(&self, given: &[(String, String)]) -> std::result::Result<HeaderMap, Failure> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in given {
+            let name = name.trim().to_ascii_lowercase();
+            if !self.spec.headers.iter().any(|allowed| allowed == &name) {
+                continue;
+            }
+            if value.len() > MAX_HEADER_VALUE || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                return Err(Failure::BadRequest("a header value isn't allowed"));
+            }
+            let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) else {
+                return Err(Failure::BadRequest("a header isn't allowed"));
+            };
+            headers.insert(name, value);
+        }
+        Ok(headers)
+    }
+}
+
+fn segment_matches(template: &str, segment: &str) -> bool {
+    match template {
+        "{owner}" | "{repo}" => {
+            !segment.is_empty() && segment.len() <= 100 && segment != "." && segment != ".." && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }
+        "{number}" => !segment.is_empty() && segment.len() <= 12 && segment.bytes().all(|byte| byte.is_ascii_digit()),
+        literal => literal == segment,
+    }
+}
+
+fn operation_matches(operation: &Operation, method: &Method, url: &Url) -> bool {
+    if operation.method != method.as_str() {
+        return false;
+    }
+    let segments: Vec<&str> = match url.path_segments() {
+        Some(segments) => segments.collect(),
+        None => return false,
+    };
+    if segments.len() != operation.path.len() || !operation.path.iter().zip(&segments).all(|(template, segment)| segment_matches(template, segment)) {
+        return false;
+    }
+    let mut seen = Vec::new();
+    for (name, value) in url.query_pairs() {
+        if seen.contains(&name) {
+            return false;
+        }
+        let ok = match operation.query.get(name.as_ref()) {
+            Some(QueryRule::Values(values)) => values.iter().any(|allowed| allowed == value.as_ref()),
+            Some(QueryRule::Kind(kind)) if kind == "number" => value.len() <= 3 && value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|number| (1..=100).contains(&number)),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        seen.push(name);
+    }
+    true
+}
+
+// ---- Failures (fixed sentences only) ----------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Failure {
+    NotAllowed(&'static str),
+    RedirectRefused,
+    TooManyRedirects,
+    NoKey,
+    KeyUnreadable,
+    Timeout,
+    Cancelled,
+    Network(&'static str),
+    BadRequest(&'static str),
+}
+
+/// What the page sees for a cancelled request; it turns this into an `AbortError`.
+pub(crate) const CANCELLED: &str = "STILL_REQUEST_CANCELLED";
+
+impl Failure {
+    fn message(&self) -> String {
+        match self {
+            Failure::NotAllowed(reason) => format!("Still didn't send this request: {reason}."),
+            Failure::RedirectRefused => "The provider redirected the request to an address outside its allowed list, so Still stopped it. Nothing was sent there.".into(),
+            Failure::TooManyRedirects => "The provider redirected the request too many times, so Still stopped it.".into(),
+            Failure::NoKey => "No key is saved for this provider. Add one in Settings → AI.".into(),
+            Failure::KeyUnreadable => "The saved key couldn't be read from the system keychain.".into(),
+            Failure::Timeout => "The provider didn't answer in time.".into(),
+            Failure::Cancelled => CANCELLED.into(),
+            Failure::Network(what) => format!("Couldn't reach the provider ({what})."),
+            Failure::BadRequest(reason) => format!("Still didn't send this request: {reason}."),
+        }
+    }
+}
+
+/// A transport error as a fixed phrase: never the error's own text, which can contain an address.
+fn network(error: &reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Timeout
+    } else if error.is_connect() {
+        Failure::Network("the connection failed")
+    } else if error.is_body() || error.is_decode() {
+        Failure::Network("the answer was cut off")
+    } else {
+        Failure::Network("the request failed")
+    }
+}
+
+// ---- Cancellation and timeouts ----------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Arc<CancelInner>);
+
+#[derive(Default)]
+struct CancelInner {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Cancel {
+    pub(crate) fn cancel(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once cancelled. A `Notified` future receives `notify_waiters` from the moment it is
+    /// created, so a cancel between the check and the await isn't missed.
+    async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Timeouts {
+    pub(crate) connect: Duration,
+    pub(crate) first_response: Duration,
+    pub(crate) idle: Duration,
+}
+
+pub(crate) const TIMEOUTS: Timeouts = Timeouts { connect: Duration::from_secs(15), first_response: Duration::from_secs(60), idle: Duration::from_secs(120) };
+
+/// The one client for provider requests: no automatic redirects, HTTPS only, no cookies, no Referer.
+fn client() -> std::result::Result<&'static reqwest::Client, Failure> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).https_only(true).referer(false).connect_timeout(TIMEOUTS.connect).user_agent(concat!("Still/", env!("CARGO_PKG_VERSION"))).build().ok())
+        .as_ref()
+        .ok_or(Failure::Network("the HTTP client couldn't start"))
+}
+
+// ---- Sending ----------------------------------------------------------------------------------
+
+/// One request as the page asked for it. Nothing in it is trusted.
+pub(crate) struct Outgoing {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Option<String>,
+}
+
+/// Validates, adds the key and sends, following only allowed redirects. The key is added fresh
+/// on each allowed hop; a refused redirect is never contacted, so it gets neither key nor body.
+pub(crate) async fn send(client: &reqwest::Client, policy: &Policy, key: Option<&str>, outgoing: Outgoing, cancel: &Cancel, timeouts: &Timeouts) -> std::result::Result<reqwest::Response, Failure> {
+    let mut method = Method::from_bytes(outgoing.method.trim().to_ascii_uppercase().as_bytes()).map_err(|_| Failure::BadRequest("that method isn't allowed"))?;
+    let mut url = Url::parse(outgoing.url.trim()).map_err(|_| Failure::BadRequest("the address isn't valid"))?;
+    url.set_fragment(None);
+    let mut body = outgoing.body;
+    if body.as_ref().is_some_and(|text| text.len() > MAX_BODY) {
+        return Err(Failure::BadRequest("the request is too large"));
+    }
+    if method == Method::GET && body.is_some() {
+        return Err(Failure::BadRequest("a GET request can't carry a body"));
+    }
+    policy.check_url(&method, &url).map_err(Failure::NotAllowed)?;
+    let headers = policy.filter_headers(&outgoing.headers)?;
+    if policy.spec.key_required && key.is_none() {
+        return Err(Failure::NoKey);
+    }
+    let credential = match key {
+        Some(key) => {
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| Failure::BadRequest("the saved key has characters that can't be sent"))?;
+            value.set_sensitive(true);
+            Some(value)
+        }
+        None => None,
+    };
+    for hop in 0..=MAX_REDIRECTS {
+        if cancel.is_cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        let mut hop_headers = headers.clone();
+        if let Some(value) = &credential {
+            hop_headers.insert(AUTHORIZATION, value.clone());
+        }
+        if body.is_none() {
+            hop_headers.remove(CONTENT_TYPE);
+        }
+        let mut request = client.request(method.clone(), url.clone()).headers(hop_headers);
+        if let Some(text) = &body {
+            request = request.body(text.clone());
+        }
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Failure::Cancelled),
+            answer = tokio::time::timeout(timeouts.first_response, request.send()) => match answer {
+                Err(_) => return Err(Failure::Timeout),
+                Ok(Err(error)) => return Err(network(&error)),
+                Ok(Ok(response)) => response,
+            },
+        };
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get(LOCATION).and_then(|value| value.to_str().ok()).map(str::to_owned) else {
+            return Ok(response);
+        };
+        drop(response);
+        if hop == MAX_REDIRECTS {
+            return Err(Failure::TooManyRedirects);
+        }
+        let mut next = url.join(&location).map_err(|_| Failure::RedirectRefused)?;
+        next.set_fragment(None);
+        // As browsers do: 303 always becomes GET; 301 and 302 turn a POST into a GET.
+        let next_method = if status == 303 || (matches!(status, 301 | 302) && method == Method::POST) { Method::GET } else { method.clone() };
+        policy.check_url(&next_method, &next).map_err(|_| Failure::RedirectRefused)?;
+        if next_method == Method::GET {
+            body = None;
+        }
+        method = next_method;
+        url = next;
+    }
+    Err(Failure::TooManyRedirects)
+}
+
+/// The next chunk of a body, or None at the end.
+pub(crate) async fn next_chunk(response: &mut reqwest::Response, cancel: &Cancel, idle: Duration) -> std::result::Result<Option<Vec<u8>>, Failure> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Failure::Cancelled),
+        chunk = tokio::time::timeout(idle, response.chunk()) => match chunk {
+            Err(_) => Err(Failure::Timeout),
+            Ok(Err(error)) => Err(network(&error)),
+            Ok(Ok(chunk)) => Ok(chunk.map(|bytes| bytes.to_vec())),
+        },
+    }
+}
+
+/// Status and headers for the page, minus cookies and authentication challenges.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Head {
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+}
+
+fn head(response: &reqwest::Response) -> Head {
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2" | "www-authenticate" | "proxy-authenticate"))
+        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str().to_owned(), value.to_owned())))
+        .collect();
+    Head { status: response.status().as_u16(), status_text: response.status().canonical_reason().unwrap_or("").to_owned(), headers }
+}
+
+// ---- Requests in flight -----------------------------------------------------------------------
+
+struct Live {
+    cancel: Cancel,
+    response: tokio::sync::Mutex<Option<reqwest::Response>>,
+    started: Instant,
+}
+
+/// Requests in flight, by the id the page chose. A cancel that arrives before its request starts
+/// is remembered briefly, so that request is refused when it does start.
+#[derive(Default)]
+pub struct Requests {
+    live: Mutex<HashMap<String, Arc<Live>>>,
+    early: Mutex<HashMap<String, Instant>>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+impl Requests {
+    /// Registers `id` before any network activity. Err if it was already cancelled or is in use.
+    fn register(&self, id: &str) -> std::result::Result<Arc<Live>, Failure> {
+        if !valid_id(id) {
+            return Err(Failure::BadRequest("the request id isn't valid"));
+        }
+        let now = Instant::now();
+        if let Ok(mut early) = self.early.lock() {
+            early.retain(|_, when| now.duration_since(*when) < Duration::from_secs(300));
+            if early.remove(id).is_some() {
+                return Err(Failure::Cancelled);
+            }
+        }
+        let mut live = self.live.lock().map_err(|_| Failure::Network("internal state"))?;
+        // Forgotten requests (never read to the end) are cancelled after 30 minutes.
+        live.retain(|_, entry| {
+            let keep = now.duration_since(entry.started) < Duration::from_secs(1800);
+            if !keep {
+                entry.cancel.cancel();
+            }
+            keep
+        });
+        if live.contains_key(id) {
+            return Err(Failure::BadRequest("that request id is already in use"));
+        }
+        let entry = Arc::new(Live { cancel: Cancel::default(), response: tokio::sync::Mutex::new(None), started: now });
+        live.insert(id.to_owned(), entry.clone());
+        Ok(entry)
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().ok()?.get(id).cloned()
+    }
+
+    fn forget(&self, id: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(id);
+        }
+    }
+
+    /// Cancels `id` wherever it is: starting, redirecting or streaming.
+    fn cancel(&self, id: &str) {
+        let entry = self.live.lock().ok().and_then(|mut live| live.remove(id));
+        match entry {
+            Some(entry) => entry.cancel.cancel(),
+            None => {
+                if valid_id(id) {
+                    if let Ok(mut early) = self.early.lock() {
+                        if early.len() < 1000 {
+                            early.insert(id.to_owned(), Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            for (_, entry) in live.drain() {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
+    /// Starts a request: registers it, sends it and keeps the response for `read`.
+    async fn start(&self, id: &str, client: &reqwest::Client, policy: &Policy, key: Option<&str>, outgoing: Outgoing, timeouts: &Timeouts) -> std::result::Result<Head, Failure> {
+        let entry = self.register(id)?;
+        match send(client, policy, key, outgoing, &entry.cancel, timeouts).await {
+            Ok(response) => {
+                if entry.cancel.is_cancelled() {
+                    self.forget(id);
+                    return Err(Failure::Cancelled);
+                }
+                let head = head(&response);
+                *entry.response.lock().await = Some(response);
+                Ok(head)
+            }
+            Err(failure) => {
+                self.forget(id);
+                Err(failure)
+            }
+        }
+    }
+
+    /// The next chunk of `id`'s body; an empty one at the end (the request is then forgotten).
+    async fn read(&self, id: &str, idle: Duration) -> std::result::Result<Vec<u8>, Failure> {
+        let Some(entry) = self.get(id) else {
+            return Err(Failure::Cancelled);
+        };
+        let mut slot = entry.response.lock().await;
+        let Some(response) = slot.as_mut() else {
+            return Err(Failure::Cancelled);
+        };
+        match next_chunk(response, &entry.cancel, idle).await {
+            Ok(Some(chunk)) => Ok(chunk),
+            Ok(None) => {
+                *slot = None;
+                drop(slot);
+                self.forget(id);
+                Ok(Vec::new())
+            }
+            Err(failure) => {
+                *slot = None;
+                drop(slot);
+                self.forget(id);
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// Only Still's own main window may make provider requests or use the key commands.
+pub(crate) fn main_window_only(webview: &tauri::Webview) -> Result<()> {
+    if webview.label() == "main" {
+        Ok(())
+    } else {
+        Err("Only Still's main window can do this.".into())
+    }
+}
+
+/// Reads a provider's saved key (off the async threads: the keychain can block).
+async fn key_for(policy: &Policy) -> std::result::Result<Option<Zeroizing<String>>, Failure> {
+    let entry = policy.key_entry().to_owned();
+    tauri::async_runtime::spawn_blocking(move || crate::ai::stored_key(&entry)).await.map_err(|_| Failure::KeyUnreadable)?.map_err(|_| Failure::KeyUnreadable)
+}
+
+// ---- Commands ---------------------------------------------------------------------------------
+
+/// Sends a provider request (see the module comment) and returns its status and headers.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn ai_fetch_start(webview: tauri::Webview, requests: tauri::State<'_, Requests>, id: String, provider: String, method: String, url: String, headers: Vec<(String, String)>, body: Option<String>) -> Result<Head> {
+    main_window_only(&webview)?;
+    let policy = Policy::for_provider(&provider).map_err(|failure| failure.message())?;
+    let key = key_for(&policy).await.map_err(|failure| failure.message())?;
+    let client = client().map_err(|failure| failure.message())?;
+    requests.start(&id, client, &policy, key.as_deref().map(String::as_str), Outgoing { method, url, headers, body }, &TIMEOUTS).await.map_err(|failure| failure.message())
+}
+
+/// The next chunk of a response body, as raw bytes; empty at the end.
+#[tauri::command]
+pub async fn ai_fetch_read(webview: tauri::Webview, requests: tauri::State<'_, Requests>, id: String) -> Result<tauri::ipc::Response> {
+    main_window_only(&webview)?;
+    requests.read(&id, TIMEOUTS.idle).await.map(tauri::ipc::Response::new).map_err(|failure| failure.message())
+}
+
+/// Cancels a request at whatever stage it is in.
+#[tauri::command]
+pub fn ai_fetch_cancel(webview: tauri::Webview, requests: tauri::State<'_, Requests>, id: String) -> Result<()> {
+    main_window_only(&webview)?;
+    requests.cancel(&id);
+    Ok(())
+}
+
+// ---- GitHub sign-in in Rust (the access token never returns to the page) ----------------------
+
+#[derive(Clone)]
+pub(crate) struct GithubEndpoints {
+    device_code: String,
+    access_token: String,
+    user: String,
+    emails: String,
+}
+
+impl GithubEndpoints {
+    fn production() -> Self {
+        GithubEndpoints {
+            device_code: "https://github.com/login/device/code".into(),
+            access_token: "https://github.com/login/oauth/access_token".into(),
+            user: "https://api.github.com/user".into(),
+            emails: "https://api.github.com/user/emails".into(),
+        }
+    }
+}
+
+/// The scopes Still asks for, fixed here rather than taken from the page.
+const DEVICE_SCOPE: &str = "repo read:user user:email write:ssh_signing_key";
+
+struct Flow {
+    client_id: String,
+    device_code: Zeroizing<String>,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub struct DeviceFlows(Mutex<HashMap<String, Flow>>);
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStart {
+    id: String,
+    user_code: String,
+    verification_uri: String,
+    interval: u64,
+    expires_in: u64,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Account {
+    login: String,
+    name: String,
+    email: String,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePoll {
+    /// pending, slow_down, done, denied or expired.
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<Account>,
+}
+
+fn random_id() -> std::result::Result<String, String> {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| "Couldn't start the sign-in.".to_string())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn auth_client(timeout: Duration) -> std::result::Result<reqwest::Client, String> {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).referer(false).connect_timeout(TIMEOUTS.connect).timeout(timeout).user_agent(concat!("Still/", env!("CARGO_PKG_VERSION"))).build().map_err(|_| "Couldn't start the sign-in.".to_string())
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+async fn post_form(client: &reqwest::Client, url: &str, body: String) -> std::result::Result<(u16, serde_json::Value), String> {
+    let response = client.post(url).header("accept", "application/json").header("content-type", "application/x-www-form-urlencoded").body(body).send().await.map_err(|error| network(&error).message())?;
+    let status = response.status().as_u16();
+    let json = read_json(response).await;
+    Ok((status, json))
+}
+
+/// The answer's JSON (Null if it isn't JSON), read with a size limit.
+async fn read_json(response: reqwest::Response) -> serde_json::Value {
+    match response.bytes().await {
+        Ok(bytes) if bytes.len() <= 1024 * 1024 => serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn text(json: &serde_json::Value, name: &str) -> Option<String> {
+    json.get(name).and_then(|value| value.as_str()).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+async fn device_start_with(client: &reqwest::Client, endpoints: &GithubEndpoints, flows: &DeviceFlows, client_id: &str) -> std::result::Result<DeviceStart, String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() || client_id.len() > 64 || !client_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+        return Err("That Client ID doesn't look right.".into());
+    }
+    let (status, json) = post_form(client, &endpoints.device_code, form(&[("client_id", client_id), ("scope", DEVICE_SCOPE)])).await?;
+    let (Some(device_code), Some(user_code)) = (text(&json, "device_code"), text(&json, "user_code")) else {
+        return Err(text(&json, "error_description").or_else(|| text(&json, "error")).unwrap_or_else(|| format!("GitHub didn't start the sign-in ({status}). Check the Client ID and that Device Flow is enabled on the app.")));
+    };
+    let verification_uri = text(&json, "verification_uri").filter(|uri| uri.starts_with("https://github.com/")).unwrap_or_else(|| "https://github.com/login/device".into());
+    let interval = json.get("interval").and_then(|value| value.as_u64()).unwrap_or(5).clamp(5, 60);
+    let expires_in = json.get("expires_in").and_then(|value| value.as_u64()).unwrap_or(900).min(3600);
+    let id = random_id()?;
+    let mut map = flows.0.lock().map_err(|_| "Couldn't start the sign-in.".to_string())?;
+    let now = Instant::now();
+    map.retain(|_, flow| flow.expires > now);
+    map.insert(id.clone(), Flow { client_id: client_id.to_owned(), device_code: Zeroizing::new(device_code), expires: now + Duration::from_secs(expires_in) });
+    Ok(DeviceStart { id, user_code, verification_uri, interval, expires_in })
+}
+
+/// Looks the account up with `token` and hands it to `store`; returns only login, name and email.
+async fn complete_sign_in_with(client: &reqwest::Client, endpoints: &GithubEndpoints, token: &str, store: impl FnOnce(Account, Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>) -> std::result::Result<Account, String> {
+    if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err("That token doesn't look right.".into());
+    }
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "That token doesn't look right.".to_string())?;
+    bearer.set_sensitive(true);
+    let get = |url: &str| client.get(url).header(AUTHORIZATION, bearer.clone()).header("accept", "application/vnd.github+json").header("x-github-api-version", "2022-11-28").send();
+    let response = get(&endpoints.user).await.map_err(|error| network(&error).message())?;
+    if response.status().as_u16() == 401 {
+        return Err("GitHub rejected that token.".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!("GitHub answered {}.", response.status().as_u16()));
+    }
+    let user = read_json(response).await;
+    let login = text(&user, "login").ok_or_else(|| "GitHub's answer couldn't be read.".to_string())?;
+    let id = user.get("id").and_then(|value| value.as_u64()).unwrap_or(0);
+    let mut email = text(&user, "email").unwrap_or_default();
+    if email.is_empty() {
+        if let Ok(response) = get(&endpoints.emails).await {
+            if response.status().is_success() {
+                if let serde_json::Value::Array(list) = read_json(response).await {
+                    email = list
+                        .iter()
+                        .find(|item| item.get("primary").and_then(|value| value.as_bool()) == Some(true) && item.get("verified").and_then(|value| value.as_bool()) == Some(true) && item.get("visibility").and_then(|value| value.as_str()) != Some("private"))
+                        .and_then(|item| text(item, "email"))
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
+    if email.is_empty() {
+        email = format!("{id}+{login}@users.noreply.github.com");
+    }
+    let name = text(&user, "name").unwrap_or_else(|| login.clone());
+    let account = Account { login, name, email };
+    store(account.clone(), Zeroizing::new(token.to_owned())).await?;
+    Ok(account)
+}
+
+fn store_in_git(account: Account, token: Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    Box::pin(async move { crate::git::github_account_set(account.login, account.name, account.email, Some(token.to_string())).await })
+}
+
+async fn device_poll_with(client: &reqwest::Client, endpoints: &GithubEndpoints, flows: &DeviceFlows, id: &str, store: impl FnOnce(Account, Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>) -> std::result::Result<DevicePoll, String> {
+    let (client_id, device_code) = {
+        let map = flows.0.lock().map_err(|_| "This sign-in is no longer running.".to_string())?;
+        let flow = map.get(id).filter(|flow| flow.expires > Instant::now()).ok_or_else(|| "This sign-in is no longer running.".to_string())?;
+        (flow.client_id.clone(), flow.device_code.clone())
+    };
+    let forget = || {
+        if let Ok(mut map) = flows.0.lock() {
+            map.remove(id);
+        }
+    };
+    let (status, json) = post_form(client, &endpoints.access_token, form(&[("client_id", &client_id), ("device_code", &device_code), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")])).await?;
+    if let Some(token) = text(&json, "access_token").map(Zeroizing::new) {
+        forget();
+        let account = complete_sign_in_with(client, endpoints, &token, store).await?;
+        return Ok(DevicePoll { state: "done", interval: None, account: Some(account) });
+    }
+    match text(&json, "error").as_deref() {
+        Some("authorization_pending") => Ok(DevicePoll { state: "pending", interval: None, account: None }),
+        Some("slow_down") => Ok(DevicePoll { state: "slow_down", interval: json.get("interval").and_then(|value| value.as_u64()), account: None }),
+        Some("access_denied") => {
+            forget();
+            Ok(DevicePoll { state: "denied", interval: None, account: None })
+        }
+        Some("expired_token") => {
+            forget();
+            Ok(DevicePoll { state: "expired", interval: None, account: None })
+        }
+        _ => {
+            forget();
+            Err(text(&json, "error_description").or_else(|| text(&json, "error")).unwrap_or_else(|| format!("GitHub answered {status}.")))
+        }
+    }
+}
+
+/// Starts GitHub's device flow; the device code stays in Rust.
+#[tauri::command]
+pub async fn github_device_start(webview: tauri::Webview, flows: tauri::State<'_, DeviceFlows>, client_id: String) -> Result<DeviceStart> {
+    main_window_only(&webview)?;
+    device_start_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &flows, &client_id).await
+}
+
+/// Asks GitHub once whether the code was approved. On success Rust signs git in; the page gets
+/// only the account's login, name and email.
+#[tauri::command]
+pub async fn github_device_poll(webview: tauri::Webview, flows: tauri::State<'_, DeviceFlows>, id: String) -> Result<DevicePoll> {
+    main_window_only(&webview)?;
+    device_poll_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &flows, &id, store_in_git).await
+}
+
+#[tauri::command]
+pub fn github_device_cancel(webview: tauri::Webview, flows: tauri::State<'_, DeviceFlows>, id: String) -> Result<()> {
+    main_window_only(&webview)?;
+    if let Ok(mut map) = flows.0.lock() {
+        map.remove(&id);
+    }
+    Ok(())
+}
+
+/// Signs in with a pasted token: checked with GitHub in Rust, kept by git, never returned.
+#[tauri::command]
+pub async fn github_sign_in_token(webview: tauri::Webview, token: String) -> Result<Account> {
+    main_window_only(&webview)?;
+    let token = Zeroizing::new(token.trim().to_owned());
+    complete_sign_in_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &token, store_in_git).await
+}
+
+/// Cancels every provider request (the app is quitting).
+pub fn shut_down(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(requests) = app.try_state::<Requests>() {
+        requests.cancel_all();
+    }
+}
+
+#[cfg(test)]
+#[path = "ai_http_tests.rs"]
+mod tests;

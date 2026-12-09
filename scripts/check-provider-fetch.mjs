@@ -1,0 +1,222 @@
+// Step 9: checks the page's side of provider requests through Rust, for all six providers and GitHub's
+// pull-request API, against a stand-in for Rust's transport (provider-transport-mock.mjs, which applies
+// the same policy file as Rust). It shows that:
+// - the page never holds a key: marker keys exist only in the stand-in's store, and never appear in
+//   anything the page sends, receives, keeps or shows;
+// - the real Anthropic SDK still works with exactly the headers Rust lets through;
+// - streaming, model lists, inline suggestions (DeepSeek fill-in-the-middle too), error messages and
+//   stopping a request behave as before;
+// - Ollama stays on this computer and never goes through the provider transport or gets a key.
+// Nothing goes over the network, and no marker value is printed. Run: npm run test:provider-fetch
+import { build } from 'esbuild'
+import { fileURLToPath } from 'node:url'
+import { transport, CANCELLED } from './provider-transport-mock.mjs'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const stubs = {
+  name: 'stubs',
+  setup(builder) {
+    builder.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({ path: 'core', namespace: 'stub' }))
+    builder.onResolve({ filter: /^@tauri-apps\/plugin-http$/ }, () => ({ path: 'http', namespace: 'stub' }))
+    builder.onResolve({ filter: /^\.\/bridge$/ }, () => ({ path: 'bridge', namespace: 'stub' }))
+    builder.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({
+      contents: {
+        core: 'export const invoke = (...args) => globalThis.__invoke(...args)',
+        http: 'export const fetch = (...args) => globalThis.__pluginFetch(...args)',
+        bridge: 'export const desktop = true',
+      }[args.path],
+      loader: 'js',
+    }))
+  },
+}
+
+let results = []
+function check(name, ok, detail = '') { results.push(Boolean(ok)); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : ' — ' + String(detail).slice(0, 300))) }
+
+const mark = name => 'STILLTEST-' + name + '-' + Math.random().toString(36).slice(2, 12)
+const KEYS = { anthropic: mark('ANTHROPIC'), openai: mark('OPENAI'), gemini: mark('GEMINI'), deepseek: mark('DEEPSEEK'), kimi: mark('KIMI'), github: mark('GITHUB') }
+const ALL_KEYS = Object.values(KEYS)
+const hasKey = text => ALL_KEYS.some(key => String(text).includes(key))
+
+// ---- Simulated providers ------------------------------------------------------------------------
+
+const encoder = new TextEncoder()
+const sse = (events, status = 200) => new Response(new ReadableStream({ start(c) { for (const e of events) c.enqueue(encoder.encode(e)); c.close() } }), { status, headers: { 'content-type': 'text/event-stream', 'request-id': 'req_1', 'set-cookie': 'tracking=1' } })
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+const anthropicStream = text => sse([
+  ['message_start', { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: 'x', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } }],
+  ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+  ...[...text].map(ch => ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ch } }]),
+  ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+  ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
+  ['message_stop', { type: 'message_stop' }],
+].map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`))
+const compatStream = text => sse([...[...text].map(ch => `data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`), 'data: [DONE]\n\n'])
+
+let script = null // (url, init) => Response | Promise<Response>
+const { invoke, log } = transport({ root, keys: { ...KEYS }, provider: (url, init) => script(url, init) })
+globalThis.__invoke = invoke
+const pluginRequests = []
+globalThis.__pluginFetch = async (url, init = {}) => { pluginRequests.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers)) }); return String(url).endsWith('/api/tags') ? json({ models: [{ name: 'qwen2.5-coder' }] }) : json({ response: 'ollama-suggestion' }) }
+
+const bundled = await build({ entryPoints: [root + 'src/ai.ts'], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent', plugins: [stubs] })
+const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'))
+
+const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'm', githubModel: 'openai/gpt-4.1', autoApproveEdits: false }
+const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => [], readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
+const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {} } }
+const redactor = () => new ai.Redactor()
+
+// ---- Claude (the real SDK) ----------------------------------------------------------------------
+
+script = () => anthropicStream('hello from claude')
+{
+  const e = events()
+  await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host: { ...host, activeFile: () => null }, events: e, signal: new AbortController().signal, redactor: redactor() })
+  check('claude: the SDK streams a reply through Rust', e.out.text === 'hello from claude', e.out.text)
+  const sent = log.toProvider.at(-1)
+  check('claude: Rust sent it to api.anthropic.com with the saved key as a bearer token', sent.url.startsWith('https://api.anthropic.com/') && sent.headers.authorization === 'Bearer ' + KEYS.anthropic)
+  const names = Object.keys(sent.headers).sort()
+  check('claude: exactly the listed headers reach the provider', JSON.stringify(names) === JSON.stringify(['accept', 'anthropic-beta', 'anthropic-version', 'authorization', 'content-type']), names.join(','))
+  const page = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args
+  check('claude: the page sent only the SDK\'s placeholder, never a key', !hasKey(JSON.stringify(page)) && page.headers.some(([name, value]) => name === 'authorization' && value === 'Bearer key-added-by-still'))
+}
+
+script = () => json({ id: 'm', type: 'message', role: 'assistant', model: 'x', content: [{ type: 'text', text: 'return 1' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } })
+{
+  const text = await ai.suggestCode({ settings: { provider: 'anthropic', model: 'claude-haiku-5-5', ollamaUrl: '', githubModel: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '', signal: new AbortController().signal })
+  check('claude: an inline suggestion comes back', text === 'return 1', text)
+}
+
+// ---- OpenAI-compatible providers and GitHub Models ----------------------------------------------
+
+const hosts = { openai: 'api.openai.com', gemini: 'generativelanguage.googleapis.com', deepseek: 'api.deepseek.com', kimi: 'api.moonshot.ai', github: 'models.github.ai' }
+for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
+  script = () => compatStream('hi from ' + provider)
+  const e = events()
+  await ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: e, signal: new AbortController().signal, tools: false, redactor: redactor() })
+  const sent = log.toProvider.at(-1)
+  const key = KEYS[provider]
+  check(provider + ': a streamed reply arrives through Rust', e.out.text === 'hi from ' + provider, e.out.text)
+  check(provider + ': Rust used the provider\'s own host and saved key', new URL(sent.url).hostname === hosts[provider] && sent.headers.authorization === 'Bearer ' + key)
+  check(provider + ': the page sent no key', !hasKey(JSON.stringify(log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args)))
+
+  script = url => url.endsWith('/catalog/models') ? json([{ id: 'openai/gpt-4.1', name: 'GPT-4.1', publisher: 'OpenAI', capabilities: ['tool-calling'] }]) : json({ data: [{ id: 'm1' }, { id: 'text-embedding-3' }] })
+  const models = await ai.compatModels(provider)
+  check(provider + ': the model list loads without the page reading the key', models.length >= 1, JSON.stringify(models))
+
+  script = url => provider === 'deepseek' ? json({ choices: [{ text: 'pass' }] }) : json({ choices: [{ message: { content: 'pass' } }] })
+  const suggestion = await ai.suggestCode({ settings: { provider, model: 'm1', ollamaUrl: '', githubModel: 'm1' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '\n', signal: new AbortController().signal })
+  check(provider + ': an inline suggestion comes back' + (provider === 'deepseek' ? ' (fill-in-the-middle)' : ''), suggestion === 'pass' && (provider !== 'deepseek' || log.toProvider.at(-1).url === 'https://api.deepseek.com/beta/completions'), suggestion)
+}
+
+// ---- Error messages are unchanged ---------------------------------------------------------------
+
+for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Settings → AI.'], [403, 'OpenAI rejected the key. Check it in Settings → AI.'], [429, 'OpenAI rate limit reached. Wait a moment and try again.'], [500, 'OpenAI answered 500'], [404, 'OpenAI answered 404']]) {
+  script = () => json({ error: { message: '' } }, status)
+  const error = await ai.askCompatible({ provider: 'openai', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check(`errors: ${status} gives the same message as before`, error && error.message.startsWith(expected) && !hasKey(error.message), error && error.message)
+}
+script = () => new Response('<html>not json</html>', { status: 502, headers: { 'content-type': 'text/html' } })
+{
+  const error = await ai.askCompatible({ provider: 'kimi', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('errors: a malformed body still gives a plain message', error && error.message === 'Kimi answered 502', error && error.message)
+}
+script = () => json({ message: 'Bad credentials' }, 401)
+{
+  const error = await ai.githubModels().then(() => null, e => e)
+  check('errors: GitHub Models 401 keeps its message', error && error.message.startsWith('GitHub rejected the token.'), error && error.message)
+}
+script = () => json({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }, 401)
+{
+  const e = events()
+  const error = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: e, signal: new AbortController().signal, redactor: redactor() }).then(() => null, err => err)
+  check('errors: Claude 401 is reported as before', error && /401|authentication|key/i.test(ai.explain(error)) && !hasKey(ai.explain(error)), error && ai.explain(error))
+}
+
+// ---- Stopping a request -------------------------------------------------------------------------
+
+{
+  script = (_, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))
+  const controller = new AbortController()
+  const pending = ai.providerFetch('openai')('https://api.openai.com/v1/chat/completions', { method: 'POST', body: '{}', signal: controller.signal })
+  setTimeout(() => controller.abort(), 50)
+  const error = await pending.then(() => null, e => e)
+  check('stop: aborting before the answer cancels in Rust and rejects with AbortError', error?.name === 'AbortError' && log.cancelled.length >= 1, error && error.name)
+}
+{
+  let push
+  script = () => new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode('data: one\n\n')); push = c } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  const controller = new AbortController()
+  const response = await ai.providerFetch('openai')('https://api.openai.com/v1/chat/completions', { method: 'POST', body: '{}', signal: controller.signal })
+  const reader = response.body.getReader()
+  const first = await reader.read()
+  const before = log.cancelled.length
+  const next = reader.read()
+  setTimeout(() => controller.abort(), 50)
+  const error = await next.then(() => null, e => e)
+  check('stop: aborting mid-stream cancels in Rust and the stream errors with AbortError', new TextDecoder().decode(first.value) === 'data: one\n\n' && error?.name === 'AbortError' && log.cancelled.length === before + 1, error && error.name)
+  void push
+}
+{
+  // The reply starts, then stalls; stopping it mid-reply must end it as a user abort.
+  const start = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: 'x', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`
+  script = () => new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode(start)) } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 100)
+  const error = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: controller.signal, redactor: redactor() }).then(() => null, e => e)
+  check('stop: stopping a Claude reply ends it as a user abort', error && /abort/i.test(error.name + ' ' + error.message), error && error.name)
+}
+
+// ---- GitHub's pull-request API ------------------------------------------------------------------
+
+script = () => json([{ number: 1, title: 'A change' }])
+{
+  const response = await ai.providerFetch('github-api')('https://api.github.com/repos/o/r/pulls?state=open&per_page=50', { headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } })
+  const sent = log.toProvider.at(-1)
+  check('pull requests: listed through Rust with the saved GitHub token', response.ok && sent.headers.authorization === 'Bearer ' + KEYS.github && sent.headers['x-github-api-version'] === '2022-11-28')
+}
+
+// ---- What the page holds ------------------------------------------------------------------------
+
+check('keys: the page has no way to read a key', ai.keys.get === undefined && !('ai_key_get' in ai))
+{
+  const error = await invoke('ai_key_get', { provider: 'anthropic' }).then(() => null, e => e)
+  check('keys: there is no ai_key_get command', error && /not found/.test(error.message))
+}
+{
+  const cache = ai.keyCache()
+  const saved = await cache.get('openai')
+  check('keys: the suggestion cache remembers only whether a key is saved', saved === true)
+  cache.stop()
+}
+{
+  const everything = JSON.stringify(log.fromPage) + JSON.stringify(results)
+  check('keys: no marker key appears in anything the page sent to Rust', !hasKey(everything))
+}
+{
+  script = () => sse(['data: [DONE]\n\n'])
+  const response = await ai.providerFetch('openai')('https://api.openai.com/v1/chat/completions', { method: 'POST', body: '{}' })
+  await response.text()
+  check('cookies: the page gets the provider\'s headers but never set-cookie', response.headers.get('request-id') === 'req_1' && response.headers.get('set-cookie') === null)
+}
+
+// ---- Ollama stays local -------------------------------------------------------------------------
+
+{
+  const before = log.fromPage.filter(item => item.command === 'ai_fetch_start').length
+  const models = await ai.ollamaModels('http://localhost:11434')
+  const text = await ai.suggestCode({ settings: { provider: 'ollama', model: 'qwen2.5-coder', ollamaUrl: 'http://localhost:11434', githubModel: '' }, hasKey: false, path: 'a.py', language: 'python', prefix: 'x = ', suffix: '', signal: new AbortController().signal })
+  const after = log.fromPage.filter(item => item.command === 'ai_fetch_start').length
+  check('ollama: uses only the local address, not the provider transport', models.includes('qwen2.5-coder') && text === 'ollama-suggestion' && before === after && pluginRequests.every(req => req.url.startsWith('http://localhost:11434/')))
+  check('ollama: never gets a key', pluginRequests.every(req => !req.headers.authorization && !hasKey(JSON.stringify(req))))
+}
+{
+  const error = await invoke('ai_fetch_start', { id: 'x', provider: 'ollama', method: 'POST', url: 'http://localhost:11434/api/chat', headers: [], body: '{}' }).then(() => null, e => e)
+  check('ollama: the provider transport refuses it', error && /isn't one Still sends keys to/.test(error.message))
+}
+void CANCELLED
+
+const passed = results.filter(Boolean).length
+console.log(passed + ' / ' + results.length + ' provider-request checks passed')
+if (passed !== results.length) process.exit(1)

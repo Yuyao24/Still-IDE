@@ -80,7 +80,85 @@ export interface Events {
 let sdk: typeof import('@anthropic-ai/sdk') | null = null
 async function anthropicClient() { sdk ??= await import('@anthropic-ai/sdk'); return sdk.default }
 
+/** The page's own fetch (the HTTP plugin on desktop), now only for Ollama on this computer: it never
+ *  carries a provider key. Provider requests use `providerFetch`. */
 export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : fetch.bind(window)
+
+// ---- Provider requests (Step 9) ------------------------------------------------------
+// On desktop every request to an AI provider (and GitHub's pull-request API) goes through Rust:
+// Rust checks the address, method and headers, follows only allowed redirects, adds the saved key
+// itself and streams the answer back. The page never holds a key. What it gets is an ordinary
+// `Response`, so the SDK, the stream parsers and every error message work as before.
+
+/** Where a request goes. Rust has a fixed list of hosts (and, for github-api, operations) for each. */
+export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-models' | 'github-api'
+const savedKeyOf: Record<RemoteId, KeyedProvider> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': 'github' }
+/** The remote a chat provider talks to (GitHub Models for the "github" provider). */
+export const remoteFor = (provider: KeyedProvider): RemoteId => provider === 'github' ? 'github-models' : provider
+/** What the Anthropic SDK is given instead of a key: Rust replaces whatever the page sends. */
+const KEY_ADDED_BY_STILL = 'key-added-by-still'
+/** Rust's answer for a cancelled request; it becomes an AbortError, as fetch does. */
+const CANCELLED = 'STILL_REQUEST_CANCELLED'
+const abortError = () => new DOMException('The request was cancelled.', 'AbortError')
+
+function requestUrl(input: RequestInfo | URL) { return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url }
+/** Request bodies are text (JSON); bytes must be valid UTF-8. */
+function requestBody(body: BodyInit | null | undefined): string | null {
+  if (body == null) return null
+  if (typeof body === 'string') return body
+  if (body instanceof URLSearchParams) return body.toString()
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return new TextDecoder('utf-8', { fatal: true }).decode(body)
+  throw new Error('This kind of request body isn\'t supported.')
+}
+
+/** A `fetch` for one remote. Desktop: through Rust (see above), with the body pulled one chunk at a
+ *  time, so the page only gets what it reads; aborting cancels the request in Rust at any stage.
+ *  Browser preview: the page's own fetch with the key from session storage, which has none of the
+ *  desktop app's protection (it is for trying the interface, not for real keys). */
+export function providerFetch(remote: RemoteId): typeof fetch {
+  if (!desktop) {
+    return (input, init = {}) => {
+      const key = sessionStorage.getItem('still.' + savedKeyOf[remote] + '-key')
+      const headers = new Headers(init.headers)
+      headers.delete('authorization'); headers.delete('x-api-key')
+      if (key) headers.set('authorization', 'Bearer ' + key)
+      return fetch(input, { ...init, headers })
+    }
+  }
+  return async (input, init = {}) => {
+    const request = input instanceof Request ? input : null
+    const signal = init.signal ?? request?.signal ?? undefined
+    if (signal?.aborted) throw abortError()
+    const id = crypto.randomUUID()
+    let open = true
+    const cancel = () => { if (open) { open = false; void invoke('ai_fetch_cancel', { id }).catch(() => {}) } }
+    const settled = () => { open = false; signal?.removeEventListener('abort', cancel) }
+    signal?.addEventListener('abort', cancel, { once: true })
+    const failure = (error: unknown) => signal?.aborted || String(error) === CANCELLED ? abortError() : error instanceof Error ? error : new Error(String(error))
+    let head: { status: number; statusText: string; headers: [string, string][] }
+    try {
+      head = await invoke('ai_fetch_start', {
+        id, provider: remote, method: init.method ?? request?.method ?? 'GET', url: requestUrl(input),
+        headers: [...new Headers(init.headers ?? request?.headers).entries()], body: requestBody(init.body),
+      })
+    } catch (error) { settled(); throw failure(error) }
+    if ([101, 204, 205, 304].includes(head.status)) {
+      cancel(); settled()
+      return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers })
+    }
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const chunk = new Uint8Array(await invoke<ArrayBuffer>('ai_fetch_read', { id }))
+          if (chunk.byteLength === 0) { settled(); controller.close(); return }
+          controller.enqueue(chunk)
+        } catch (error) { settled(); controller.error(failure(error)) }
+      },
+      cancel() { cancel(); settled() },
+    })
+    return new Response(body, { status: head.status, statusText: head.statusText, headers: head.headers })
+  }
+}
 
 // ---- Tools ---------------------------------------------------------------------------
 
@@ -420,7 +498,7 @@ export function redactOllama(redactor: Redactor, messages: OllamaMessage[], mode
 }
 
 /** The fetch Claude's SDK uses: every request (tool-loop steps and retries included) is redacted first. */
-function redactingFetch(redactor: Redactor): typeof fetch {
+function redactingFetch(redactor: Redactor, send: typeof fetch): typeof fetch {
   return async (input, init) => {
     if (init && typeof init.body === 'string' && redactor.active) {
       const body = JSON.parse(init.body) as { messages?: ClaudeHistory }
@@ -428,11 +506,11 @@ function redactingFetch(redactor: Redactor): typeof fetch {
       if (Array.isArray(body.messages)) ({ messages: body.messages, carried } = redactClaude(redactor, body.messages, 'request'))
       const headers = new Headers(init.headers)
       headers.delete('content-length')
-      const response = await fetchForAi(input, { ...init, headers, body: JSON.stringify(body) })
+      const response = await send(input, { ...init, headers, body: JSON.stringify(body) })
       if (response.ok) redactor.markDelivered(carried)
       return response
     }
-    return fetchForAi(input, init)
+    return send(input, init)
   }
 }
 
@@ -441,11 +519,11 @@ function redactingFetch(redactor: Redactor): typeof fetch {
 export type ClaudeHistory = Anthropic.Beta.BetaMessageParam[]
 
 /** One reply from Claude, with tools. Returns the updated conversation. */
-export async function askClaude(options: { apiKey: string; settings: AiSettings; mode: Mode; history: ClaudeHistory; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; redactor: Redactor }): Promise<ClaudeHistory> {
+export async function askClaude(options: { settings: AiSettings; mode: Mode; history: ClaudeHistory; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; redactor: Redactor }): Promise<ClaudeHistory> {
   const { settings, host, events, redactor } = options
   const Client = await anthropicClient()
   const { betaTool } = await import('@anthropic-ai/sdk/helpers/beta/json-schema')
-  const client = new Client({ apiKey: options.apiKey, dangerouslyAllowBrowser: true, fetch: redactingFetch(redactor) })
+  const client = new Client({ apiKey: KEY_ADDED_BY_STILL, dangerouslyAllowBrowser: true, fetch: redactingFetch(redactor, providerFetch('anthropic')) })
   const specs = toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes)
   const tools = specs.map(spec => betaTool({
     name: spec.name,
@@ -588,7 +666,7 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
 // inference API. A GitHub token with the "Models: read" permission is all it needs.
 
 const githubApi = 'https://models.github.ai'
-const githubHeaders = (token: string) => ({ authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
+const githubHeaders = () => ({ accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
 
 export interface GithubModel { id: string; name: string; publisher: string; tools: boolean }
 export const githubFallbackModels: GithubModel[] = [
@@ -601,8 +679,8 @@ export const githubFallbackModels: GithubModel[] = [
   { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
 ]
 
-export async function githubModels(token: string): Promise<GithubModel[]> {
-  const response = await fetchForAi(githubApi + '/catalog/models', { headers: githubHeaders(token) })
+export async function githubModels(): Promise<GithubModel[]> {
+  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() })
   if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
   if (!response.ok) throw new Error('GitHub answered ' + response.status)
   const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
@@ -610,16 +688,17 @@ export async function githubModels(token: string): Promise<GithubModel[]> {
     .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
 }
 
-/** The models an OpenAI-compatible provider offers this key (GET /models). */
-export async function compatModels(provider: CompatibleProvider, key: string): Promise<string[]> {
-  if (provider === 'github') return (await githubModels(key)).map(model => model.id)
-  const response = await fetchForAi(compatible[provider].base + '/models', { headers: compatHeaders(provider, key) })
+/** The models an OpenAI-compatible provider offers the saved key (GET /models). */
+export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
+  if (provider === 'github') return (await githubModels()).map(model => model.id)
+  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) })
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
   if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
   const body = await response.json() as { data?: { id: string }[] }
   return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
 }
-const compatHeaders = (provider: CompatibleProvider, key: string) => provider === 'github' ? githubHeaders(key) : { authorization: 'Bearer ' + key, 'content-type': 'application/json' }
+/** No key here: Rust adds it. */
+const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? githubHeaders() : { 'content-type': 'application/json' }
 async function compatError(provider: CompatibleProvider, response: Response) {
   if (provider === 'github') return githubError(response)
   let detail = ''
@@ -644,7 +723,7 @@ async function githubError(response: Response) {
 
 /** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
  *  when the model supports them. Returns the updated conversation. */
-export async function askCompatible(options: { provider: CompatibleProvider; key: string; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }): Promise<ChatMessage[]> {
+export async function askCompatible(options: { provider: CompatibleProvider; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }): Promise<ChatMessage[]> {
   const { host, events, provider, model, redactor } = options
   if (!model) throw new Error('Choose a ' + compatible[provider].label + ' model in Settings → AI.')
   const specs = options.tools ? toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes) : []
@@ -653,8 +732,8 @@ export async function askCompatible(options: { provider: CompatibleProvider; key
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
   for (let round = 0; round < 16; round++) {
     const outgoing = redactCompat(redactor, messages, 'request')
-    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
+    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
       body: JSON.stringify({ model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
     })
     if (!response.ok || !response.body) throw await compatError(provider, response)
@@ -707,8 +786,8 @@ export async function askCompatible(options: { provider: CompatibleProvider; key
 }
 
 /** GitHub Models (kept for callers that still use the older name). */
-export const askGithub = (options: { token: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }) =>
-  askCompatible({ ...options, provider: 'github', key: options.token, model: options.settings.githubModel })
+export const askGithub = (options: { settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }) =>
+  askCompatible({ ...options, provider: 'github', model: options.settings.githubModel })
 
 // ---- Inline suggestions (ghost text) -----------------------------------------------------
 
@@ -732,7 +811,7 @@ function tidySuggestion(raw: string, prefix: string, suffix: string) {
 }
 
 /** Asks the chosen provider what to insert at the cursor. Returns '' when there's nothing to suggest. */
-export async function suggestCode(options: { settings: CompleteSettings; key: string | null; path: string; language: string; prefix: string; suffix: string; signal: AbortSignal }): Promise<string> {
+export async function suggestCode(options: { settings: CompleteSettings; hasKey: boolean; path: string; language: string; prefix: string; suffix: string; signal: AbortSignal }): Promise<string> {
   const { settings, prefix, suffix } = options
   const prompt = `File: ${options.path} (${options.language})\n<file>\n${prefix}<CURSOR>${suffix}\n</file>`
   if (settings.provider === 'ollama') {
@@ -746,11 +825,11 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     const body = await response.json() as { response?: string }
     return tidySuggestion(body.response ?? '', prefix, suffix)
   }
-  if (!options.key) return ''
+  if (!options.hasKey) return ''
   // DeepSeek can fill in the middle: the code after the caret goes along as `suffix`.
   if (settings.provider === 'deepseek') {
-    const response = await fetchForAi('https://api.deepseek.com/beta/completions', {
-      method: 'POST', headers: compatHeaders('deepseek', options.key), signal: options.signal,
+    const response = await providerFetch('deepseek')('https://api.deepseek.com/beta/completions', {
+      method: 'POST', headers: compatHeaders('deepseek'), signal: options.signal,
       body: JSON.stringify({ model: settings.model || 'deepseek-chat', prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
     })
     if (!response.ok) throw await compatError('deepseek', response)
@@ -759,8 +838,8 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
   }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
-    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
+    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
       body: JSON.stringify({ model: (provider === 'github' ? settings.githubModel : '') || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
     if (!response.ok) throw await compatError(provider, response)
@@ -768,7 +847,7 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     return tidySuggestion(body.choices?.[0]?.message?.content ?? '', prefix, suffix)
   }
   const Client = await anthropicClient()
-  const client = new Client({ apiKey: options.key, dangerouslyAllowBrowser: true, fetch: fetchForAi, maxRetries: 0 })
+  const client = new Client({ apiKey: KEY_ADDED_BY_STILL, dangerouslyAllowBrowser: true, fetch: providerFetch('anthropic'), maxRetries: 0 })
   const haiku = settings.model.startsWith('claude-haiku')
   const message = await client.beta.messages.create({
     model: settings.model,
@@ -787,17 +866,17 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
 // ---- Keys ----------------------------------------------------------------------------
 
 /** Told after every attempt to save or remove a provider's key (successful or not), so anything that
- *  keeps a copy of a key (inline suggestions) drops it and reads it again. */
+ *  remembers whether a key is saved (inline suggestions) asks again. */
 const keyListeners = new Set<(provider: KeyedProvider) => void>()
 export function onKeyChange(listener: (provider: KeyedProvider) => void) {
   keyListeners.add(listener)
   return () => { keyListeners.delete(listener) }
 }
 
-/** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. */
+/** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. The page can
+ *  save, remove and ask whether one is saved, but never read one back: Rust adds keys to requests. */
 export const keys = {
   status: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<boolean>('ai_key_status', { provider }) : Boolean(sessionStorage.getItem('still.' + provider + '-key')),
-  get: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<string | null>('ai_key_get', { provider }) : sessionStorage.getItem('still.' + provider + '-key'),
   set: async (key: string | null, provider: KeyedProvider = 'anthropic') => {
     try {
       if (desktop) await invoke('ai_key_set', { provider, key })
@@ -809,12 +888,13 @@ export const keys = {
   },
 }
 
-/** A remembered copy of one provider's key at a time (inline suggestions read it on every keystroke
- *  pause). Saving or removing that provider's key drops the copy and calls `changed`. A key change
- *  while a read is under way (for any provider) makes that read count for nothing: `get` returns
- *  undefined and the next call reads again, so an old key is never put back. Call `stop` when done. */
-export function keyCache(changed: () => void = () => {}, read: (provider: KeyedProvider) => Promise<string | null> = provider => keys.get(provider)) {
-  let cached: { provider: KeyedProvider; key: string | null } | null = null
+/** Whether one provider has a saved key, remembered (inline suggestions ask on every keystroke pause).
+ *  Never the key itself: the page can't read keys. Saving or removing that provider's key drops the
+ *  answer and calls `changed`. A key change while a check is under way (for any provider) makes that
+ *  check count for nothing: `get` returns undefined and the next call asks again, so an old answer is
+ *  never put back. Call `stop` when done. */
+export function keyCache(changed: () => void = () => {}, read: (provider: KeyedProvider) => Promise<boolean> = provider => keys.status(provider)) {
+  let cached: { provider: KeyedProvider; saved: boolean } | null = null
   let generation = 0
   const stop = onKeyChange(provider => {
     generation++
@@ -823,13 +903,13 @@ export function keyCache(changed: () => void = () => {}, read: (provider: KeyedP
     changed()
   })
   return {
-    async get(provider: KeyedProvider): Promise<string | null | undefined> {
-      if (cached?.provider === provider) return cached.key
+    async get(provider: KeyedProvider): Promise<boolean | undefined> {
+      if (cached?.provider === provider) return cached.saved
       const started = generation
-      const key = await read(provider).catch(() => null)
+      const saved = await read(provider).catch(() => false)
       if (started !== generation) return undefined
-      cached = { provider, key }
-      return key
+      cached = { provider, saved }
+      return saved
     },
     stop,
   }

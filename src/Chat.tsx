@@ -141,16 +141,14 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     }
     try {
       if (settings.provider === 'anthropic') {
-        const apiKey = await keys.get()
-        if (!apiKey) throw new Error('Add your Anthropic API key in Settings → AI.')
-        claude.current = await askClaude({ apiKey, settings, mode, history: claude.current, prompt, host: agentHost, events, signal: controller.signal, redactor: redactor.current })
+        if (!await keys.status()) throw new Error('Add your Anthropic API key in Settings → AI.')
+        claude.current = await askClaude({ settings, mode, history: claude.current, prompt, host: agentHost, events, signal: controller.signal, redactor: redactor.current })
       } else if (isCompatible(settings.provider)) {
         const provider = settings.provider
-        const key = await keys.get(provider)
-        if (!key) throw new Error('Add a ' + compatible[provider].keyName + ' in Settings → AI.')
+        if (!await keys.status(provider)) throw new Error('Add a ' + compatible[provider].keyName + ' in Settings → AI.')
         const noTools = compatible[provider].noTools
         const tools = !(provider === 'github' && githubFallbackModels.some(model => model.id === compatModel && !model.tools)) && !(noTools && noTools.test(compatModel))
-        github.current = await askCompatible({ provider, key, model: compatModel, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools, redactor: redactor.current })
+        github.current = await askCompatible({ provider, model: compatModel, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools, redactor: redactor.current })
       } else {
         ollama.current = await askOllama({ settings, mode, history: ollama.current, prompt, host: agentHost, events, signal: controller.signal, redactor: redactor.current })
       }
