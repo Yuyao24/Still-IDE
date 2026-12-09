@@ -28,7 +28,7 @@ updater manifest.
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
-| 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux, Windows code compiled only, CI not run | see Step 8 | |
+| 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
 | 9 | Provider requests through Rust, with redirect and host checks | Not started | | |
 
 ---
@@ -1619,11 +1619,40 @@ server; not CI evidence)
   and protection succeeds (the denial part is skipped, with a note, if the process has
   take-ownership, restore or backup enabled).
 
+**Manual Windows result, after the fix (`0ed63a3`): passed** (done by hand on the same Windows PC,
+with a local release build of `0ed63a3`, on the existing key with the three-rule list above; not CI
+evidence)
+
+- **Protect the key file** succeeded, and Settings showed "Only your account can read the key
+  file."
+- `icacls "$env:USERPROFILE\.ssh\still_signing"` showed exactly one entry,
+  `LAPTOP-RF7O49CK\yuyao:(F)`: Administrators and SYSTEM removed, no inherited entries.
+- GitHub: the public key was already on the account as both an authentication key and a signing
+  key. Settings at first still showed the GitHub warning; after signing out of GitHub in Still and
+  signing back in, it showed "The key is already on your GitHub account. New commits show as
+  Verified." (This concerns the GitHub upload message, not the file protection; its cause wasn't
+  investigated.)
+- In a separate, disposable test repository (`C:\Users\yuyao\still-signing-test`), a commit made
+  with signing on was checked with `git verify-commit HEAD`, against a local allowed-signers file
+  holding the public key derived from the existing private key: git reported a good signature. So
+  signing still works with the protected key. No git setting outside that test repository was
+  changed for the check.
+
+**Observation (not changed in this step)**
+
+- Settings says "The key has no passphrase. It can sign commits but can't sign in or push." That is
+  true only while the key is registered on GitHub as a **signing** key. Here it was also registered
+  as an **authentication** key (Still only ever adds it as a signing key). Because the key is also
+  registered as an authentication key on GitHub, GitHub can accept it for SSH authentication as
+  well as commit signing. Whether Still uses it for SSH authentication depends on its SSH
+  configuration. The key has no passphrase. Step 8's protection now limits who can read it to your
+  account; whether to keep it as an authentication key is your choice on GitHub.
+
 **Unverified**
 
-- **Windows:** none of the Windows code or tests has run in CI, and the fix hasn't been re-tested on
-  the PC yet; the Windows tests above are compiled only.
+- **Windows automated tests:** the Windows-only tests in `key_protect` and the Windows paths of the
+  shared tests are compiled only; they haven't run in CI or anywhere else. The manual results above
+  cover one PC and one account; which account type it is (local or Microsoft) wasn't recorded.
 - **macOS:** no build or test has run.
-- **Manual on Windows:** after turning signing on, `icacls %USERPROFILE%\.ssh\still_signing`
-  should list only your account, with no inherited entries; Settings should say the key file is
-  protected; a signed commit should verify.
+- **Account types:** domain accounts and accounts with non-ASCII names are not tested, nor any
+  account type other than the one used above.
