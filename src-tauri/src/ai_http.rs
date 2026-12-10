@@ -45,12 +45,18 @@ const MAX_HEADER_VALUE: usize = 512;
 const POLICY_JSON: &str = include_str!("ai_http_policy.json");
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyFile {
+    /// Notes for people reading the file.
+    #[serde(default, rename = "comment")]
+    _comment: Option<String>,
     providers: HashMap<String, Spec>,
 }
 
+/// Every policy struct rejects unknown fields: a misspelt field (say "operation" for "operations")
+/// makes the whole file invalid, so every provider is refused, instead of silently dropping a rule.
 #[derive(Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Spec {
     hosts: Vec<String>,
     headers: Vec<String>,
@@ -61,6 +67,7 @@ struct Spec {
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct Operation {
     method: String,
     path: Vec<String>,
@@ -76,9 +83,15 @@ enum QueryRule {
     Kind(String),
 }
 
+/// Parses a policy file. Err for anything malformed, unknown fields included.
+fn parse_policy(text: &str) -> std::result::Result<HashMap<String, Spec>, ()> {
+    serde_json::from_str::<PolicyFile>(text).map(|file| file.providers).map_err(|_| ())
+}
+
+/// The built-in policy; empty (every provider refused) if it doesn't parse.
 fn specs() -> &'static HashMap<String, Spec> {
     static SPECS: OnceLock<HashMap<String, Spec>> = OnceLock::new();
-    SPECS.get_or_init(|| serde_json::from_str::<PolicyFile>(POLICY_JSON).map(|file| file.providers).unwrap_or_default())
+    SPECS.get_or_init(|| parse_policy(POLICY_JSON).unwrap_or_default())
 }
 
 /// Where and how one provider's requests may go.
@@ -341,11 +354,23 @@ impl Cancel {
 #[derive(Clone, Copy)]
 pub(crate) struct Timeouts {
     pub(crate) connect: Duration,
+    /// Per hop, for the status and headers.
     pub(crate) first_response: Duration,
+    /// Between body chunks.
     pub(crate) idle: Duration,
+    /// For the whole request, from the start to the last byte of the body: credential, every
+    /// redirect and every chunk count against it; it is never restarted.
+    pub(crate) overall: Duration,
 }
 
-pub(crate) const TIMEOUTS: Timeouts = Timeouts { connect: Duration::from_secs(15), first_response: Duration::from_secs(60), idle: Duration::from_secs(120) };
+/// Overall: 15 minutes. Long streamed replies (large outputs, extended thinking) can take several
+/// minutes; 15 is well beyond those while still ending a response that trickles forever.
+pub(crate) const TIMEOUTS: Timeouts = Timeouts { connect: Duration::from_secs(15), first_response: Duration::from_secs(60), idle: Duration::from_secs(120), overall: Duration::from_secs(15 * 60) };
+
+/// The shorter of `limit` and the time left before `deadline` (zero once it has passed).
+fn within(limit: Duration, deadline: Instant) -> Duration {
+    limit.min(deadline.saturating_duration_since(Instant::now()))
+}
 
 /// The one client for provider requests: no automatic redirects, HTTPS only, no cookies, no Referer.
 fn client() -> std::result::Result<&'static reqwest::Client, Failure> {
@@ -402,19 +427,21 @@ pub(crate) async fn read_credential(policy: &Policy, credentials: Arc<dyn Creden
 #[cfg(test)]
 pub(crate) async fn send(client: &reqwest::Client, policy: &Policy, key: Option<&str>, outgoing: Outgoing, cancel: &Cancel, timeouts: &Timeouts) -> std::result::Result<reqwest::Response, Failure> {
     let prepared = prepare(policy, outgoing)?;
-    send_prepared(client, policy, key, prepared, cancel, timeouts).await
+    send_prepared(client, policy, key, prepared, cancel, timeouts, Instant::now() + timeouts.overall).await
 }
 
 /// Adds the key and sends a prepared request, following only allowed redirects. The key is added
 /// fresh on each allowed hop; a refused redirect is never contacted, so it gets neither key nor body.
-pub(crate) async fn send_prepared(client: &reqwest::Client, policy: &Policy, key: Option<&str>, prepared: Prepared, cancel: &Cancel, timeouts: &Timeouts) -> std::result::Result<reqwest::Response, Failure> {
+pub(crate) async fn send_prepared(client: &reqwest::Client, policy: &Policy, key: Option<&str>, prepared: Prepared, cancel: &Cancel, timeouts: &Timeouts, deadline: Instant) -> std::result::Result<reqwest::Response, Failure> {
     let Prepared { mut method, mut url, headers, mut body } = prepared;
     if policy.spec.key_required && key.is_none() {
         return Err(Failure::NoKey);
     }
     let credential = match key {
         Some(key) => {
-            let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| Failure::BadRequest("the saved key has characters that can't be sent"))?;
+            // The header text is wiped; the HTTP library's own copies can't be.
+            let text = Zeroizing::new(format!("Bearer {key}"));
+            let mut value = HeaderValue::from_str(&text).map_err(|_| Failure::BadRequest("the saved key has characters that can't be sent"))?;
             value.set_sensitive(true);
             Some(value)
         }
@@ -438,7 +465,7 @@ pub(crate) async fn send_prepared(client: &reqwest::Client, policy: &Policy, key
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Failure::Cancelled),
-            answer = tokio::time::timeout(timeouts.first_response, request.send()) => match answer {
+            answer = tokio::time::timeout(within(timeouts.first_response, deadline), request.send()) => match answer {
                 Err(_) => return Err(Failure::Timeout),
                 Ok(Err(error)) => return Err(network(&error)),
                 Ok(Ok(response)) => response,
@@ -469,12 +496,12 @@ pub(crate) async fn send_prepared(client: &reqwest::Client, policy: &Policy, key
     Err(Failure::TooManyRedirects)
 }
 
-/// The next chunk of a body, or None at the end.
-pub(crate) async fn next_chunk(response: &mut reqwest::Response, cancel: &Cancel, idle: Duration) -> std::result::Result<Option<Vec<u8>>, Failure> {
+/// The next chunk of a body, or None at the end; Timeout after `idle` without one, or at `deadline`.
+pub(crate) async fn next_chunk(response: &mut reqwest::Response, cancel: &Cancel, idle: Duration, deadline: Instant) -> std::result::Result<Option<Vec<u8>>, Failure> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Failure::Cancelled),
-        chunk = tokio::time::timeout(idle, response.chunk()) => match chunk {
+        chunk = tokio::time::timeout(within(idle, deadline), response.chunk()) => match chunk {
             Err(_) => Err(Failure::Timeout),
             Ok(Err(error)) => Err(network(&error)),
             Ok(Ok(chunk)) => Ok(chunk.map(|bytes| bytes.to_vec())),
@@ -508,6 +535,24 @@ struct Live {
     response: tokio::sync::Mutex<Option<reqwest::Response>>,
     /// When the request started or its body was last read.
     used: Mutex<Instant>,
+    /// The end of the request's overall time (Timeouts::overall from its start).
+    deadline: Instant,
+}
+
+/// At most this many cancels for requests that haven't started yet are remembered.
+const EARLY_CANCEL_LIMIT: usize = 1000;
+
+/// What a cancel did.
+#[derive(Debug, PartialEq)]
+enum Cancelled {
+    /// The request was running and is now cancelled.
+    Running,
+    /// It hasn't started; it will be refused when it does.
+    Noted,
+    /// It hasn't started and too many such cancels are waiting, so this one couldn't be noted.
+    NotNoted,
+    /// Not a valid id: no request can have it.
+    InvalidId,
 }
 
 /// A request whose body hasn't been read for this long is treated as abandoned and cancelled.
@@ -530,7 +575,7 @@ fn valid_id(id: &str) -> bool {
 
 impl Requests {
     /// Registers `id` before any network activity. Err if it was already cancelled or is in use.
-    fn register(&self, id: &str) -> std::result::Result<Arc<Live>, Failure> {
+    fn register(&self, id: &str, overall: Duration) -> std::result::Result<Arc<Live>, Failure> {
         if !valid_id(id) {
             return Err(Failure::BadRequest("the request id isn't valid"));
         }
@@ -546,7 +591,7 @@ impl Requests {
         if live.contains_key(id) {
             return Err(Failure::BadRequest("that request id is already in use"));
         }
-        let entry = Arc::new(Live { cancel: Cancel::default(), response: tokio::sync::Mutex::new(None), used: Mutex::new(now) });
+        let entry = Arc::new(Live { cancel: Cancel::default(), response: tokio::sync::Mutex::new(None), used: Mutex::new(now), deadline: now + overall });
         live.insert(id.to_owned(), entry.clone());
         Ok(entry)
     }
@@ -564,7 +609,7 @@ impl Requests {
         if let Ok(mut live) = self.live.lock() {
             live.retain(|_, entry| {
                 let used = entry.used.lock().map(|used| *used).unwrap_or(now);
-                let keep = now.saturating_duration_since(used) < ABANDONED_AFTER;
+                let keep = now.saturating_duration_since(used) < ABANDONED_AFTER && now < entry.deadline;
                 if !keep {
                     entry.cancel.cancel();
                 }
@@ -578,26 +623,34 @@ impl Requests {
         self.live.lock().map(|live| live.len()).unwrap_or(0)
     }
 
-    fn forget(&self, id: &str) {
+    /// Forgets `entry`, if it is still the one registered under `id`. A newer request that reused
+    /// the id after this one was cancelled is left alone.
+    fn forget(&self, id: &str, entry: &Arc<Live>) {
         if let Ok(mut live) = self.live.lock() {
-            live.remove(id);
+            if live.get(id).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+                live.remove(id);
+            }
         }
     }
 
-    /// Cancels `id` wherever it is: starting, redirecting or streaming.
-    fn cancel(&self, id: &str) {
-        let entry = self.live.lock().ok().and_then(|mut live| live.remove(id));
-        match entry {
-            Some(entry) => entry.cancel.cancel(),
-            None => {
-                if valid_id(id) {
-                    if let Ok(mut early) = self.early.lock() {
-                        if early.len() < 1000 {
-                            early.insert(id.to_owned(), Instant::now());
-                        }
-                    }
-                }
-            }
+    /// Cancels `id` wherever it is: starting, redirecting or streaming; or notes it for a start that
+    /// hasn't arrived yet (unless too many are noted already, which is reported, not hidden).
+    fn cancel(&self, id: &str) -> Cancelled {
+        if !valid_id(id) {
+            return Cancelled::InvalidId;
+        }
+        if let Some(entry) = self.live.lock().ok().and_then(|mut live| live.remove(id)) {
+            entry.cancel.cancel();
+            return Cancelled::Running;
+        }
+        let Ok(mut early) = self.early.lock() else { return Cancelled::NotNoted };
+        let now = Instant::now();
+        early.retain(|_, when| now.saturating_duration_since(*when) < Duration::from_secs(300));
+        if early.len() < EARLY_CANCEL_LIMIT || early.contains_key(id) {
+            early.insert(id.to_owned(), now);
+            Cancelled::Noted
+        } else {
+            Cancelled::NotNoted
         }
     }
 
@@ -613,21 +666,21 @@ impl Requests {
     /// one credential, sends it and keeps the response for `read`. An invalid request never reads
     /// a credential.
     async fn start(&self, id: &str, client: &reqwest::Client, policy: &Policy, credentials: Arc<dyn Credentials>, outgoing: Outgoing, timeouts: &Timeouts) -> std::result::Result<Head, Failure> {
-        let entry = self.register(id)?;
+        let entry = self.register(id, timeouts.overall)?;
         let result = async {
             let prepared = prepare(policy, outgoing)?;
             let key = tokio::select! {
                 biased;
                 _ = entry.cancel.cancelled() => return Err(Failure::Cancelled),
-                key = read_credential(policy, credentials) => key?,
+                key = tokio::time::timeout(within(timeouts.overall, entry.deadline), read_credential(policy, credentials)) => key.map_err(|_| Failure::Timeout)??,
             };
-            send_prepared(client, policy, key.as_deref().map(String::as_str), prepared, &entry.cancel, timeouts).await
+            send_prepared(client, policy, key.as_deref().map(String::as_str), prepared, &entry.cancel, timeouts, entry.deadline).await
         }
         .await;
         match result {
             Ok(response) => {
                 if entry.cancel.is_cancelled() {
-                    self.forget(id);
+                    self.forget(id, &entry);
                     return Err(Failure::Cancelled);
                 }
                 let head = head(&response);
@@ -638,7 +691,7 @@ impl Requests {
                 Ok(head)
             }
             Err(failure) => {
-                self.forget(id);
+                self.forget(id, &entry);
                 Err(failure)
             }
         }
@@ -656,7 +709,7 @@ impl Requests {
         let Some(response) = slot.as_mut() else {
             return Err(Failure::Cancelled);
         };
-        match next_chunk(response, &entry.cancel, idle).await {
+        match next_chunk(response, &entry.cancel, idle, entry.deadline).await {
             Ok(Some(chunk)) => {
                 if let Ok(mut used) = entry.used.lock() {
                     *used = Instant::now();
@@ -666,13 +719,13 @@ impl Requests {
             Ok(None) => {
                 *slot = None;
                 drop(slot);
-                self.forget(id);
+                self.forget(id, &entry);
                 Ok(Vec::new())
             }
             Err(failure) => {
                 *slot = None;
                 drop(slot);
-                self.forget(id);
+                self.forget(id, &entry);
                 Err(failure)
             }
         }
@@ -728,8 +781,11 @@ pub async fn ai_fetch_read(webview: tauri::Webview, requests: tauri::State<'_, R
 #[tauri::command]
 pub fn ai_fetch_cancel(webview: tauri::Webview, requests: tauri::State<'_, Requests>, id: String) -> Result<()> {
     main_window_only(&webview)?;
-    requests.cancel(&id);
-    Ok(())
+    match requests.cancel(&id) {
+        Cancelled::Running | Cancelled::Noted => Ok(()),
+        Cancelled::NotNoted => Err("Too many requests are being cancelled before they start; this one couldn't be noted.".into()),
+        Cancelled::InvalidId => Err(Failure::BadRequest("the request id isn't valid").message()),
+    }
 }
 
 // ---- GitHub sign-in in Rust (the access token never returns to the page) ----------------------
@@ -764,6 +820,21 @@ struct Flow {
 
 #[derive(Default)]
 pub struct DeviceFlows(Mutex<HashMap<String, Flow>>);
+
+/// At most this many sign-ins can be waiting for approval at once.
+const MAX_DEVICE_FLOWS: usize = 4;
+const TOO_MANY_FLOWS: &str = "Too many GitHub sign-ins are waiting. Finish or cancel one first.";
+
+/// Refuses a new sign-in when MAX_DEVICE_FLOWS unexpired ones are waiting (expired ones are removed).
+fn flow_room(map: &mut HashMap<String, Flow>) -> std::result::Result<(), String> {
+    let now = Instant::now();
+    map.retain(|_, flow| flow.expires > now);
+    if map.len() >= MAX_DEVICE_FLOWS {
+        Err(TOO_MANY_FLOWS.into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -815,12 +886,26 @@ async fn post_form(client: &reqwest::Client, url: &str, body: String) -> std::re
     Ok((status, json))
 }
 
-/// The answer's JSON (Null if it isn't JSON), read with a size limit.
-async fn read_json(response: reqwest::Response) -> serde_json::Value {
-    match response.bytes().await {
-        Ok(bytes) if bytes.len() <= 1024 * 1024 => serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-        _ => serde_json::Value::Null,
+/// The most read_json reads.
+const MAX_JSON: usize = 1024 * 1024;
+
+/// The answer's JSON (Null if it isn't JSON or is larger than MAX_JSON), read a chunk at a time and
+/// stopped as soon as it is too large. The raw bytes (which can hold a token) are wiped.
+async fn read_json(mut response: reqwest::Response) -> serde_json::Value {
+    let mut bytes = Zeroizing::new(Vec::new());
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_JSON {
+                    return serde_json::Value::Null;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return serde_json::Value::Null,
+        }
     }
+    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
 }
 
 fn text(json: &serde_json::Value, name: &str) -> Option<String> {
@@ -832,6 +917,8 @@ async fn device_start_with(client: &reqwest::Client, endpoints: &GithubEndpoints
     if client_id.is_empty() || client_id.len() > 64 || !client_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
         return Err("That Client ID doesn't look right.".into());
     }
+    // Checked before asking GitHub, and again before keeping the new one.
+    flow_room(&mut *flows.0.lock().map_err(|_| "Couldn't start the sign-in.".to_string())?)?;
     let (status, json) = post_form(client, &endpoints.device_code, form(&[("client_id", client_id), ("scope", DEVICE_SCOPE)])).await?;
     let (Some(device_code), Some(user_code)) = (text(&json, "device_code"), text(&json, "user_code")) else {
         return Err(text(&json, "error_description").or_else(|| text(&json, "error")).unwrap_or_else(|| format!("GitHub didn't start the sign-in ({status}). Check the Client ID and that Device Flow is enabled on the app.")));
@@ -841,8 +928,8 @@ async fn device_start_with(client: &reqwest::Client, endpoints: &GithubEndpoints
     let expires_in = json.get("expires_in").and_then(|value| value.as_u64()).unwrap_or(900).min(3600);
     let id = random_id()?;
     let mut map = flows.0.lock().map_err(|_| "Couldn't start the sign-in.".to_string())?;
+    flow_room(&mut map)?;
     let now = Instant::now();
-    map.retain(|_, flow| flow.expires > now);
     map.insert(id.clone(), Flow { client_id: client_id.to_owned(), device_code: Zeroizing::new(device_code), expires: now + Duration::from_secs(expires_in) });
     Ok(DeviceStart { id, user_code, verification_uri, interval, expires_in })
 }
@@ -852,7 +939,8 @@ async fn complete_sign_in_with(client: &reqwest::Client, endpoints: &GithubEndpo
     if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err("That token doesn't look right.".into());
     }
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "That token doesn't look right.".to_string())?;
+    let header = Zeroizing::new(format!("Bearer {token}"));
+    let mut bearer = HeaderValue::from_str(&header).map_err(|_| "That token doesn't look right.".to_string())?;
     bearer.set_sensitive(true);
     let get = |url: &str| client.get(url).header(AUTHORIZATION, bearer.clone()).header("accept", "application/vnd.github+json").header("x-github-api-version", "2022-11-28").send();
     let response = get(&endpoints.user).await.map_err(|error| network(&error).message())?;
@@ -889,7 +977,7 @@ async fn complete_sign_in_with(client: &reqwest::Client, endpoints: &GithubEndpo
 }
 
 fn store_in_git(account: Account, token: Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-    Box::pin(async move { crate::git::github_account_store(account.login, account.name, account.email, Some(token.to_string())).await })
+    Box::pin(async move { crate::git::github_account_store(account.login, account.name, account.email, Some(token)).await })
 }
 
 async fn device_poll_with(client: &reqwest::Client, endpoints: &GithubEndpoints, flows: &DeviceFlows, id: &str, store: impl FnOnce(Account, Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>) -> std::result::Result<DevicePoll, String> {
@@ -962,8 +1050,10 @@ fn cancel_flow(flows: &DeviceFlows, id: &str) {
 /// Signs in with a pasted token: checked with GitHub in Rust, kept by git, never returned.
 #[tauri::command]
 pub async fn github_sign_in_token(webview: tauri::Webview, token: String) -> Result<Account> {
+    // Wiped when dropped, whether or not the window may do this.
+    let typed = Zeroizing::new(token);
     main_window_only(&webview)?;
-    let token = Zeroizing::new(token.trim().to_owned());
+    let token = Zeroizing::new(typed.trim().to_owned());
     complete_sign_in_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &token, store_in_git).await
 }
 

@@ -657,12 +657,14 @@ fn credential(action: &str, input: &str) -> Result<()> {
 /// Only the main window may do this (Step 9).
 #[tauri::command]
 pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+    // Wiped when dropped, whether or not the window may do this.
+    let token = token.map(zeroize::Zeroizing::new);
     crate::ai_http::main_window_only(&webview)?;
     github_account_store(login, name, email, token).await
 }
 
 /// What `github_account_set` does, for Rust callers (the GitHub sign-in in ai_http.rs).
-pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
         check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
@@ -675,7 +677,8 @@ pub(crate) async fn github_account_store(login: String, name: String, email: Str
                 check(global_git().args(["config", "--global", "credential.helper", helper]).output().map_err(err)?)?;
             }
             credential("reject", "protocol=https\nhost=github.com\n\n").ok();
-            credential("approve", &format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()))?;
+            let input = zeroize::Zeroizing::new(format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()));
+            credential("approve", &input)?;
         }
         Ok(())
     })
@@ -684,8 +687,10 @@ pub(crate) async fn github_account_store(login: String, name: String, email: Str
 }
 
 /// Forgets the GitHub password or token git keeps (the commit name and email stay as they are).
+/// Only the main window may do this.
 #[tauri::command]
-pub async fn github_account_clear() -> Result<()> {
+pub async fn github_account_clear(webview: tauri::Webview) -> Result<()> {
+    crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
 }
 
@@ -798,53 +803,119 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
 /// GIT_ASKPASS also stops git falling back to core.askPass or SSH_ASKPASS), gives up after 10 seconds,
 /// and wipes git's output once read. Ok(None): not signed in. Err: git couldn't be asked or didn't answer.
 pub(crate) fn github_account_token() -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+    credential_fill(credential_fill_command(), CREDENTIAL_LIMIT)
+}
+
+/// How long git (and any credential helper it starts) may take to answer.
+const CREDENTIAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `git credential fill`, never interactive. The input (github.com over HTTPS) is written by
+/// `credential_fill`; nothing here comes from the page or goes through a shell.
+fn credential_fill_command() -> Command {
     let mut command = global_git();
     command.args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
-    credential_fill(command, std::time::Duration::from_secs(10))
+    command
 }
 
 /// Runs a `git credential fill`-style command for github.com and returns its password, if any.
-/// Ok(None) when it has none; Err when it can't run or takes longer than `limit` (it is then
-/// killed). Its output is wiped from memory once read. Tests pass a stand-in command.
-fn credential_fill(mut command: std::process::Command, limit: std::time::Duration) -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+/// Ok(None) when it has none; Err when it can't run, fails to finish, or takes longer than `limit`.
+///
+/// The whole operation is bounded by `limit`, including a helper that outlives git and keeps its
+/// output pipe open: the output is read on a separate thread and waited for with a deadline, never
+/// joined without one. On timeout the command's whole process group (Unix) or process tree
+/// (Windows) is killed; a reader thread still blocked after that is left to finish on its own and
+/// wipes what it read. All output is wiped once read. Tests pass a stand-in command.
+fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
     use std::io::{Read, Write};
-    use zeroize::Zeroize;
-    let mut child = command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
+    use zeroize::{Zeroize, Zeroizing};
+    let started = std::time::Instant::now();
+    let deadline = started + limit;
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    // Its own process group, so a timeout can stop everything it started (helpers included).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|_| ())?;
     let written = child.stdin.take().map(|mut stdin| stdin.write_all(b"protocol=https\nhost=github.com\n\n").is_ok()).unwrap_or(false);
-    let mut stdout = child.stdout.take().ok_or(())?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = std::time::Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Ok(mut bytes) = reader.join() {
-                    bytes.zeroize();
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_tree(&mut child);
+        return Err(());
+    };
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Zeroizing<Vec<u8>>>(1);
+    std::thread::spawn(move || {
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if bytes.len() + count > 64 * 1024 {
+                        // Far more than a credential: stop reading (git then fails on a full pipe).
+                        bytes.zeroize();
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..count]);
                 }
-                return Err(());
             }
         }
+        chunk.zeroize();
+        // If nobody waits any more, the Zeroizing buffer is wiped when dropped here.
+        let _ = sender.send(bytes);
+    });
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let output = receiver.recv_timeout(remaining());
+    let status = match output {
+        // The pipe closed, so everything that could write to it has finished or closed it.
+        Ok(_) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if !remaining().is_zero() => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => break None,
+            }
+        },
+        Err(_) => None,
     };
-    let mut bytes = reader.join().map_err(|_| ())?;
-    let token = if written && status.success() {
-        std::str::from_utf8(&bytes).ok().and_then(|text| text.lines().find_map(|line| line.strip_prefix("password=").map(|value| value.trim().to_string()))).filter(|value| !value.is_empty()).map(zeroize::Zeroizing::new)
-    } else {
-        None
+    let (Ok(bytes), Some(status)) = (output, status) else {
+        // Timed out (or git didn't exit): stop git and anything it started; don't wait for the reader.
+        kill_tree(&mut child);
+        return Err(());
     };
-    bytes.zeroize();
+    if !written || !status.success() {
+        return Ok(None);
+    }
+    let token = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("password=").map(|value| Zeroizing::new(value.trim().to_owned()))))
+        .filter(|value| !value.is_empty());
     Ok(token)
+}
+
+/// Kills a command started by `credential_fill` and everything it started, then reaps it.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (process_group(0)), so its id is the group's id.
+        if let Ok(group) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: kill(2) with a negative pid signals that process group; no memory is involved.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The whole tree, by process id (a number, no shell). System32's taskkill, not one on PATH.
+        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let _ = crate::process::command(system.join("System32").join("taskkill.exe"), std::path::Path::new("."))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Whether git has a GitHub account signed in (yes or no only; the token stays in Rust).
@@ -854,14 +925,15 @@ pub async fn github_account_signed_in(webview: tauri::Webview) -> Result<bool> {
     tauri::async_runtime::spawn_blocking(|| github_account_token().map(|token| token.is_some()).map_err(|_| "Couldn't ask git whether a GitHub account is signed in.".to_string())).await.map_err(err)?
 }
 
-/// The token git keeps for github.com, without ever asking for one (no prompt, no sign-in window).
-fn github_token() -> Option<String> {
-    use std::io::Write;
-    let mut child = global_git().args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "")
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-    child.stdin.take()?.write_all(b"protocol=https\nhost=github.com\n\n").ok()?;
-    let out = child.wait_with_output().ok().filter(|out| out.status.success())?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| line.strip_prefix("password=").map(str::to_string)).filter(|token| !token.is_empty())
+/// The token git keeps for github.com, for adding the signing key, without ever asking for one (no
+/// prompt, no sign-in window). The same hardened reader as `github_account_token` (bounded, output
+/// wiped); as before, any failure means "no token" and the key is left for the user to add.
+fn github_token() -> Option<zeroize::Zeroizing<String>> {
+    github_token_within(credential_fill_command(), CREDENTIAL_LIMIT)
+}
+
+fn github_token_within(command: Command, limit: std::time::Duration) -> Option<zeroize::Zeroizing<String>> {
+    credential_fill(command, limit).ok().flatten()
 }
 
 /// Adds the public key to the account as a signing key. `api` is GitHub's API address (a stand-in in tests).
@@ -1233,6 +1305,90 @@ mod signing_tests {
             assert_eq!(github_account_token().unwrap().as_deref().map(String::as_str), Some(token.as_str()));
             let request = std::fs::read_to_string(&seen).unwrap();
             assert!(request.contains("protocol=https") && request.contains("host=github.com"), "asked for github.com over HTTPS");
+        });
+    }
+
+    /// Whether a process id is still running (not a zombie we can no longer signal).
+    #[cfg(unix)]
+    fn running(pid: &str) -> bool {
+        let Ok(pid) = pid.trim().parse::<libc::pid_t>() else { return false };
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_gone(pid: &str) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            if !running(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The audit's case: the command exits but leaves a process that keeps its output pipe open.
+    /// The read must still end at the limit, and the leftover process must be stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_git_and_holds_the_pipe_cannot_block_the_read() {
+        let dir = std::env::temp_dir().join(format!("still-credential-outlive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let token = marker();
+        // The background sleep inherits stdout and outlives the shell (paths are passed as arguments, not interpolated).
+        let mut command = Command::new("sh");
+        command.args(["-c", "cat >/dev/null; sleep 30 & echo $! > \"$1\"; printf 'password=%s\\n' \"$2\"; exit 0", "sh"]).arg(&pid_file).arg(&token);
+        let started = std::time::Instant::now();
+        let result = credential_fill(command, std::time::Duration::from_millis(800));
+        let took = started.elapsed();
+        assert!(result.is_err(), "output that never ends isn't trusted");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(wait_gone(&pid), "the leftover process was stopped");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same through real git: a helper that hangs (and has a child of its own) is stopped with git.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_helper_and_its_children_are_stopped_with_git() {
+        with_home("helper hangs", |home| {
+            let pid_file = home.join("helper-child");
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > '{}'\nwait\n", pid_file.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).status().unwrap().success());
+            let started = std::time::Instant::now();
+            assert!(credential_fill(credential_fill_command(), std::time::Duration::from_millis(800)).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            assert!(wait_gone(&pid), "the helper's own child was stopped too");
+        });
+    }
+
+    /// The signing-key upload's reader: the token when git has one, none when it hasn't, and none
+    /// (quickly) when the helper hangs.
+    #[cfg(unix)]
+    #[test]
+    fn the_signing_key_reader_is_bounded_and_unchanged_in_meaning() {
+        with_home("signing token", |home| {
+            use std::os::unix::fs::PermissionsExt;
+            let limit = std::time::Duration::from_millis(800);
+            assert!(github_token_within(credential_fill_command(), limit).is_none(), "no helper: no token");
+            let token = marker();
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat >/dev/null\nprintf 'username=octo\\npassword={token}\\n'\n")).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).status().unwrap().success());
+            assert_eq!(github_token_within(credential_fill_command(), limit).as_deref().map(String::as_str), Some(token.as_str()));
+            std::fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n").unwrap();
+            let started = std::time::Instant::now();
+            assert!(github_token_within(credential_fill_command(), limit).is_none(), "a hanging helper: no token");
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
         });
     }
 }

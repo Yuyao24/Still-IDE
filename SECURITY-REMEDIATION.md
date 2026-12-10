@@ -1930,6 +1930,78 @@ evidence)
   machine), with two new checks: `github_account_signed_in` answers no, and a refused pull-request
   call is stopped before anything is read or sent. `simconnect` was not re-run.
 
+**Review follow-up** (independent read-only review of `6028537`; fixed on the same branch, local only)
+
+- **Credential reader genuinely bounded (git.rs).** `credential_fill` used to kill only `git` on
+  timeout and then join its reader thread, which could block forever if a process git started
+  kept the output pipe open. Now the output is read on a thread and waited for with the deadline
+  (never joined without one); on timeout the command's whole process group is killed on Unix (it
+  is started with `process_group(0)`), or its process tree with System32's `taskkill /T /F` on
+  Windows, and a reader still blocked afterwards is abandoned and wipes what it read. If git exits
+  but its output never ends, the read fails at the deadline instead of trusting partial output.
+  Output is capped at 64 KiB and wiped; the token is kept in `Zeroizing`. Same input
+  (`protocol=https`, `host=github.com`), same non-interactive settings, no shell.
+- **Signing-key upload uses the same reader.** `github_token()` (used to add the signing key to
+  GitHub) now calls `credential_fill` with the same 10-second limit and returns `Zeroizing`; as
+  before, any failure means "no token" and the key is left for the user to add.
+- **Unknown policy fields are rejected.** `PolicyFile`, `Spec` and `Operation` use
+  `deny_unknown_fields` (the file's `comment` is declared), so a misspelt field makes the policy
+  invalid and every provider is refused, instead of silently dropping a rule such as the
+  pull-request operation limit.
+- **Request removal checks identity.** `Requests::forget` removes an entry only if it is the same
+  `Arc<Live>` (`Arc::ptr_eq`); an old request can no longer remove a newer one that reused its id.
+- **Overall deadline: 15 minutes per request.** A new `Timeouts::overall` covers everything from
+  the start to the last byte of the body (credential read, every redirect hop, every chunk); it is
+  set once when the request is registered and never restarted. Each hop's first-response wait and
+  each chunk's idle wait use the shorter of their own limit and the time left. Requests past it are
+  also removed by the sweep. Hitting it gives the usual fixed "The provider didn't answer in time."
+  15 minutes is far above long streamed replies (large outputs and extended thinking take minutes)
+  while still ending a response that trickles forever.
+- **Smaller items:** `read_json` (GitHub sign-in answers) reads a chunk at a time, stops past 1 MiB
+  and wipes the raw bytes; the bearer header text, the git `approve` input, the token passed to
+  `github_account_store` and the pasted-token and `github_account_set` parameters are now
+  `Zeroizing` (the HTTP library's own header copies can't be wiped); `github_account_clear` is
+  limited to the main window; at most 4 device sign-ins can wait at once (checked before asking
+  GitHub); a cancel that can't be noted because 1000 early cancels are already waiting now returns
+  an error instead of claiming success (the page ignores cancel errors and still aborts locally).
+- **Not changed:** the sign-in scopes. `repo` grants read and write access to all of the account's
+  repositories; it is needed by the pull-request view, pushes and the signing-key upload, and is
+  recorded here as a product-permissions question for a later review.
+
+**Tests added for the review follow-up**
+
+- `git::signing_tests` (3 new, Unix): a command that exits but leaves a child holding its output
+  pipe returns an error within the limit and the child is stopped; through real git (throwaway
+  home, test helper), a hanging helper and the helper's own child are stopped with git; the
+  signing-key reader returns the token, none without a helper, and none (within the limit) for a
+  hanging helper. Windows: compiled only; these tests use `sh`, so they don't run there.
+- `ai_http::tests` (8 new): unknown fields rejected at the top level, in a provider, as a misspelt
+  `operations`, inside an operation, and a wrongly typed query rule, while the real file still
+  parses with all rules; forgetting an old request leaves a newer one with the same id; a response
+  sending a chunk every 200 ms (idle limit 500 ms) ends at the 1-second overall limit with the
+  fixed message and a closed connection; three 450 ms redirect hops exceed a 1.2-second overall
+  limit (it isn't restarted per hop); cancelling mid-stream is still immediate; the early-cancel
+  limit is reported, existing notes and running requests still work, and notes expire; a fifth
+  waiting sign-in is refused without contacting GitHub; `read_json` returns nothing for 2.5 MiB.
+- Mutation checks, each restored afterwards: an unbounded wait for the reader (the old behaviour)
+  blocks the outlive test for 30 s and fails it; removing `deny_unknown_fields` from `Spec`,
+  removing the identity check, dropping the deadline from chunk reads, or restarting it per hop
+  each make the matching test fail.
+
+**Local results after the review follow-up** (Linux container; not CI evidence)
+
+- `cargo test` (throwaway `HOME`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), three
+  runs: 409 passed, 0 failed, 2 ignored in each. The intermittent Step 4 quarantine test didn't
+  fail in these runs (it is unchanged and still known to be intermittent). Existing skips: one
+  `ai_http` connecting test (the unroutable address is refused at once here), and tests that need
+  a non-root user or a system credential store.
+- `cargo test ai_http` 42/42; `cargo test signing_tests` 12/12.
+- clippy (`--all-targets`) on Linux and for `x86_64-pc-windows-gnu`, and `cargo check` for the
+  Windows target: no warning in the changed code. Windows code **compiled only**.
+- TypeScript check passes; `test:sensitive` 79/79, `test:agent` 35/35, `test:run-env` 39/39,
+  `test:provider-fetch` 63/63. Desktop check `simstep9` 13/13 (throwaway home, system git
+  settings off).
+
 **Unverified**
 
 - **Windows:** the `ai_http` tests (redirects and cancellation on loopback included) haven't run on

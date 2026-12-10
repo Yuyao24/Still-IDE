@@ -216,7 +216,7 @@ fn policy(provider: &str, servers: &[&Server]) -> Policy {
     policy
 }
 
-const FAST: Timeouts = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(10), idle: Duration::from_secs(10) };
+const FAST: Timeouts = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(10), idle: Duration::from_secs(10), overall: Duration::from_secs(60) };
 
 /// A stand-in credential store: records every source asked for and answers from `keys`
 /// ("github-account" stands for the signed-in account). Nothing real is ever read.
@@ -253,6 +253,11 @@ fn fake(keys: &[(&str, &str)]) -> Arc<dyn Credentials> {
 
 fn get(url: String) -> Outgoing {
     Outgoing { method: "GET".into(), url, headers: vec![("accept".into(), "application/vnd.github+json".into())], body: None }
+}
+
+/// A deadline far enough away not to matter.
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 fn post(url: String, body: &str) -> Outgoing {
@@ -558,10 +563,10 @@ fn cancelling_while_streaming_ends_the_stream() {
     let cancel = Cancel::default();
     let rt = runtime();
     let mut response = rt.block_on(send(&test_client(FAST.connect), &policy("openai", &[&server]), Some("k"), post(server.url("/v1/x"), "{}"), &cancel, &FAST)).unwrap();
-    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, FAST.idle)).unwrap().as_deref(), Some(&b"data: one\n\n"[..]));
+    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, FAST.idle, far())).unwrap().as_deref(), Some(&b"data: one\n\n"[..]));
     cancel_after(&cancel, Duration::from_millis(300));
     let started = Instant::now();
-    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, FAST.idle)).unwrap_err(), Failure::Cancelled);
+    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, FAST.idle, far())).unwrap_err(), Failure::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(3));
     drop(response);
     settle(&rt);
@@ -570,7 +575,7 @@ fn cancelling_while_streaming_ends_the_stream() {
 
 #[test]
 fn each_timeout_is_enforced() {
-    let short = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_millis(400), idle: Duration::from_millis(400) };
+    let short = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_millis(400), idle: Duration::from_millis(400), overall: Duration::from_secs(60) };
     let silent = Server::start(|_| Reply::Stall);
     let result = runtime().block_on(send(&test_client(short.connect), &policy("openai", &[&silent]), Some("k"), post(silent.url("/v1/x"), "{}"), &Cancel::default(), &short));
     assert_eq!(result.unwrap_err(), Failure::Timeout, "no answer within the first-response limit");
@@ -578,8 +583,8 @@ fn each_timeout_is_enforced() {
     let rt = runtime();
     let cancel = Cancel::default();
     let mut response = rt.block_on(send(&test_client(short.connect), &policy("openai", &[&stalls]), Some("k"), post(stalls.url("/v1/x"), "{}"), &cancel, &short)).unwrap();
-    assert!(rt.block_on(next_chunk(&mut response, &cancel, short.idle)).unwrap().is_some());
-    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, short.idle)).unwrap_err(), Failure::Timeout, "nothing within the idle limit");
+    assert!(rt.block_on(next_chunk(&mut response, &cancel, short.idle, far())).unwrap().is_some());
+    assert_eq!(rt.block_on(next_chunk(&mut response, &cancel, short.idle, far())).unwrap_err(), Failure::Timeout, "nothing within the idle limit");
 }
 
 /// A loopback listener whose accept queue is full, so a new connection attempt hangs. None where the
@@ -1031,7 +1036,7 @@ fn abandoned_requests_are_swept_and_shutdown_cancels_everything() {
 
 #[test]
 fn the_idle_limit_applies_between_streamed_chunks() {
-    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500) };
+    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(60) };
     let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 300 }), format!("c{n}").into_bytes())).collect()));
     let rt = runtime();
     let requests = Requests::default();
@@ -1115,10 +1120,168 @@ fn sensitive_commands_are_limited_to_the_main_window() {
     }
     // Every command that reaches credentials or provider requests checks the window first.
     let sources = [include_str!("ai_http.rs"), include_str!("ai.rs"), include_str!("git.rs")];
-    for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in"] {
+    for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in", "github_account_clear"] {
         let source = sources.iter().find(|source| source.contains(&format!("pub async fn {name}(")) || source.contains(&format!("pub fn {name}("))).unwrap_or_else(|| panic!("{name} not found"));
         let start = source.find(&format!("fn {name}(")).unwrap();
         let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
         assert!(body.contains("main_window_only(&webview)?"), "{name} must check the window");
     }
+}
+
+// ---- Follow-up to the read-only review -----------------------------------------------------------
+
+#[test]
+fn unknown_policy_fields_are_rejected_at_every_level() {
+    // The real file parses, with every provider and the GitHub operation limit intact.
+    let parsed = parse_policy(POLICY_JSON).expect("the built-in policy is valid");
+    assert_eq!(parsed.len(), 7);
+    assert!(parsed["github-api"].operations.as_ref().is_some_and(|operations| operations.len() == 8));
+    let base: serde_json::Value = serde_json::from_str(POLICY_JSON).unwrap();
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = base.clone();
+        change(&mut value);
+        parse_policy(&value.to_string())
+    };
+    assert!(with(&|_| {}).is_ok(), "unchanged, it still parses");
+    assert!(with(&|v| { v["extra"] = serde_json::json!(true); }).is_err(), "an unknown top-level field");
+    assert!(with(&|v| { v["providers"]["openai"]["header"] = serde_json::json!(["x"]); }).is_err(), "an unknown provider field");
+    // The audit's example: "operations" misspelt would otherwise drop the pull-request limit.
+    assert!(with(&|v| {
+        let operations = v["providers"]["github-api"].as_object_mut().unwrap().remove("operations").unwrap();
+        v["providers"]["github-api"]["operation"] = operations;
+    }).is_err(), "a misspelt operations field");
+    assert!(with(&|v| { v["providers"]["github-api"]["operations"][0]["querry"] = serde_json::json!({}); }).is_err(), "an unknown operation field");
+    assert!(with(&|v| { v["providers"]["github-api"]["operations"][0]["query"]["state"] = serde_json::json!(5); }).is_err(), "a query rule of the wrong type");
+}
+
+#[test]
+fn forgetting_an_old_request_never_removes_a_newer_one_with_the_same_id() {
+    let requests = Requests::default();
+    let first = requests.register("same-id", FAST.overall).unwrap();
+    assert_eq!(requests.cancel("same-id"), Cancelled::Running);
+    assert!(first.cancel.is_cancelled());
+    let second = requests.register("same-id", FAST.overall).unwrap();
+    requests.forget("same-id", &first);
+    assert!(requests.get("same-id").is_some_and(|current| Arc::ptr_eq(&current, &second)), "the newer request is still registered");
+    requests.forget("same-id", &second);
+    assert!(requests.get("same-id").is_none());
+    // Ids are still checked.
+    assert!(requests.register("bad id", FAST.overall).is_err());
+}
+
+#[test]
+fn the_overall_deadline_ends_a_response_that_keeps_trickling() {
+    // A chunk every 200 ms (well within the 500 ms idle limit) for 4 s; the overall limit is 1 s.
+    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(1) };
+    let server = Server::start(|_| Reply::Chunks((0..20).map(|_| (Duration::from_millis(200), b"data: x\n\n".to_vec())).collect()));
+    let rt = runtime();
+    let requests = Requests::default();
+    let started = Instant::now();
+    rt.block_on(requests.start("t-1", &test_client(limits.connect), &policy("openai", &[&server]), fake(&[("openai", "k")]), post(server.url("/v1/x"), "{}"), &limits)).unwrap();
+    let mut chunks = 0;
+    let failure = loop {
+        match rt.block_on(requests.read("t-1", limits.idle)) {
+            Ok(chunk) if chunk.is_empty() => panic!("the body should not have finished"),
+            Ok(_) => chunks += 1,
+            Err(failure) => break failure,
+        }
+    };
+    let took = started.elapsed();
+    assert_eq!(failure, Failure::Timeout);
+    assert_eq!(failure.message(), "The provider didn't answer in time.", "a fixed message");
+    assert!(chunks >= 2, "chunks arrived before the deadline ({chunks})");
+    assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "{took:?}");
+    assert!(requests.get("t-1").is_none(), "the request is forgotten");
+    settle(&rt);
+    assert!(server.wait_closed(1), "and its connection closed");
+}
+
+#[test]
+fn the_overall_deadline_spans_redirects_and_is_not_restarted_per_hop() {
+    // Each hop answers after 450 ms (within the 1 s first-response limit); three hops need 1.35 s,
+    // more than the 1.2 s overall limit, so the third hop times out.
+    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(1), idle: Duration::from_secs(1), overall: Duration::from_millis(1200) };
+    let port = Arc::new(Mutex::new(0u16));
+    let p = port.clone();
+    let server = Server::start(move |seen| {
+        let next = match seen.path.as_str() { "/v1/a" => Some("/v1/b"), "/v1/b" => Some("/v1/c"), _ => None };
+        let delay = Duration::from_millis(450);
+        match next {
+            Some(path) => Reply::DelayThen(delay, Box::new(Reply::Redirect { status: 307, location: format!("http://127.0.0.1:{}{path}", *p.lock().unwrap()) })),
+            None => Reply::DelayThen(delay, Box::new(ok("{}"))),
+        }
+    });
+    *port.lock().unwrap() = server.port;
+    let started = Instant::now();
+    let result = runtime().block_on(send(&test_client(limits.connect), &policy("openai", &[&server]), Some("k"), post(server.url("/v1/a"), "{}"), &Cancel::default(), &limits));
+    let took = started.elapsed();
+    assert_eq!(result.unwrap_err(), Failure::Timeout);
+    assert!(took < Duration::from_millis(1600), "{took:?}");
+}
+
+#[test]
+fn cancelling_while_streaming_is_still_immediate_under_an_overall_deadline() {
+    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_secs(5), overall: Duration::from_secs(30) };
+    let server = Server::start(|_| Reply::HeadThenStall { first: b"data: one\n\n".to_vec() });
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let requests = Arc::new(Requests::default());
+    rt.block_on(requests.start("c-1", &test_client(limits.connect), &policy("openai", &[&server]), fake(&[("openai", "k")]), post(server.url("/v1/x"), "{}"), &limits)).unwrap();
+    assert_eq!(rt.block_on(requests.read("c-1", limits.idle)).unwrap(), b"data: one\n\n");
+    let canceller = requests.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(canceller.cancel("c-1"), Cancelled::Running);
+    });
+    let started = Instant::now();
+    assert_eq!(rt.block_on(requests.read("c-1", limits.idle)).unwrap_err(), Failure::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+    assert!(server.wait_closed(1));
+}
+
+#[test]
+fn early_cancel_capacity_is_explicit() {
+    let requests = Requests::default();
+    for n in 0..EARLY_CANCEL_LIMIT {
+        assert_eq!(requests.cancel(&format!("early-{n}")), Cancelled::Noted);
+    }
+    assert_eq!(requests.cancel("one-too-many"), Cancelled::NotNoted, "a full list is reported, not hidden");
+    assert_eq!(requests.cancel("early-7"), Cancelled::Noted, "an id already noted stays noted");
+    assert_eq!(requests.cancel("not valid!"), Cancelled::InvalidId);
+    // A noted id is refused when it starts; the one that couldn't be noted isn't.
+    assert!(matches!(requests.register("early-7", FAST.overall), Err(Failure::Cancelled)));
+    assert!(requests.register("one-too-many", FAST.overall).is_ok());
+    assert_eq!(requests.cancel("one-too-many"), Cancelled::Running, "a running request can always be cancelled");
+    // Old notes expire, making room again.
+    requests.sweep_at(Instant::now() + Duration::from_secs(301));
+    assert_eq!(requests.cancel("after-expiry"), Cancelled::Noted);
+}
+
+#[test]
+fn only_a_few_device_sign_ins_can_wait_at_once() {
+    let server = Server::start(|_| ok("{\"device_code\":\"d\",\"user_code\":\"U\",\"interval\":5,\"expires_in\":900}"));
+    let rt = runtime();
+    let client = test_client(FAST.connect);
+    let flows = DeviceFlows::default();
+    let mut started = Vec::new();
+    for _ in 0..MAX_DEVICE_FLOWS {
+        started.push(rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.abc")).unwrap());
+    }
+    let asked = server.connections();
+    assert_eq!(rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.abc")).unwrap_err(), TOO_MANY_FLOWS);
+    assert_eq!(server.connections(), asked, "GitHub isn't asked for one over the limit");
+    cancel_flow(&flows, &started[0].id);
+    assert!(rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.abc")).is_ok(), "cancelling one makes room");
+}
+
+#[test]
+fn read_json_stops_at_its_limit() {
+    let small = Server::start(|_| ok("{\"a\":1}"));
+    let large = Server::start(|_| Reply::Chunks((0..40).map(|_| (Duration::ZERO, vec![b' '; 64 * 1024])).collect()));
+    let rt = runtime();
+    let client = test_client(FAST.connect);
+    let response = rt.block_on(client.get(small.url("/")).send()).unwrap();
+    assert_eq!(rt.block_on(read_json(response)), serde_json::json!({"a": 1}));
+    let response = rt.block_on(client.get(large.url("/")).send()).unwrap();
+    assert_eq!(rt.block_on(read_json(response)), serde_json::Value::Null, "2.5 MiB is over the 1 MiB limit");
 }
