@@ -820,38 +820,35 @@ fn credential_fill_command() -> Command {
 /// Runs a `git credential fill`-style command for github.com and returns its password, if any.
 /// Ok(None) when it has none; Err when it can't run, fails to finish, or takes longer than `limit`.
 ///
-/// The whole operation is bounded by `limit`, including a helper that outlives git and keeps its
-/// output pipe open: the output is read on a separate thread and waited for with a deadline, never
-/// joined without one. On timeout the command's whole process group (Unix) or process tree
-/// (Windows) is killed; a reader thread still blocked after that is left to finish on its own and
+/// The whole operation is bounded by `limit`, plus at most a few seconds of cleanup, including a
+/// helper that outlives git and keeps its output pipe open: the output is read on a separate thread
+/// and waited for with a deadline, never joined without one. On timeout everything the command
+/// started is killed: its process group on Unix (it is started with `process_group(0)`), its Job
+/// Object on Windows (it is started suspended and put in the job before it runs, so nothing it
+/// starts can escape). A reader thread still blocked after that is left to finish on its own and
 /// wipes what it read. All output is wiped once read. Tests pass a stand-in command.
 fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
     use std::io::{Read, Write};
     use zeroize::{Zeroize, Zeroizing};
-    let started = std::time::Instant::now();
-    let deadline = started + limit;
+    let deadline = std::time::Instant::now() + limit;
     command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    // Its own process group, so a timeout can stop everything it started (helpers included).
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn().map_err(|_| ())?;
-    let written = child.stdin.take().map(|mut stdin| stdin.write_all(b"protocol=https\nhost=github.com\n\n").is_ok()).unwrap_or(false);
-    let Some(mut stdout) = child.stdout.take() else {
-        kill_tree(&mut child);
+    let mut tree = Tree::spawn(command)?;
+    let written = tree.child.stdin.take().map(|mut stdin| stdin.write_all(b"protocol=https\nhost=github.com\n\n").is_ok()).unwrap_or(false);
+    let Some(mut stdout) = tree.child.stdout.take() else {
+        tree.kill();
         return Err(());
     };
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Zeroizing<Vec<u8>>>(1);
     std::thread::spawn(move || {
-        let mut bytes = Zeroizing::new(Vec::new());
+        const MAX: usize = 64 * 1024;
+        // Allocated once, so growing never leaves an unwiped copy behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX));
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    if bytes.len() + count > 64 * 1024 {
+                    if bytes.len() + count > MAX {
                         // Far more than a credential: stop reading (git then fails on a full pipe).
                         bytes.zeroize();
                         break;
@@ -869,7 +866,7 @@ fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::res
     let status = match output {
         // The pipe closed, so everything that could write to it has finished or closed it.
         Ok(_) => loop {
-            match child.try_wait() {
+            match tree.child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if !remaining().is_zero() => std::thread::sleep(std::time::Duration::from_millis(10)),
                 _ => break None,
@@ -878,10 +875,11 @@ fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::res
         Err(_) => None,
     };
     let (Ok(bytes), Some(status)) = (output, status) else {
-        // Timed out (or git didn't exit): stop git and anything it started; don't wait for the reader.
-        kill_tree(&mut child);
+        // Timed out (or git didn't exit): stop git and everything it started; don't wait for the reader.
+        tree.kill();
         return Err(());
     };
+    tree.finish();
     if !written || !status.success() {
         return Ok(None);
     }
@@ -892,30 +890,204 @@ fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::res
     Ok(token)
 }
 
-/// Kills a command started by `credential_fill` and everything it started, then reaps it.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // The child leads its own process group (process_group(0)), so its id is the group's id.
-        if let Ok(group) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: kill(2) with a negative pid signals that process group; no memory is involved.
+/// How long cleanup may wait for a killed process to be reaped, or for taskkill to finish.
+const CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A command started by `credential_fill`, with what is needed to stop everything it starts.
+struct Tree {
+    child: std::process::Child,
+    /// The Job Object holding the command and its descendants (None if Windows wouldn't create one).
+    #[cfg(windows)]
+    job: Option<windows_job::Job>,
+}
+
+impl Tree {
+    fn spawn(mut command: Command) -> std::result::Result<Tree, ()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            let child = command.spawn().map_err(|_| ())?;
+            Ok(Tree { child })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let Some(job) = windows_job::Job::new() else {
+                // No job available: run as before; a timeout falls back to a bounded taskkill.
+                let child = command.spawn().map_err(|_| ())?;
+                return Ok(Tree { child, job: None });
+            };
+            // Suspended until it is in the job, so nothing it starts can run outside the job.
+            command.creation_flags(CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+            let mut child = command.spawn().map_err(|_| ())?;
+            let assigned = job.assign(&child);
+            if !windows_job::resume(child.id()) {
+                // It can't run; stop it (the job, if assigned, also goes when dropped here).
+                if assigned {
+                    job.terminate();
+                }
+                let _ = child.kill();
+                reap(&mut child);
+                return Err(());
+            }
+            Ok(Tree { child, job: assigned.then_some(job) })
+        }
+    }
+
+    /// Kills the command and everything it started; waits only a bounded time for any of it.
+    fn kill(mut self) {
+        #[cfg(unix)]
+        {
+            // The child leads its own process group (process_group(0)), so its id is the group's id.
+            if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+                // SAFETY: kill(2) with a negative pid signals that process group; no memory is involved.
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        match self.job.take() {
+            // Every process in the job, at once; dropping the job closes it (kill-on-close).
+            Some(job) => job.terminate(),
+            None => taskkill_tree(self.child.id()),
+        }
+        let _ = self.child.kill();
+        reap(&mut self.child);
+    }
+
+    /// The command finished normally: anything it left running is left alone, as without a job.
+    fn finish(self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            job.release();
+        }
+    }
+}
+
+/// Waits up to CLEANUP_LIMIT for a killed process to be reaped; gives up after that.
+fn reap(child: &mut std::process::Child) {
+    let end = std::time::Instant::now() + CLEANUP_LIMIT;
+    while std::time::Instant::now() < end {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => return,
+        }
+    }
+}
+
+/// Fallback when no Job Object could be made: System32's taskkill on the tree, by process id (a
+/// number, no shell), waited for at most CLEANUP_LIMIT.
+#[cfg(windows)]
+fn taskkill_tree(pid: u32) {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let started = crate::process::command(system.join("System32").join("taskkill.exe"), std::path::Path::new("."))
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut taskkill) = started {
+        reap(&mut taskkill);
+        let _ = taskkill.kill();
+        reap(&mut taskkill);
+    }
+}
+
+/// A Windows Job Object that kills its processes when closed, for `credential_fill`.
+#[cfg(windows)]
+mod windows_job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub(super) struct Job(HANDLE);
+
+    // SAFETY: a job handle can be used and closed from any thread.
+    unsafe impl Send for Job {}
+
+    fn set_limits(handle: HANDLE, flags: JOB_OBJECT_LIMIT) -> bool {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `info` is a valid, initialised struct of the size passed, alive for the call.
+        unsafe { SetInformationJobObject(handle, JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) != 0 }
+    }
+
+    impl Job {
+        /// An unnamed job whose processes are all killed when its last handle is closed.
+        pub(super) fn new() -> Option<Job> {
+            // SAFETY: null attributes and name are allowed; the handle is checked before use.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle);
+            set_limits(job.0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+        }
+
+        pub(super) fn assign(&self, child: &std::process::Child) -> bool {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: both handles are valid for the duration of the call.
+            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
+        }
+
+        /// Kills every process in the job now; returns without waiting.
+        pub(super) fn terminate(&self) {
+            // SAFETY: a valid job handle.
             unsafe {
-                libc::kill(-group, libc::SIGKILL);
+                TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// Closes the job without killing what is still in it.
+        pub(super) fn release(self) {
+            set_limits(self.0, 0);
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once. With kill-on-close still
+            // set, closing it kills every process left in the job.
+            unsafe {
+                CloseHandle(self.0);
             }
         }
     }
-    #[cfg(windows)]
-    {
-        // The whole tree, by process id (a number, no shell). System32's taskkill, not one on PATH.
-        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-        let _ = crate::process::command(system.join("System32").join("taskkill.exe"), std::path::Path::new("."))
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+
+    /// Resumes the threads of a process started suspended. False if none could be resumed.
+    pub(super) fn resume(pid: u32) -> bool {
+        // SAFETY: the snapshot and thread handles are checked and closed; `entry` is a valid
+        // THREADENTRY32 with its size set, as the API requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut resumed = false;
+            if Thread32First(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if !thread.is_null() {
+                            if ResumeThread(thread) != u32::MAX {
+                                resumed = true;
+                            }
+                            CloseHandle(thread);
+                        }
+                    }
+                    if Thread32Next(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+            resumed
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Whether git has a GitHub account signed in (yes or no only; the token stays in Rust).
@@ -1231,7 +1403,6 @@ mod signing_tests {
 
     // ---- The signed-in account's token (Step 9, pull requests) ----------------------------------
 
-    #[cfg(unix)]
     fn marker() -> String {
         use ring::rand::SecureRandom;
         let mut bytes = [0u8; 8];
@@ -1316,7 +1487,6 @@ mod signing_tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
-    #[cfg(unix)]
     fn wait_gone(pid: &str) -> bool {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < end {
@@ -1390,5 +1560,133 @@ mod signing_tests {
             assert!(github_token_within(credential_fill_command(), limit).is_none(), "a hanging helper: no token");
             assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
         });
+    }
+
+    // ---- Windows: the Job Object (compiled on every target; run only on Windows) -----------------
+
+    /// Whether a process id is still running (Windows).
+    #[cfg(windows)]
+    fn running(pid: &str) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(pid) = pid.trim().trim_start_matches('\u{feff}').parse::<u32>() else { return false };
+        // SAFETY: the handle is checked and closed; `code` outlives the call.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+
+    /// A PowerShell stand-in for git. The script has no double quotes, so no quoting can change it;
+    /// values reach it through environment variables, never by building the command text.
+    #[cfg(windows)]
+    fn powershell(script: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        command
+    }
+
+    #[cfg(windows)]
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("still-credential-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_the_password_is_read_and_missing_or_failed_mean_signed_out() {
+        let token = marker();
+        let limit = std::time::Duration::from_secs(20);
+        let mut found = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10 + 'host=github.com' + [char]10 + 'password=' + $env:STILL_TEST_TOKEN + [char]10)");
+        found.env("STILL_TEST_TOKEN", &token);
+        assert_eq!(credential_fill(found, limit).unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+        let missing = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10)");
+        assert!(credential_fill(missing, limit).unwrap().is_none());
+        let mut failed = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('password=' + $env:STILL_TEST_TOKEN + [char]10); exit 1");
+        failed.env("STILL_TEST_TOKEN", &token);
+        assert!(credential_fill(failed, limit).unwrap().is_none(), "a failed run's output isn't trusted");
+        assert!(credential_fill(Command::new(r"C:\nonexistent\still-test-git.exe"), limit).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_hanging_command_is_killed_at_the_limit() {
+        let dir = temp_dir("hang");
+        let pid_file = dir.join("pid");
+        let mut command = powershell("Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60");
+        command.env("STILL_TEST_PIDFILE", &pid_file);
+        let limit = std::time::Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        assert!(credential_fill(command, limit).is_err());
+        let took = started.elapsed();
+        assert!(took < limit + std::time::Duration::from_secs(5), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).expect("the stand-in started within the limit");
+        assert!(wait_gone(&pid), "the hanging process was killed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The audit's case on Windows: the command exits but a process it started keeps the inherited
+    /// output pipe open (cmd's `start /B` passes its handles on). The read must still end at the
+    /// limit, and the Job Object must kill the leftover process.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_process_that_outlives_git_and_holds_the_pipe_is_killed_with_the_job() {
+        use std::os::windows::process::CommandExt;
+        let dir = temp_dir("outlive");
+        let pid_file = dir.join("pid");
+        let mut command = Command::new("cmd.exe");
+        // /S: cmd strips exactly the outer quotes. The inner PowerShell text has no %VAR% for cmd to expand.
+        command.raw_arg("/D /S /C \"start \"\" /B powershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60\" & echo password=leftover\"");
+        command.env("STILL_TEST_PIDFILE", &pid_file);
+        let limit = std::time::Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        let result = credential_fill(command, limit);
+        let took = started.elapsed();
+        assert!(result.is_err(), "output that never ends isn't trusted");
+        assert!(took < limit + std::time::Duration::from_secs(5), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).expect("the leftover process started within the limit");
+        assert!(wait_gone(&pid), "the leftover process was killed with the job");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The job itself: a process in it is killed by terminate, and by closing the job.
+    #[cfg(windows)]
+    #[test]
+    fn windows_the_job_kills_its_processes_on_terminate_and_on_close() {
+        for close_only in [false, true] {
+            let job = windows_job::Job::new().expect("a job object");
+            let mut child = powershell("Start-Sleep -Seconds 60").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            assert!(job.assign(&child));
+            if !close_only {
+                job.terminate();
+            }
+            drop(job);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let exited = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break true,
+                    _ if std::time::Instant::now() > end => break false,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            };
+            assert!(exited, "close_only={close_only}");
+        }
+        // A released job leaves its processes running.
+        let job = windows_job::Job::new().expect("a job object");
+        let mut child = powershell("Start-Sleep -Seconds 60").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(job.assign(&child));
+        job.release();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "still running after release");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

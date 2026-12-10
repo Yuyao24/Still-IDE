@@ -1968,6 +1968,24 @@ evidence)
   repositories; it is needed by the pull-request view, pushes and the signing-key upload, and is
   recorded here as a product-permissions question for a later review.
 
+- **Windows Job Object (second review, F1/F2).** On Windows the credential reader now creates a
+  Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, starts git **suspended**, puts it in the job,
+  then resumes it, so git and every helper it starts (including the `cmd\git.exe` wrapper's child)
+  are in the job from their first instruction and can't break away. On timeout the job is
+  terminated (`TerminateJobObject`, no waiting); when git finishes normally the kill-on-close limit
+  is cleared before the job is closed, so legitimate helper processes behave as before. If Windows
+  won't create or assign a job, the reader falls back to System32's `taskkill /T /F`, now started
+  with `spawn()` and waited for at most 2 seconds. On every platform, reaping a killed process
+  waits at most 2 seconds, so cleanup can't hang. Unix behaviour (process group, `SIGKILL`) is
+  unchanged.
+- **Windows tests (4, `#[cfg(windows)]`):** a password read through a PowerShell stand-in, with
+  missing and failed output meaning signed out and a missing program an error; a hanging command
+  killed at the limit (its recorded process id is gone afterwards); a process started by `cmd`'s
+  `start /B` that inherits and holds the output pipe after its parent exits is killed with the job
+  and the read ends at the limit; and the job itself kills its processes on terminate and on close,
+  and leaves them running after release. These compile and link for `x86_64-pc-windows-gnu` here
+  but have **not been run**: there is no Windows runtime in this environment.
+
 **Tests added for the review follow-up**
 
 - `git::signing_tests` (3 new, Unix): a command that exits but leaves a child holding its output
