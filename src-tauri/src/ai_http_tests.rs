@@ -1119,11 +1119,14 @@ fn sensitive_commands_are_limited_to_the_main_window() {
         assert!(main_window_label(label).is_err(), "{label:?}");
     }
     // Every command that reaches credentials or provider requests checks the window first.
-    let sources = [include_str!("ai_http.rs"), include_str!("ai.rs"), include_str!("git.rs")];
+    // Line endings are normalised first: a Windows checkout (core.autocrlf) has CRLF, and
+    // include_str! embeds the file exactly as it is on disk.
+    let sources = [include_str!("ai_http.rs"), include_str!("ai.rs"), include_str!("git.rs")].map(|source| source.replace("\r\n", "\n"));
     for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in", "github_account_clear"] {
         let source = sources.iter().find(|source| source.contains(&format!("pub async fn {name}(")) || source.contains(&format!("pub fn {name}("))).unwrap_or_else(|| panic!("{name} not found"));
-        let start = source.find(&format!("fn {name}(")).unwrap();
-        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}: no function"));
+        let end = source[start..].find("\n}\n").unwrap_or_else(|| panic!("{name}: the end of its body wasn't found"));
+        let body = &source[start..start + end];
         assert!(body.contains("main_window_only(&webview)?"), "{name} must check the window");
     }
 }
