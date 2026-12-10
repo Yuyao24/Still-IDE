@@ -587,6 +587,37 @@ export async function askClaude(options: { settings: AiSettings; mode: Mode; his
   return redactClaude(redactor, history, 'store').messages
 }
 
+/** A provider's own error text, made safe to show: some providers echo part of the key (DeepSeek:
+ *  "Your api key: ****abcd is invalid"; OpenAI-style: "Incorrect API key provided: sk-…"), or the
+ *  request's address, which can carry a key. Anything that looks like a credential, an address, an
+ *  email or an opaque id is replaced, and the text is kept short. */
+export function safeDetail(text: unknown): string {
+  if (typeof text !== 'string') return ''
+  let out = text.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  const hide = '[hidden]'
+  out = out
+    .replace(/\bhttps?:\/\/\S+/gi, '[address]')
+    .replace(/\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b/g, '[address]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer ' + hide)
+    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}(\.[\w-]+)?/g, hide)
+    .replace(/\b(?:sk|pk|rk)-[\w-]{4,}/gi, hide)
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_\w{4,}|\bgithub_pat_\w{4,}/g, hide)
+    .replace(/\bAIza[\w-]{6,}/g, hide)
+    .replace(/\bxox[abprs]-[\w-]+/gi, hide)
+    // Masked fragments such as ****abcd or sk-****abcd.
+    .replace(/[\w-]*\*{2,}[\w*-]*/g, hide)
+    // A value right after a word that names a credential: "api key: X", "token=X", "key provided: X".
+    .replace(/\b(api[\s_-]?keys?|keys?|access[\s_-]?tokens?|tokens?|secrets?|passwords?|authorization|credentials?)((?:\s*(?:is|was|provided|given|used|:|=))+)\s*["'`]?(?!\[hidden\])[^\s"'`,;)]+/gi, (_, word: string, joint: string) => word + joint + ' ' + hide)
+    // Opaque ids and secrets: UUIDs, long runs without separators (keys, tokens, request ids) and
+    // long base64-like strings. Model names (letters and digits split by - or /) stay readable.
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, hide)
+    .replace(/[A-Za-z0-9_+=]{24,}/g, hide)
+    .replace(/(?=[A-Za-z0-9+/=]*\d)[A-Za-z0-9+/=]{40,}/g, hide)
+    .replace(/\s+/g, ' ')
+    .trim()
+  return out.length > 200 ? out.slice(0, 199) + '…' : out
+}
+
 /** A short, readable reason for a failed request. */
 export function explain(error: unknown) {
   const A = sdk?.default
@@ -595,9 +626,9 @@ export function explain(error: unknown) {
     if (error instanceof A.PermissionDeniedError) return 'This API key is not allowed to use that model.'
     if (error instanceof A.NotFoundError) return 'That model is not available to this API key.'
     if (error instanceof A.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
-    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + error.message
+    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + safeDetail(error.message)
     if (error instanceof A.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
-    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + error.message
+    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + safeDetail(error.message)
   }
   if (error instanceof Error && error.name === 'AbortError') return 'Stopped.'
   return error instanceof Error ? error.message : String(error)
@@ -714,9 +745,10 @@ const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? 
 async function compatError(provider: CompatibleProvider, response: Response) {
   if (provider === 'github') return githubError(response)
   let detail = ''
-  try { const body = await response.json() as { error?: { message?: string } } | { error?: { message?: string } }[]; detail = (Array.isArray(body) ? body[0] : body)?.error?.message ?? '' } catch { /* not JSON */ }
+  try { const body = await response.json() as { error?: { message?: string } } | { error?: { message?: string } }[]; detail = safeDetail((Array.isArray(body) ? body[0] : body)?.error?.message) } catch { /* not JSON */ }
   const name = compatible[provider].label
-  if (response.status === 401 || response.status === 403) return new Error(name + ' rejected the key. Check it in Settings → AI.' + (detail ? ' (' + detail + ')' : ''))
+  // A rejected key: only our own words (providers' texts for this often quote part of the key).
+  if (response.status === 401 || response.status === 403) return new Error(name + ' rejected the key. Check it in Settings → AI.')
   if (response.status === 402) return new Error(name + ': the account has no credit left.' + (detail ? ' (' + detail + ')' : ''))
   if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + (detail ? ' (' + detail + ')' : ''))
   return new Error(name + ' answered ' + response.status + (detail ? ': ' + detail : ''))
@@ -726,7 +758,7 @@ export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; c
 
 async function githubError(response: Response) {
   let detail = ''
-  try { const body = await response.json() as { error?: { message?: string; code?: string } }; detail = body.error?.message ?? '' } catch { /* not JSON */ }
+  try { const body = await response.json() as { error?: { message?: string; code?: string } }; detail = safeDetail(body.error?.message) } catch { /* not JSON */ }
   if (response.status === 401) return new Error('GitHub rejected the token. Check it in Settings → AI.')
   if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + (detail ? ' (' + detail + ')' : ''))
   if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + (detail ? ' (' + detail + ')' : ''))
@@ -767,7 +799,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
         if (data === '[DONE]') { finished = true; break }
         let chunk: { choices?: { delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
         try { chunk = JSON.parse(data) } catch { continue }
-        if (chunk.error) throw new Error(chunk.error.message ?? compatible[provider].label + ' returned an error.')
+        if (chunk.error) throw new Error(safeDetail(chunk.error.message) || compatible[provider].label + ' returned an error.')
         const delta = chunk.choices?.[0]?.delta
         if (!delta) continue
         if (delta.reasoning_content) events.thinking(delta.reasoning_content)

@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { api, desktop } from './bridge'
-import { providerFetch } from './ai'
+import { providerFetch, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
 
@@ -35,7 +35,9 @@ async function signedIn(): Promise<boolean> {
 }
 
 /** What to say when GitHub refuses a pull-request call. */
-export function prError(status: number, message: string, account: boolean): string {
+export function prError(status: number, raw: string, account: boolean): string {
+  // GitHub's own text, made safe to show (no credential, address or opaque id).
+  const message = safeDetail(raw)
   if (status === 404) return account ? 'GitHub could not find this repository (check your signed-in account can see it).' : 'GitHub could not find this repository. If it is private, sign in to GitHub in Settings → Projects.'
   if (status === 401 || status === 403) return (account ? 'GitHub refused your signed-in account: ' : 'GitHub needs you to sign in for this (Settings → Projects): ') + message
   return 'GitHub: ' + (message || status)

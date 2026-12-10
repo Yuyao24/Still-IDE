@@ -135,6 +135,49 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   check('errors: Claude 401 is reported as before', error && /401|authentication|key/i.test(ai.explain(error)) && !hasKey(ai.explain(error)), error && ai.explain(error))
 }
 
+// ---- Provider error texts never show a key or request details ----------------------------------
+// Some providers quote part of the key in their error text (DeepSeek: "Your api key: ****abcd is
+// invalid"). Fragments here are random fakes; none is a real credential.
+
+{
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  const prompt = mark('PROMPT')
+  const leaks = text => [tail, '****', 'api key:', 'api.deepseek.com', prompt, 'Bearer'].filter(bit => String(text).includes(bit)).concat(hasKey(text) ? ['saved key'] : [])
+  // DeepSeek's real 401 shape.
+  script = () => json({ error: { message: `Authentication Fails, Your api key: ****${tail} is invalid`, type: 'authentication_error', param: null, code: 'invalid_request_error' } }, 401)
+  const expected = 'DeepSeek rejected the key. Check it in Settings → AI.'
+  const chat = await ai.askCompatible({ provider: 'deepseek', model: 'm1', settings, mode: 'ask', history: [], prompt, host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('secrets: DeepSeek 401 in chat says the key was rejected, with no key fragment or request details', chat?.message === expected && leaks(chat.message).length === 0, chat && chat.message)
+  const fim = await ai.suggestCode({ settings: { provider: 'deepseek', model: 'm1', ollamaUrl: '', githubModel: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: prompt, suffix: '', signal: new AbortController().signal }).then(() => null, e => e)
+  check('secrets: DeepSeek 401 for an inline suggestion is the same safe message', fim?.message === expected && leaks(fim.message).length === 0, fim && fim.message)
+  const listed = await ai.compatModels('deepseek').then(() => null, e => e)
+  check('secrets: DeepSeek 401 for the model list says the key was rejected', listed?.message === 'DeepSeek rejected the key.' && leaks(listed.message).length === 0, listed && listed.message)
+}
+{
+  // Other errors keep the provider's useful words but hide anything credential-like.
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  const fakeKey = 'sk-proj-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)
+  const message = `Invalid model 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8'. Incorrect API key provided: sk-****${tail}. Also tried ${fakeKey} at https://api.openai.com/v1/chat/completions?key=AIzaFAKE${tail}FAKEFAKE with Bearer abc${tail}.def, request req_0123456789abcdefABCDEF${tail}, token=tok${tail}x, contact ops@example.com, id 0f8fad5b-d9cb-469f-a165-70867728950e`
+  script = () => json({ error: { message } }, 400)
+  const error = await ai.askCompatible({ provider: 'openai', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  const text = error?.message ?? ''
+  const shown = [tail, fakeKey, '****', 'https://', 'AIza', 'req_0123', 'ops@example.com', '0f8fad5b'].filter(bit => text.includes(bit))
+  check('secrets: a 400 keeps the useful part (the model name) and hides every credential-like part', text.startsWith('OpenAI answered 400: Invalid model \'meta/Llama-4-Maverick-17B-128E-Instruct-FP8\'') && shown.length === 0 && text.length <= 240, text + ' | shown: ' + shown.join(','))
+}
+{
+  // A streamed error event, GitHub Models, Claude and the pull-request view go through the same filter.
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  script = () => sse([`data: ${JSON.stringify({ error: { message: `Your api key: ****${tail} is invalid` } })}\n\n`])
+  const streamed = await ai.askCompatible({ provider: 'kimi', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('secrets: a streamed error event hides the key fragment', streamed && !streamed.message.includes(tail) && !streamed.message.includes('****') && /api key: \[hidden\]/.test(streamed.message), streamed && streamed.message)
+  script = url => url.endsWith('/catalog/models') ? json({ error: { message: 'x' } }, 500) : json({ error: { message: `Token ghp_FAKE${tail}FAKEFAKEFAKE lacks models:read` } }, 403)
+  const github = await ai.askCompatible({ provider: 'github', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('secrets: GitHub Models 403 hides a token in its text', github && github.message.startsWith('This GitHub token can’t use GitHub Models.') && !github.message.includes(tail) && !github.message.includes('ghp_'), github && github.message)
+  script = () => json({ type: 'error', error: { type: 'invalid_request_error', message: `bad request for key sk-ant-api03-FAKE${tail}FAKEFAKE` } }, 400)
+  const claude = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, redactor: redactor() }).then(() => null, e => e)
+  const explained = claude ? ai.explain(claude) : ''
+  check('secrets: a Claude 400 explanation hides a key in its text', explained.startsWith('The request was not accepted') && !explained.includes(tail) && !explained.includes('sk-ant'), explained)
+}
 // ---- Stopping a request -------------------------------------------------------------------------
 
 {
@@ -309,6 +352,14 @@ check('keys: the page has no way to read a key', ai.keys.get === undefined && !(
   check('ollama: the provider transport refuses it', error && /isn't one Still sends keys to/.test(error.message))
 }
 void CANCELLED
+
+// Pull-request errors (the view's own helper, bundled above) use the same filter.
+{
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  const message = pr.prError(401, `Bad credentials for token ghp_FAKE${tail}FAKEFAKE (https://api.github.com/repos/o/r?access_token=x${tail})`, true)
+  check('secrets: a pull-request error hides a token and the request address', message.startsWith('GitHub refused your signed-in account: Bad credentials') && !message.includes(tail) && !message.includes('ghp_') && !message.includes('https://'), message)
+  check('secrets: model names and ordinary words stay readable', ai.safeDetail('model meta/Llama-4-Maverick-17B-128E-Instruct-FP8 is not available') === 'model meta/Llama-4-Maverick-17B-128E-Instruct-FP8 is not available')
+}
 
 const passed = results.filter(Boolean).length
 console.log(passed + ' / ' + results.length + ' provider-request checks passed')
