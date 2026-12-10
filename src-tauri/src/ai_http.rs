@@ -908,6 +908,22 @@ async fn read_json(mut response: reqwest::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
 }
 
+/// A fixed message for a GitHub device-flow error. Only known error codes are recognised; GitHub's
+/// own `error_description` and any unknown code are never shown (they are provider-controlled
+/// text), only the HTTP status.
+fn device_error(json: &serde_json::Value, status: u16, starting: bool) -> String {
+    match json.get("error").and_then(|value| value.as_str()) {
+        Some("incorrect_client_credentials") => "GitHub didn't recognise that Client ID. Check it in Settings → Projects.".into(),
+        Some("device_flow_disabled") => "Device Flow isn't enabled for that GitHub app. Turn it on in the app's settings on GitHub.".into(),
+        Some("incorrect_device_code") => "GitHub didn't recognise this sign-in. Start again.".into(),
+        Some("unsupported_grant_type") => "GitHub refused the sign-in request. Start again.".into(),
+        Some("access_denied") => "The sign-in was cancelled on GitHub.".into(),
+        Some("expired_token") => "The sign-in code expired. Start again.".into(),
+        _ if starting => format!("GitHub didn't start the sign-in ({status}). Check the Client ID and that Device Flow is enabled on the app."),
+        _ => format!("GitHub couldn't complete the sign-in ({status}). Start again."),
+    }
+}
+
 fn text(json: &serde_json::Value, name: &str) -> Option<String> {
     json.get(name).and_then(|value| value.as_str()).filter(|value| !value.is_empty()).map(str::to_owned)
 }
@@ -921,7 +937,7 @@ async fn device_start_with(client: &reqwest::Client, endpoints: &GithubEndpoints
     flow_room(&mut *flows.0.lock().map_err(|_| "Couldn't start the sign-in.".to_string())?)?;
     let (status, json) = post_form(client, &endpoints.device_code, form(&[("client_id", client_id), ("scope", DEVICE_SCOPE)])).await?;
     let (Some(device_code), Some(user_code)) = (text(&json, "device_code"), text(&json, "user_code")) else {
-        return Err(text(&json, "error_description").or_else(|| text(&json, "error")).unwrap_or_else(|| format!("GitHub didn't start the sign-in ({status}). Check the Client ID and that Device Flow is enabled on the app.")));
+        return Err(device_error(&json, status, true));
     };
     let verification_uri = text(&json, "verification_uri").filter(|uri| uri.starts_with("https://github.com/")).unwrap_or_else(|| "https://github.com/login/device".into());
     let interval = json.get("interval").and_then(|value| value.as_u64()).unwrap_or(5).clamp(5, 60);
@@ -1013,7 +1029,7 @@ async fn device_poll_with(client: &reqwest::Client, endpoints: &GithubEndpoints,
         }
         _ => {
             forget();
-            Err(text(&json, "error_description").or_else(|| text(&json, "error")).unwrap_or_else(|| format!("GitHub answered {status}.")))
+            Err(device_error(&json, status, false))
         }
     }
 }

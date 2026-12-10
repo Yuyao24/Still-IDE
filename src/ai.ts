@@ -590,29 +590,41 @@ export async function askClaude(options: { settings: AiSettings; mode: Mode; his
 /** A provider's own error text, made safe to show: some providers echo part of the key (DeepSeek:
  *  "Your api key: ****abcd is invalid"; OpenAI-style: "Incorrect API key provided: sk-…"), or the
  *  request's address, which can carry a key. Anything that looks like a credential, an address, an
- *  email or an opaque id is replaced, and the text is kept short. */
+ *  email or an opaque id is replaced, and the text is kept short.
+ *
+ *  The input is cut to MAX_DETAIL_INPUT characters before any pattern runs, and every pattern that
+ *  could scan ahead from many starting points is anchored to the start of a run (a boundary
+ *  character, captured and put back; no lookbehind, which older WebViews lack), so a huge or
+ *  hostile error text can't freeze the page. */
+export const MAX_DETAIL_INPUT = 2048
 export function safeDetail(text: unknown): string {
   if (typeof text !== 'string') return ''
-  let out = text.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  let out = text.slice(0, MAX_DETAIL_INPUT).replace(/[\u0000-\u001f\u007f]+/g, ' ')
   const hide = '[hidden]'
   out = out
     .replace(/\bhttps?:\/\/\S+/gi, '[address]')
-    .replace(/\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b/g, '[address]')
+    .replace(/(^|[^\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, (_, before: string) => before + '[address]')
     .replace(/\bBearer\s+\S+/gi, 'Bearer ' + hide)
-    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}(\.[\w-]+)?/g, hide)
-    .replace(/\b(?:sk|pk|rk)-[\w-]{4,}/gi, hide)
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_\w{4,}|\bgithub_pat_\w{4,}/g, hide)
-    .replace(/\bAIza[\w-]{6,}/g, hide)
-    .replace(/\bxox[abprs]-[\w-]+/gi, hide)
+    .replace(/(^|[^\w-])eyJ[\w-]{5,}\.[\w-]{5,}(?:\.[\w-]+)?/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])(?:sk|pk|rk)-[\w-]{4,}/gi, (_, before: string) => before + hide)
+    .replace(/(^|\W)(?:ghp|gho|ghu|ghs|ghr|github_pat)_\w{4,}/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])AIza[\w-]{6,}/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])xox[abprs]-[\w-]+/gi, (_, before: string) => before + hide)
     // Masked fragments such as ****abcd or sk-****abcd.
-    .replace(/[\w-]*\*{2,}[\w*-]*/g, hide)
+    .replace(/(^|[^\w*-])[\w-]*\*{2,}[\w*-]*/g, (_, before: string) => before + hide)
+    // A value after an ellipsis, as in "key ...abcd" or "…abcd" (prose like "wait... then" is kept).
+    .replace(/(?:\.{3}|…)[\w-]{2,}/g, '…' + hide)
+    // A value after "ending in" / "ends with": "Your API key ending in abcd".
+    .replace(/\b(end(?:s|ing)?\s+(?:in|with))\s+["'`]?[^\s"'`,;)]+["'`]?/gi, (_, words: string) => words + ' ' + hide)
+    // A quoted value after a word that names a credential: API key "abcd", token 'abcd'.
+    .replace(/\b(keys?|tokens?|secrets?|passwords?|credentials?)\s*(["'`])[^"'`]{1,200}\2/gi, (_, word: string, quote: string) => word + ' ' + quote + hide + quote)
     // A value right after a word that names a credential: "api key: X", "token=X", "key provided: X".
-    .replace(/\b(api[\s_-]?keys?|keys?|access[\s_-]?tokens?|tokens?|secrets?|passwords?|authorization|credentials?)((?:\s*(?:is|was|provided|given|used|:|=))+)\s*["'`]?(?!\[hidden\])[^\s"'`,;)]+/gi, (_, word: string, joint: string) => word + joint + ' ' + hide)
+    .replace(/\b(api[\s_-]?keys?|keys?|access[\s_-]?tokens?|tokens?|secrets?|passwords?|authorization|credentials?)((?:\s*(?:is|was|provided|given|used|:|=))+)\s*["'`]?(?!\[hidden\]|…\[hidden\])[^\s"'`,;)]+/gi, (_, word: string, joint: string) => word + joint + ' ' + hide)
     // Opaque ids and secrets: UUIDs, long runs without separators (keys, tokens, request ids) and
-    // long base64-like strings. Model names (letters and digits split by - or /) stay readable.
+    // long base64-like strings with a digit. Model names (letters and digits split by - or /) stay readable.
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, hide)
     .replace(/[A-Za-z0-9_+=]{24,}/g, hide)
-    .replace(/(?=[A-Za-z0-9+/=]*\d)[A-Za-z0-9+/=]{40,}/g, hide)
+    .replace(/(^|[^A-Za-z0-9+/=])([A-Za-z0-9+/=]{40,})/g, (_, before: string, run: string) => before + (/\d/.test(run) ? hide : run))
     .replace(/\s+/g, ' ')
     .trim()
   return out.length > 200 ? out.slice(0, 199) + '…' : out

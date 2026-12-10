@@ -178,6 +178,53 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   const explained = claude ? ai.explain(claude) : ''
   check('secrets: a Claude 400 explanation hides a key in its text', explained.startsWith('The request was not accepted') && !explained.includes(tail) && !explained.includes('sk-ant'), explained)
 }
+// ---- Error texts can't freeze the page, and more fragment formats are hidden ----------------------
+
+{
+  // Hostile shapes that made the old patterns scan ahead from every position (200,000 letters took
+  // over a minute). The input is now cut to MAX_DETAIL_INPUT before any pattern runs.
+  const shapes = ['a', 'a.', 'a-', '*a', 'a@', 'a1', 'key: ', 'eyJ-', '...a', 'key "', 'ending in ', 'a'.repeat(39) + '/']
+  let slowest = 0
+  let longest = 0
+  for (const unit of shapes) {
+    const text = unit.repeat(Math.ceil(1_000_000 / unit.length))
+    const started = performance.now()
+    const out = ai.safeDetail(text)
+    slowest = Math.max(slowest, performance.now() - started)
+    longest = Math.max(longest, out.length)
+  }
+  check('freeze: 1 MB error texts of every hostile shape are handled in well under a second', slowest < 250 && longest <= 200, slowest.toFixed(1) + ' ms, ' + longest + ' chars')
+  check('freeze: the input limit is 2 KB', ai.MAX_DETAIL_INPUT === 2048)
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  // Only the first 2 KB is looked at: a word after 3,000 spaces is cut off before anything else happens.
+  check('freeze: text past the input limit is never processed or shown', ai.safeDetail(' '.repeat(3000) + 'secret ' + tail) === '' && ai.safeDetail(' '.repeat(100) + 'kept') === 'kept')
+  // End to end: a provider answers with a huge error message.
+  script = () => json({ error: { message: 'Invalid ' + 'a'.repeat(2_000_000) + ' request' } }, 400)
+  const started = performance.now()
+  const error = await ai.askCompatible({ provider: 'openai', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  const took = performance.now() - started
+  check('freeze: a 2 MB provider error message gives a short message quickly', error && error.message.startsWith('OpenAI answered 400: Invalid') && error.message.length <= 240 && took < 1000, took.toFixed(1) + ' ms: ' + (error && error.message.slice(0, 60)))
+}
+{
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  const cases = [
+    [`Your API key ending in ${tail} is invalid`, 'Your API key ending in [hidden] is invalid'],
+    [`key ends with ${tail}.`, 'key ends with [hidden]'],
+    [`key ...${tail} rejected`, 'key …[hidden] rejected'],
+    [`key …${tail} rejected`, 'key …[hidden] rejected'],
+    [`API key "${tail}abcd" is not valid`, 'API key "[hidden]" is not valid'],
+    [`token '${tail}' expired`, "token '[hidden]' expired"],
+    [`secret \`${tail}\` revoked`, 'secret `[hidden]` revoked'],
+  ]
+  const wrong = cases.filter(([input, expected]) => { const out = ai.safeDetail(input); return out.includes(tail) || !out.startsWith(expected) })
+  check('secrets: values after "ending in", after an ellipsis, and quoted after "key" are hidden', wrong.length === 0, wrong.map(([input]) => ai.safeDetail(input)).join(' | '))
+  const prose = ['Please wait... then try again', 'Loading...', 'The model is overloaded. Try again later.', "Invalid model 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8'"]
+  check('secrets: ordinary prose, ellipses and model names stay readable', prose.every(text => ai.safeDetail(text) === text), prose.map(text => ai.safeDetail(text)).join(' | '))
+  script = () => json({ error: { message: `Quota exceeded for API key ending in ${tail}` } }, 429)
+  const limited = await ai.askCompatible({ provider: 'deepseek', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('secrets: a 429 keeps its useful words but hides the key ending', limited && limited.message.startsWith('DeepSeek rate limit reached.') && limited.message.includes('Quota exceeded') && !limited.message.includes(tail), limited && limited.message)
+}
+
 // ---- Stopping a request -------------------------------------------------------------------------
 
 {

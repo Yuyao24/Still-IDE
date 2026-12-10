@@ -1288,3 +1288,52 @@ fn read_json_stops_at_its_limit() {
     let response = rt.block_on(client.get(large.url("/")).send()).unwrap();
     assert_eq!(rt.block_on(read_json(response)), serde_json::Value::Null, "2.5 MiB is over the 1 MiB limit");
 }
+
+#[test]
+fn device_flow_errors_are_fixed_messages_without_githubs_text() {
+    let secret = marker("STILLTEST-DESC");
+    let rt = runtime();
+    let client = test_client(FAST.connect);
+    // Starting: known codes get our own words; GitHub's description and unknown codes never appear.
+    for (code, expected) in [
+        ("incorrect_client_credentials", "GitHub didn't recognise that Client ID. Check it in Settings → Projects."),
+        ("device_flow_disabled", "Device Flow isn't enabled for that GitHub app. Turn it on in the app's settings on GitHub."),
+        ("unknown_code_STILLTEST", "GitHub didn't start the sign-in (400). Check the Client ID and that Device Flow is enabled on the app."),
+    ] {
+        let s = secret.clone();
+        let server = Server::start(move |_| Reply::Ok { status: 400, headers: vec![("content-type", "application/json".into())], body: format!("{{\"error\":\"{code}\",\"error_description\":\"token {s} https://github.com/x?code={s}\"}}").into_bytes() });
+        let message = rt.block_on(device_start_with(&client, &endpoints(&server), &DeviceFlows::default(), "Iv1.abc")).unwrap_err();
+        assert_eq!(message, expected);
+        assert!(!message.contains(&secret) && !message.contains("STILLTEST") && !message.contains("https://"), "{message}");
+    }
+    // Polling: the same, for an approved-or-not sign-in.
+    for (code, expected) in [
+        ("incorrect_device_code", "GitHub didn't recognise this sign-in. Start again."),
+        ("incorrect_client_credentials", "GitHub didn't recognise that Client ID. Check it in Settings → Projects."),
+        ("unsupported_grant_type", "GitHub refused the sign-in request. Start again."),
+        ("unknown_code_STILLTEST", "GitHub couldn't complete the sign-in (400). Start again."),
+    ] {
+        let s = secret.clone();
+        let server = Server::start(move |seen| {
+            if seen.path == "/device" {
+                ok("{\"device_code\":\"d\",\"user_code\":\"U\",\"interval\":5,\"expires_in\":900}")
+            } else {
+                Reply::Ok { status: 400, headers: vec![("content-type", "application/json".into())], body: format!("{{\"error\":\"{code}\",\"error_description\":\"{s}\"}}").into_bytes() }
+            }
+        });
+        let flows = DeviceFlows::default();
+        let start = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.abc")).unwrap();
+        let stored: Stored = Default::default();
+        let message = rt.block_on(device_poll_with(&client, &endpoints(&server), &flows, &start.id, recording_store(&stored))).unwrap_err();
+        assert_eq!(message, expected);
+        assert!(!message.contains(&secret) && !message.contains("STILLTEST"), "{message}");
+        assert!(stored.lock().unwrap().is_none());
+        assert!(flows.0.lock().unwrap().is_empty(), "a failed sign-in is forgotten");
+    }
+    // The states the page handles itself are unchanged.
+    let server = Server::start(|seen| if seen.path == "/device" { ok("{\"device_code\":\"d\",\"user_code\":\"U\",\"interval\":5}") } else { ok("{\"error\":\"authorization_pending\",\"error_description\":\"wait\"}") });
+    let flows = DeviceFlows::default();
+    let start = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.abc")).unwrap();
+    let stored: Stored = Default::default();
+    assert_eq!(rt.block_on(device_poll_with(&client, &endpoints(&server), &flows, &start.id, recording_store(&stored))).unwrap().state, "pending");
+}
