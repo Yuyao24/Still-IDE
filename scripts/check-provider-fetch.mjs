@@ -198,12 +198,17 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   const tail = 'q' + String(Math.random()).slice(2, 7)
   // Only the first 2 KB is looked at: a word after 3,000 spaces is cut off before anything else happens.
   check('freeze: text past the input limit is never processed or shown', ai.safeDetail(' '.repeat(3000) + 'secret ' + tail) === '' && ai.safeDetail(' '.repeat(100) + 'kept') === 'kept')
-  // End to end: a provider answers with a huge error message.
-  script = () => json({ error: { message: 'Invalid ' + 'a'.repeat(2_000_000) + ' request' } }, 400)
+  // End to end: a long error message within the body limit is shown short and safe, quickly.
+  script = () => json({ error: { message: 'Invalid ' + 'a'.repeat(30_000) + ' request' } }, 400)
   const started = performance.now()
   const error = await ai.askCompatible({ provider: 'openai', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
   const took = performance.now() - started
-  check('freeze: a 2 MB provider error message gives a short message quickly', error && error.message.startsWith('OpenAI answered 400: Invalid') && error.message.length <= 240 && took < 1000, took.toFixed(1) + ' ms: ' + (error && error.message.slice(0, 60)))
+  check('freeze: a 30 KB provider error message gives a short message quickly', error && error.message.startsWith('OpenAI answered 400: Invalid') && error.message.length <= 240 && took < 1000, took.toFixed(1) + ' ms: ' + (error && error.message.slice(0, 60)))
+  // A 2 MB one is over the body limit: reported as too large, never parsed or shown.
+  script = () => json({ error: { message: 'Invalid ' + 'a'.repeat(2_000_000) + ' request' } }, 400)
+  const startedLarge = performance.now()
+  const large = await ai.askCompatible({ provider: 'openai', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+  check('freeze: a 2 MB provider error message is reported as too large, quickly', large?.message === 'OpenAI answered 400 (its error response was too large to show)' && performance.now() - startedLarge < 1000, large && large.message)
 }
 {
   const tail = 'q' + String(Math.random()).slice(2, 7)
@@ -223,6 +228,109 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   script = () => json({ error: { message: `Quota exceeded for API key ending in ${tail}` } }, 429)
   const limited = await ai.askCompatible({ provider: 'deepseek', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
   check('secrets: a 429 keeps its useful words but hides the key ending', limited && limited.message.startsWith('DeepSeek rate limit reached.') && limited.message.includes('Quota exceeded') && !limited.message.includes(tail), limited && limited.message)
+}
+
+// ---- Error response bodies are read only up to a byte limit -------------------------------------
+
+/** A provider answer whose body is `total` bytes in `size`-byte chunks, produced only as it is read;
+ *  `pulled.bytes` says how much the provider was asked for. */
+function produced(status, total, size, { headers = {}, fill = 0x61, stallAfter = Infinity, failAfter = Infinity } = {}) {
+  const pulled = { bytes: 0, cancelled: false }
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (pulled.bytes >= failAfter) { controller.error(new Error('connection reset')); return }
+      if (pulled.bytes >= stallAfter) return new Promise(() => {})
+      if (pulled.bytes >= total) { controller.close(); return }
+      const length = Math.min(size, total - pulled.bytes)
+      controller.enqueue(new Uint8Array(length).fill(fill))
+      pulled.bytes += length
+    },
+    cancel() { pulled.cancelled = true },
+  }, { highWaterMark: 0 })
+  return { pulled, response: new Response(stream, { status, headers }) }
+}
+const chat = (provider, signal = new AbortController().signal) => ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal, tools: false, redactor: redactor() }).then(() => null, e => e)
+const lastId = () => log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
+const LIMIT = ai.MAX_ERROR_BODY
+const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show)'
+
+{
+  check('body limit: error bodies are read up to 32 KiB', LIMIT === 32 * 1024)
+  // A normal error still gives the usual safe message.
+  script = () => json({ error: { message: 'The server had an error while processing your request.' } }, 500)
+  const normal = await chat('openai')
+  check('body limit: a normal error response still gives the provider\'s safe message', normal?.message === 'OpenAI answered 500: The server had an error while processing your request.', normal && normal.message)
+  // An endless-looking 4 MiB body in 1 KiB chunks: reading stops at the limit and the request is cancelled.
+  let source
+  script = () => { source = produced(500, 4 * 1024 * 1024, 1024); return source.response }
+  const big = await chat('openai')
+  check('body limit: a body over the limit is stopped at the limit', big?.message === TOO_LARGE && source.pulled.bytes <= LIMIT + 2 * 1024 && log.cancelled.includes(lastId()), (big && big.message) + ' | read ' + source.pulled.bytes)
+  for (const [label, headers] of [['missing', {}], ['too small', { 'content-length': '20' }], ['claimed zero', { 'content-length': '0' }]]) {
+    script = () => { source = produced(500, 1024 * 1024, 4096, { headers }); return source.response }
+    const answer = await chat('openai')
+    check(`body limit: a ${label} Content-Length can't get past the limit`, answer?.message === TOO_LARGE && source.pulled.bytes <= LIMIT + 2 * 4096, (answer && answer.message) + ' | read ' + source.pulled.bytes)
+  }
+  // Chunked: one chunk bigger than the whole limit is dropped, not kept.
+  script = () => { source = produced(500, 512 * 1024, 100 * 1024); return source.response }
+  const oneChunk = await chat('openai')
+  check('body limit: a single chunk larger than the limit is dropped and reading stops', oneChunk?.message === TOO_LARGE && source.pulled.bytes <= 2 * 100 * 1024, (oneChunk && oneChunk.message) + ' | read ' + source.pulled.bytes)
+  // Exactly at the limit is still read.
+  script = () => produced(500, LIMIT, 1024).response
+  const atLimit = await chat('openai')
+  check('body limit: a body exactly at the limit is still read', atLimit?.message === 'OpenAI answered 500', atLimit && atLimit.message)
+}
+{
+  // Invalid UTF-8, an empty body and a read failure give a plain message, never a crash or raw bytes.
+  script = () => new Response(new Uint8Array([0xff, 0xfe, 0xfd, 0x7b, 0xc3]), { status: 500 })
+  const binary = await chat('openai')
+  check('body limit: invalid UTF-8 is handled safely', binary?.message === 'OpenAI answered 500', binary && binary.message)
+  script = () => new Response(JSON.stringify({ error: { message: 'bad \ud800 text' } }).replace('\\ud800', 'ÿ'), { status: 500 })
+  const odd = await chat('openai')
+  check('body limit: odd characters inside a message are shown safely', odd && odd.message.startsWith('OpenAI answered 500: bad'), odd && odd.message)
+  const direct = await ai.readErrorBody(new Response(new Uint8Array([0x61, 0xff, 0x62]), { status: 500 }))
+  check('body limit: invalid UTF-8 bytes become the replacement character', direct.text === 'a�b', JSON.stringify(direct))
+  script = () => new Response(null, { status: 500 })
+  const empty = await chat('openai')
+  check('body limit: an empty body gives the plain message', empty?.message === 'OpenAI answered 500', empty && empty.message)
+  script = () => produced(500, 64 * 1024, 1024, { failAfter: 2048 }).response
+  const failed = await chat('openai')
+  check('body limit: a read failure gives the plain message', failed?.message === 'OpenAI answered 500', failed && failed.message)
+}
+{
+  // Stopping while an error body is being read is still immediate.
+  let source
+  script = () => { source = produced(500, 64 * 1024, 1024, { stallAfter: 2048 }); return source.response }
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 50)
+  const started = performance.now()
+  const stopped = await chat('openai', controller.signal)
+  check('body limit: aborting while reading an error body stops at once', stopped?.name === 'AbortError' && performance.now() - started < 1000 && log.cancelled.includes(lastId()), stopped && stopped.name)
+}
+{
+  // The fallback reveals nothing from the oversized body, on every path that reads error bodies.
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  const marker = `MARKER-${tail} key ****${tail} sk-proj-${tail}FAKEFAKE `
+  const huge = status => json({ error: { message: marker.repeat(Math.ceil(200_000 / marker.length)) } }, status)
+  const leaks = text => !text || text.includes(tail) || text.includes('MARKER') || text.includes('sk-proj')
+  script = () => huge(500)
+  const compat = await chat('openai')
+  check('body limit: the oversized-body fallback reveals nothing (OpenAI-compatible)', compat?.message === TOO_LARGE && !leaks(compat.message) === true, compat && compat.message)
+  script = url => url.endsWith('/catalog/models') ? json([]) : huge(503)
+  const models = await chat('github')
+  check('body limit: the oversized-body fallback reveals nothing (GitHub Models)', models?.message === 'GitHub Models answered 503 (its error response was too large to show)' && !leaks(models.message), models && models.message)
+  script = () => huge(500)
+  const claude = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, redactor: redactor() }).then(() => null, e => e)
+  const explained = claude ? ai.explain(claude) : ''
+  check('body limit: the oversized-body fallback reveals nothing (Claude, through the SDK)', /too large to show/.test(explained) && !leaks(explained), explained)
+  // Successful responses are not limited: a 100 KiB 200 still streams in full.
+  script = () => produced(200, 100 * 1024, 4096).response
+  const okResponse = await ai.providerFetch('openai')('https://api.openai.com/v1/models')
+  const okBytes = (await okResponse.arrayBuffer()).byteLength
+  check('body limit: successful responses are not limited', okBytes === 100 * 1024, okBytes)
+  // Outside the desktop transport (browser preview) the reader enforces the limit itself.
+  const plain = produced(500, 4 * 1024 * 1024, 1024)
+  const read = await ai.readErrorBody(plain.response)
+  check('body limit: the reader itself stops at the limit on any response', 'tooLarge' in read && plain.pulled.bytes <= LIMIT + 1024 && plain.pulled.cancelled, JSON.stringify(read) + ' | read ' + plain.pulled.bytes)
 }
 
 // ---- Stopping a request -------------------------------------------------------------------------
@@ -406,6 +514,16 @@ void CANCELLED
   const message = pr.prError(401, `Bad credentials for token ghp_FAKE${tail}FAKEFAKE (https://api.github.com/repos/o/r?access_token=x${tail})`, true)
   check('secrets: a pull-request error hides a token and the request address', message.startsWith('GitHub refused your signed-in account: Bad credentials') && !message.includes(tail) && !message.includes('ghp_') && !message.includes('https://'), message)
   check('secrets: model names and ordinary words stay readable', ai.safeDetail('model meta/Llama-4-Maverick-17B-128E-Instruct-FP8 is not available') === 'model meta/Llama-4-Maverick-17B-128E-Instruct-FP8 is not available')
+}
+
+{
+  // Pull requests: an oversized GitHub error is reported as too large, revealing nothing.
+  const tail = 'q' + String(Math.random()).slice(2, 7)
+  script = () => json({ message: (`MARKER-${tail} ghp_FAKE${tail}FAKEFAKE `).repeat(20_000) }, 500)
+  const response = await ai.providerFetch('github-api')('https://api.github.com/repos/o/r/pulls?state=open&per_page=50', { headers: { Accept: 'application/vnd.github+json' } })
+  const body = await ai.readErrorBody(response)
+  const message = pr.prError(500, 'tooLarge' in body ? 'its error response was too large to show' : 'text' in body ? body.text : '', true)
+  check('body limit: an oversized pull-request error is reported as too large and reveals nothing', message === 'GitHub: its error response was too large to show' && !message.includes(tail), message)
 }
 
 const passed = results.filter(Boolean).length

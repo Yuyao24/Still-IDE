@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { api, desktop } from './bridge'
-import { providerFetch, safeDetail } from './ai'
+import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
 
@@ -52,9 +52,10 @@ async function github<T>(path: string, init: { method?: string; body?: unknown }
     body: init.body ? JSON.stringify(init.body) : undefined,
   })
   if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    let message = text
-    try { message = JSON.parse(text).message ?? text } catch { /* plain text */ }
+    // Read at most MAX_ERROR_BODY bytes; an oversized answer is reported as such, never cut and shown.
+    const body = await readErrorBody(response)
+    let message = 'text' in body ? body.text : 'tooLarge' in body ? 'its error response was too large to show' : ''
+    if ('text' in body) try { message = JSON.parse(body.text).message ?? body.text } catch { /* plain text */ }
     throw new Error(prError(response.status, message, await signedIn()))
   }
   return response.json() as Promise<T>

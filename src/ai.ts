@@ -113,6 +113,18 @@ function requestBody(body: BodyInit | null | undefined): string | null {
   throw new Error('This kind of request body isn\'t supported.')
 }
 
+/** The most of a provider's error response (any status outside 200–299) that Still reads: 32 KiB.
+ *  Real error bodies are well under this (a few hundred bytes to a few KB); at most 2 KB of the
+ *  message is shown anyway (see safeDetail). Past this, reading stops and the request is cancelled. */
+export const MAX_ERROR_BODY = 32 * 1024
+const TOO_LARGE = 'ErrorBodyTooLarge'
+/** The fixed error for an oversized error body. Its message is safe to show: it quotes nothing. */
+function tooLargeError() {
+  const error = new Error('The provider\'s error response was too large to show.')
+  error.name = TOO_LARGE
+  return error
+}
+
 /** A `fetch` for one remote. Desktop: through Rust (see above), with the body pulled one chunk at a
  *  time, so the page only gets what it reads; aborting cancels the request in Rust at any stage.
  *  Browser preview: the page's own fetch with the key from session storage, which has none of the
@@ -151,11 +163,18 @@ export function providerFetch(remote: RemoteId): typeof fetch {
       cancel(); settled()
       return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers })
     }
+    // An error response (any status outside 200–299) is read only up to MAX_ERROR_BODY bytes, whatever
+    // Content-Length says: past it, the request is cancelled in Rust, the chunk that crossed the limit
+    // is dropped, and the body fails with a fixed error instead of ending (so nothing parses a cut-off
+    // fragment as a whole answer). Successful responses stream as before.
+    const limited = head.status < 200 || head.status > 299
+    let received = 0
     const body = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           const chunk = new Uint8Array(await invoke<ArrayBuffer>('ai_fetch_read', { id }))
           if (chunk.byteLength === 0) { settled(); controller.close(); return }
+          if (limited && (received += chunk.byteLength) > MAX_ERROR_BODY) { cancel(); settled(); controller.error(tooLargeError()); return }
           controller.enqueue(chunk)
         } catch (error) { settled(); controller.error(failure(error)) }
       },
@@ -727,6 +746,55 @@ export const githubFallbackModels: GithubModel[] = [
   { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
 ]
 
+/** What reading an error response's body gave: its text, or that it was too large or couldn't be read. */
+export type ErrorBody = { text: string } | { tooLarge: true } | { failed: true }
+
+/** Reads an error response's body, at most `limit` bytes, counting bytes as they arrive (never trusting
+ *  Content-Length, and the same for chunked bodies). Past the limit it stops at once, cancels the rest
+ *  and returns `tooLarge` (no partial text). Invalid UTF-8 becomes U+FFFD; an empty or missing body is
+ *  ''. A read failure is `failed`; an abort is rethrown, so the caller stops as for any abort. */
+export async function readErrorBody(response: Response, limit = MAX_ERROR_BODY): Promise<ErrorBody> {
+  if (!response.body) return { text: '' }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (size + value.byteLength > limit) {
+        void reader.cancel().catch(() => {})
+        return { tooLarge: true }
+      }
+      chunks.push(value)
+      size += value.byteLength
+    }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    if (error instanceof Error && error.name === TOO_LARGE) return { tooLarge: true }
+    return { failed: true }
+  }
+  const bytes = new Uint8Array(size)
+  let at = 0
+  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
+  return { text: new TextDecoder('utf-8').decode(bytes) }
+}
+
+/** The safe detail of a provider's JSON error ({ error: { message } }, or an array of them). */
+function errorDetail(body: ErrorBody): string {
+  if (!('text' in body)) return ''
+  try {
+    const parsed = JSON.parse(body.text) as { error?: { message?: string } } | { error?: { message?: string } }[]
+    return safeDetail((Array.isArray(parsed) ? parsed[0] : parsed)?.error?.message)
+  } catch { return '' /* not JSON */ }
+}
+
+/** What to add to an error message: the provider's safe detail, or a note that its answer was too large. */
+function errorSuffix(body: ErrorBody, detail: string, around: (text: string) => string) {
+  if (detail) return around(detail)
+  return 'tooLarge' in body ? ' (its error response was too large to show)' : ''
+}
+
 /** Drops a response body nobody will read, so Rust cancels the request at once. */
 export async function discard(response: Response) {
   await response.body?.cancel().catch(() => {})
@@ -756,25 +824,34 @@ export async function compatModels(provider: CompatibleProvider): Promise<string
 const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? githubHeaders() : { 'content-type': 'application/json' }
 async function compatError(provider: CompatibleProvider, response: Response) {
   if (provider === 'github') return githubError(response)
-  let detail = ''
-  try { const body = await response.json() as { error?: { message?: string } } | { error?: { message?: string } }[]; detail = safeDetail((Array.isArray(body) ? body[0] : body)?.error?.message) } catch { /* not JSON */ }
   const name = compatible[provider].label
-  // A rejected key: only our own words (providers' texts for this often quote part of the key).
-  if (response.status === 401 || response.status === 403) return new Error(name + ' rejected the key. Check it in Settings → AI.')
-  if (response.status === 402) return new Error(name + ': the account has no credit left.' + (detail ? ' (' + detail + ')' : ''))
-  if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + (detail ? ' (' + detail + ')' : ''))
-  return new Error(name + ' answered ' + response.status + (detail ? ': ' + detail : ''))
+  // A rejected key: only our own words (providers' texts for this often quote part of the key), and
+  // the body isn't read at all.
+  if (response.status === 401 || response.status === 403) {
+    await discard(response)
+    return new Error(name + ' rejected the key. Check it in Settings → AI.')
+  }
+  const body = await readErrorBody(response)
+  const detail = errorDetail(body)
+  const inBrackets = (text: string) => ' (' + text + ')'
+  if (response.status === 402) return new Error(name + ': the account has no credit left.' + errorSuffix(body, detail, inBrackets))
+  if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + errorSuffix(body, detail, inBrackets))
+  return new Error(name + ' answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
 }
 
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
 
 async function githubError(response: Response) {
-  let detail = ''
-  try { const body = await response.json() as { error?: { message?: string; code?: string } }; detail = safeDetail(body.error?.message) } catch { /* not JSON */ }
-  if (response.status === 401) return new Error('GitHub rejected the token. Check it in Settings → AI.')
-  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + (detail ? ' (' + detail + ')' : ''))
-  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + (detail ? ' (' + detail + ')' : ''))
-  return new Error('GitHub Models answered ' + response.status + (detail ? ': ' + detail : ''))
+  if (response.status === 401) {
+    await discard(response)
+    return new Error('GitHub rejected the token. Check it in Settings → AI.')
+  }
+  const body = await readErrorBody(response)
+  const detail = errorDetail(body)
+  const inBrackets = (text: string) => ' (' + text + ')'
+  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + errorSuffix(body, detail, inBrackets))
+  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + errorSuffix(body, detail, inBrackets))
+  return new Error('GitHub Models answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
 }
 
 /** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
