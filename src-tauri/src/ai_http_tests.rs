@@ -218,6 +218,43 @@ fn policy(provider: &str, servers: &[&Server]) -> Policy {
 
 const FAST: Timeouts = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(10), idle: Duration::from_secs(10) };
 
+/// A stand-in credential store: records every source asked for and answers from `keys`
+/// ("github-account" stands for the signed-in account). Nothing real is ever read.
+struct FakeCredentials {
+    keys: Vec<(String, String)>,
+    asked: Mutex<Vec<KeySource>>,
+    fail: bool,
+}
+
+impl Credentials for FakeCredentials {
+    fn read(&self, source: &KeySource) -> std::result::Result<Option<Zeroizing<String>>, Failure> {
+        self.asked.lock().unwrap().push(source.clone());
+        if self.fail {
+            return Err(match source {
+                KeySource::GitAccount => Failure::AccountUnreadable,
+                KeySource::Keychain(_) => Failure::KeyUnreadable,
+            });
+        }
+        let name = match source {
+            KeySource::GitAccount => "github-account".to_owned(),
+            KeySource::Keychain(entry) => entry.clone(),
+        };
+        Ok(self.keys.iter().find(|(entry, _)| entry == &name).map(|(_, value)| Zeroizing::new(value.clone())))
+    }
+}
+
+fn fake_store(keys: &[(&str, &str)]) -> Arc<FakeCredentials> {
+    Arc::new(FakeCredentials { keys: keys.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), asked: Mutex::new(Vec::new()), fail: false })
+}
+
+fn fake(keys: &[(&str, &str)]) -> Arc<dyn Credentials> {
+    fake_store(keys)
+}
+
+fn get(url: String) -> Outgoing {
+    Outgoing { method: "GET".into(), url, headers: vec![("accept".into(), "application/vnd.github+json".into())], body: None }
+}
+
 fn post(url: String, body: &str) -> Outgoing {
     Outgoing { method: "POST".into(), url, headers: vec![("content-type".into(), "application/json".into())], body: Some(body.into()) }
 }
@@ -238,7 +275,11 @@ fn the_policy_lists_exactly_the_seven_providers_and_no_credential_headers() {
     }
     assert!(Policy::for_provider("ollama").is_err(), "Ollama never goes through here");
     assert!(Policy::for_provider("evil").is_err());
-    assert_eq!(Policy::for_provider("github-models").unwrap().key_entry(), Policy::for_provider("github-api").unwrap().key_entry(), "both GitHub ids read the same saved token, as today");
+    assert_eq!(Policy::for_provider("github-models").unwrap().key_source(), KeySource::Keychain("github".into()), "GitHub Models uses the Settings → AI token");
+    assert_eq!(Policy::for_provider("github-api").unwrap().key_source(), KeySource::GitAccount, "pull requests use only the signed-in account");
+    for name in ["anthropic", "openai", "gemini", "deepseek", "kimi"] {
+        assert_eq!(Policy::for_provider(name).unwrap().key_source(), KeySource::Keychain(name.into()));
+    }
 }
 
 #[test]
@@ -622,7 +663,7 @@ fn the_registry_streams_to_the_end_and_cancels_at_any_stage() {
     let client = test_client(FAST.connect);
     let server = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"data: a\n\n".to_vec()), (Duration::from_millis(50), b"data: b\n\n".to_vec())]));
     let p = policy("openai", &[&server]);
-    let head = rt.block_on(requests.start("req-1", &client, &p, Some("k"), post(server.url("/v1/x"), "{}"), &FAST)).unwrap();
+    let head = rt.block_on(requests.start("req-1", &client, &p, fake(&[("openai", "k")]), post(server.url("/v1/x"), "{}"), &FAST)).unwrap();
     assert_eq!(head.status, 200);
     let mut body = Vec::new();
     loop {
@@ -639,14 +680,14 @@ fn the_registry_streams_to_the_end_and_cancels_at_any_stage() {
     // A cancel that arrives before its request starts makes the start fail without connecting.
     let quiet = Server::start(|_| ok("{}"));
     requests.cancel("req-2");
-    assert_eq!(rt.block_on(requests.start("req-2", &client, &policy("openai", &[&quiet]), Some("k"), post(quiet.url("/v1/x"), "{}"), &FAST)).unwrap_err(), Failure::Cancelled);
+    assert_eq!(rt.block_on(requests.start("req-2", &client, &policy("openai", &[&quiet]), fake(&[("openai", "k")]), post(quiet.url("/v1/x"), "{}"), &FAST)).unwrap_err(), Failure::Cancelled);
     assert_eq!(quiet.connections(), 0);
 
     // Ids are checked, and one can't be used twice at once.
-    assert!(rt.block_on(requests.start("bad id!", &client, &policy("openai", &[&quiet]), Some("k"), post(quiet.url("/v1/x"), "{}"), &FAST)).is_err());
+    assert!(rt.block_on(requests.start("bad id!", &client, &policy("openai", &[&quiet]), fake(&[("openai", "k")]), post(quiet.url("/v1/x"), "{}"), &FAST)).is_err());
     let stalled = Server::start(|_| Reply::HeadThenStall { first: b"x".to_vec() });
-    rt.block_on(requests.start("req-3", &client, &policy("openai", &[&stalled]), Some("k"), post(stalled.url("/v1/x"), "{}"), &FAST)).unwrap();
-    assert!(rt.block_on(requests.start("req-3", &client, &policy("openai", &[&stalled]), Some("k"), post(stalled.url("/v1/x"), "{}"), &FAST)).is_err());
+    rt.block_on(requests.start("req-3", &client, &policy("openai", &[&stalled]), fake(&[("openai", "k")]), post(stalled.url("/v1/x"), "{}"), &FAST)).unwrap();
+    assert!(rt.block_on(requests.start("req-3", &client, &policy("openai", &[&stalled]), fake(&[("openai", "k")]), post(stalled.url("/v1/x"), "{}"), &FAST)).is_err());
     // Cancelling a streaming request ends it and closes the connection.
     assert_eq!(rt.block_on(requests.read("req-3", FAST.idle)).unwrap(), b"x");
     requests.cancel("req-3");
@@ -665,6 +706,7 @@ fn errors_never_carry_a_key_an_address_or_a_body() {
         Failure::TooManyRedirects,
         Failure::NoKey,
         Failure::KeyUnreadable,
+        Failure::AccountUnreadable,
         Failure::Timeout,
         Failure::Cancelled,
         Failure::Network("the connection failed"),
@@ -786,4 +828,297 @@ fn a_pasted_token_is_checked_in_rust_and_a_rejected_one_is_not_kept() {
     assert!(!serde_json::to_string(&account).unwrap().contains(&token));
     assert!(good.requests()[0].header("authorization") == Some(format!("Bearer {token}")));
     assert!(runtime().block_on(complete_sign_in_with(&test_client(FAST.connect), &endpoints(&good), "bad token\n", recording_store(&stored))).is_err());
+}
+
+// ---- Step 9 audit fixes ------------------------------------------------------------------------
+
+/// Starts and reads `id` to the end through the registry.
+fn run_to_end(rt: &tokio::runtime::Runtime, requests: &Requests, id: &str, policy: &Policy, credentials: Arc<dyn Credentials>, outgoing: Outgoing) -> std::result::Result<(u16, Vec<u8>), Failure> {
+    let client = test_client(FAST.connect);
+    let head = rt.block_on(requests.start(id, &client, policy, credentials, outgoing, &FAST))?;
+    let mut body = Vec::new();
+    loop {
+        let chunk = rt.block_on(requests.read(id, FAST.idle))?;
+        if chunk.is_empty() {
+            return Ok((head.status, body));
+        }
+        body.extend(chunk);
+    }
+}
+
+#[test]
+fn each_github_provider_reads_only_its_own_credential() {
+    let models_token = marker("STILLTEST-MODELS");
+    let account_token = marker("STILLTEST-ACCOUNT");
+    let rt = runtime();
+    let requests = Requests::default();
+    let server = Server::start(|_| ok("{}"));
+
+    // GitHub Models: only the Settings → AI token, never the account.
+    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
+    let models = policy("github-models", &[&server]);
+    run_to_end(&rt, &requests, "m-1", &models, store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap();
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "GitHub Models asks for its own token only");
+    let seen = server.requests().pop().unwrap();
+    assert_eq!(seen.header("authorization"), Some(format!("Bearer {models_token}")));
+    assert!(!seen.contains(&account_token), "the account token never goes to GitHub Models");
+
+    // Pull requests: only the signed-in account, never the Models token.
+    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
+    let api = policy("github-api", &[&server]);
+    run_to_end(&rt, &requests, "p-1", &api, store.clone(), get(server.url("/repos/my-org/my_repo.js/pulls?state=open&per_page=50"))).unwrap();
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "pull requests ask for the account only");
+    let seen = server.requests().pop().unwrap();
+    assert_eq!(seen.header("authorization"), Some(format!("Bearer {account_token}")));
+    assert!(!seen.contains(&models_token), "the Models token never goes to the pull-request API");
+}
+
+#[test]
+fn a_missing_credential_never_falls_back_to_the_other_one() {
+    let models_token = marker("STILLTEST-MODELS");
+    let account_token = marker("STILLTEST-ACCOUNT");
+    let rt = runtime();
+    let requests = Requests::default();
+    let server = Server::start(|_| ok("[]"));
+
+    // No Models token, though an account is signed in: nothing is sent at all.
+    let store = fake_store(&[("github-account", &account_token)]);
+    let failure = run_to_end(&rt, &requests, "m-2", &policy("github-models", &[&server]), store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap_err();
+    assert_eq!(failure, Failure::NoKey);
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "the account was never asked for");
+    assert_eq!(server.connections(), 0);
+
+    // Not signed in, though a Models token is saved: the request goes without any credential
+    // (public repositories still work), and the Models token is never read.
+    let store = fake_store(&[("github", &models_token)]);
+    let (status, _) = run_to_end(&rt, &requests, "p-2", &policy("github-api", &[&server]), store.clone(), get(server.url("/repos/octo/hello-world/pulls?state=open&per_page=50"))).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "the Models token was never asked for");
+    let seen = server.requests().pop().unwrap();
+    assert_eq!(seen.header("authorization"), None, "no credential at all");
+    assert!(!seen.contains(&models_token));
+
+    // If git can't be asked, the request fails; nothing else is tried and nothing is sent.
+    let failing = Arc::new(FakeCredentials { keys: vec![("github".into(), models_token.clone())], asked: Mutex::new(Vec::new()), fail: true });
+    let before = server.connections();
+    let failure = run_to_end(&rt, &requests, "p-3", &policy("github-api", &[&server]), failing.clone(), get(server.url("/repos/octo/hello/pulls?state=open&per_page=50"))).unwrap_err();
+    assert_eq!(failure, Failure::AccountUnreadable);
+    assert_eq!(*failing.asked.lock().unwrap(), vec![KeySource::GitAccount]);
+    assert_eq!(server.connections(), before);
+    assert!(!failure.message().contains(&models_token));
+    assert_eq!(requests.live_count(), 0);
+}
+
+#[test]
+fn an_invalid_request_never_reads_a_credential() {
+    let rt = runtime();
+    let requests = Requests::default();
+    let server = Server::start(|_| ok("{}"));
+    let api = policy("github-api", &[&server]);
+    let openai = policy("openai", &[&server]);
+    let mut bad_header = post(server.url("/v1/x"), "{}");
+    bad_header.headers.push(("accept".into(), "bad\nvalue".into()));
+    let cases: Vec<(&Policy, Outgoing)> = vec![
+        (&openai, Outgoing { method: "TRACE".into(), ..post(server.url("/v1/x"), "{}") }),
+        (&openai, Outgoing { method: "BAD METHOD".into(), ..post(server.url("/v1/x"), "{}") }),
+        (&openai, post("https://evil.example/v1/x".into(), "{}")),
+        (&openai, post("not a url".into(), "{}")),
+        (&openai, Outgoing { method: "GET".into(), ..post(server.url("/v1/x"), "{}") }),
+        (&openai, post(server.url("/v1/x"), &"x".repeat(MAX_BODY + 1))),
+        (&openai, bad_header),
+        (&api, get(server.url("/user"))),
+        (&api, get(server.url("/repos/a/b/pulls?state=closed&per_page=5"))),
+        (&api, Outgoing { method: "DELETE".into(), ..get(server.url("/repos/a/b/issues/1/comments")) }),
+    ];
+    for (index, (policy, outgoing)) in cases.into_iter().enumerate() {
+        let store = fake_store(&[("openai", "k"), ("github-account", "a")]);
+        assert!(rt.block_on(requests.start(&format!("bad-{index}"), &test_client(FAST.connect), policy, store.clone(), outgoing, &FAST)).is_err(), "case {index}");
+        assert!(store.asked.lock().unwrap().is_empty(), "case {index}: no credential was read");
+    }
+    assert_eq!(server.connections(), 0);
+    assert_eq!(requests.live_count(), 0, "refused requests are forgotten");
+}
+
+#[test]
+fn pull_request_paths_with_dots_dashes_and_underscores_pass_the_policy() {
+    // The exact paths PullRequests.tsx builds (scripts/check-provider-fetch.mjs checks the page
+    // side) for https://github.com/my-org/my_repo.js.git.
+    let api = Policy::for_provider("github-api").unwrap();
+    for (method, path) in [
+        (Method::GET, "/repos/my-org/my_repo.js/pulls?state=open&per_page=50"),
+        (Method::GET, "/repos/my-org/my_repo.js/pulls/12/files?per_page=100"),
+        (Method::GET, "/repos/my-org/my_repo.js/issues/12/comments?per_page=100"),
+        (Method::POST, "/repos/my-org/my_repo.js/issues/12/comments"),
+        (Method::GET, "/repos/a.b_c-d/e-f.g_h/pulls?state=open&per_page=50"),
+        (Method::GET, "/repos/octo/.github/pulls?state=open&per_page=50"),
+    ] {
+        let url = Url::parse(&format!("https://api.github.com{path}")).unwrap();
+        assert!(api.check_url(&method, &url).is_ok(), "{method} {path}");
+    }
+    for path in ["/repos/my-org/../pulls?state=open&per_page=50", "/repos/my-org/my_repo.js/pulls/1.5/files?per_page=100", "/repos/my%2Forg/x/pulls?state=open&per_page=50"] {
+        let url = Url::parse(&format!("https://api.github.com{path}")).unwrap();
+        assert!(api.check_url(&Method::GET, &url).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn cancelling_at_any_moment_of_a_start_leaves_nothing_behind() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let requests = Arc::new(Requests::default());
+    let server = Server::start(|_| Reply::DelayThen(Duration::from_millis(40), Box::new(Reply::HeadThenStall { first: b"x".to_vec() })));
+    let p = Arc::new(policy("openai", &[&server]));
+    let client = test_client(FAST.connect);
+    let mut cancelled = 0;
+    for round in 0..24u64 {
+        let id = format!("race-{round}");
+        let (r, c, pol, url) = (requests.clone(), client.clone(), p.clone(), server.url("/v1/x"));
+        let task_id = id.clone();
+        let task = rt.spawn(async move { r.start(&task_id, &c, &pol, fake(&[("openai", "k")]), post(url, "{}"), &FAST).await.map(|_| ()) });
+        // Cancel before, during and after the start, at varied moments.
+        thread::sleep(Duration::from_millis(round * 5 % 90));
+        requests.cancel(&id);
+        if let Err(failure) = rt.block_on(task).unwrap() {
+            assert_eq!(failure, Failure::Cancelled);
+            cancelled += 1;
+        }
+        // Whatever happened, the request is gone and a read reports it cancelled.
+        assert_eq!(rt.block_on(requests.read(&id, FAST.idle)).unwrap_err(), Failure::Cancelled, "round {round}");
+    }
+    assert!(cancelled > 0, "some cancels landed during the start");
+    assert_eq!(requests.live_count(), 0);
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+    assert!(server.wait_closed(server.connections()), "every connection that was opened was closed");
+}
+
+#[test]
+fn abandoned_requests_are_swept_and_shutdown_cancels_everything() {
+    let rt = runtime();
+    let requests = Requests::default();
+    let server = Server::start(|_| Reply::HeadThenStall { first: b"x".to_vec() });
+    let client = test_client(FAST.connect);
+    let p = policy("openai", &[&server]);
+    for id in ["s-1", "s-2"] {
+        rt.block_on(requests.start(id, &client, &p, fake(&[("openai", "k")]), post(server.url("/v1/x"), "{}"), &FAST)).unwrap();
+    }
+    // s-2 is being read; s-1 isn't.
+    assert_eq!(rt.block_on(requests.read("s-2", FAST.idle)).unwrap(), b"x");
+    let s1 = requests.get("s-1").unwrap();
+    *s1.used.lock().unwrap() -= ABANDONED_AFTER + Duration::from_secs(1);
+    requests.sweep_at(Instant::now());
+    assert!(requests.get("s-1").is_none() && s1.cancel.is_cancelled(), "the unread request was cancelled and forgotten");
+    assert!(requests.get("s-2").is_some(), "the request being read is kept");
+    assert_eq!(rt.block_on(requests.read("s-1", FAST.idle)).unwrap_err(), Failure::Cancelled);
+    // A sweep with an earlier clock reading removes nothing (and doesn't panic).
+    requests.sweep_at(Instant::now() - Duration::from_secs(1));
+    assert_eq!(requests.live_count(), 1);
+
+    // Shutting down cancels every live request and closes its connection.
+    rt.block_on(requests.start("s-3", &client, &p, fake(&[("openai", "k")]), post(server.url("/v1/x"), "{}"), &FAST)).unwrap();
+    let s2 = requests.get("s-2").unwrap();
+    let s3 = requests.get("s-3").unwrap();
+    requests.cancel_all();
+    assert_eq!(requests.live_count(), 0);
+    assert!(s2.cancel.is_cancelled() && s3.cancel.is_cancelled());
+    drop((s1, s2, s3));
+    settle(&rt);
+    assert!(server.wait_closed(3), "all three connections were closed");
+    // Old early-cancel notes are swept too.
+    requests.cancel("never-started");
+    assert_eq!(requests.early.lock().unwrap().len(), 1);
+    requests.sweep_at(Instant::now() + Duration::from_secs(301));
+    assert!(requests.early.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_idle_limit_applies_between_streamed_chunks() {
+    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500) };
+    let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 300 }), format!("c{n}").into_bytes())).collect()));
+    let rt = runtime();
+    let requests = Requests::default();
+    rt.block_on(requests.start("i-1", &test_client(idle.connect), &policy("openai", &[&steady]), fake(&[("openai", "k")]), post(steady.url("/v1/x"), "{}"), &idle)).unwrap();
+    let mut body = Vec::new();
+    loop {
+        let chunk = rt.block_on(requests.read("i-1", idle.idle)).expect("gaps shorter than the idle limit are fine");
+        if chunk.is_empty() {
+            break;
+        }
+        body.extend(chunk);
+    }
+    assert_eq!(body, b"c0c1c2c3", "1.2 s in total, longer than the idle limit, but no single gap is");
+    let gap = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"a".to_vec()), (Duration::from_millis(300), b"b".to_vec()), (Duration::from_millis(800), b"c".to_vec())]));
+    rt.block_on(requests.start("i-2", &test_client(idle.connect), &policy("openai", &[&gap]), fake(&[("openai", "k")]), post(gap.url("/v1/x"), "{}"), &idle)).unwrap();
+    let mut seen = Vec::new();
+    let failure = loop {
+        match rt.block_on(requests.read("i-2", idle.idle)) {
+            Ok(chunk) => seen.extend(chunk),
+            Err(failure) => break failure,
+        }
+    };
+    assert_eq!((seen, failure), (b"ab".to_vec(), Failure::Timeout), "an 800 ms gap is over the 500 ms idle limit");
+    assert!(requests.get("i-2").is_none());
+}
+
+#[test]
+fn a_cancelled_or_expired_sign_in_can_no_longer_be_polled() {
+    let token = marker("STILLTEST-TOKEN");
+    let t = token.clone();
+    let server = Server::start(move |seen| match seen.path.as_str() {
+        "/device" if String::from_utf8_lossy(&seen.body).contains("client_id=Iv1.short") => ok("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"interval\":5,\"expires_in\":1}"),
+        "/device" => ok("{\"device_code\":\"d2\",\"user_code\":\"U2\",\"interval\":5,\"expires_in\":900}"),
+        "/token" => ok(&format!("{{\"access_token\":\"{t}\"}}")),
+        "/user" => ok("{\"login\":\"octo\",\"id\":1,\"name\":\"O\",\"email\":\"o@example.com\"}"),
+        _ => ok("[]"),
+    });
+    let rt = runtime();
+    let client = test_client(FAST.connect);
+    let flows = DeviceFlows::default();
+    let stored: Stored = Default::default();
+
+    // Cancelled: polling fails and GitHub is never asked for the token.
+    let cancelled = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.long")).unwrap();
+    cancel_flow(&flows, &cancelled.id);
+    assert_eq!(rt.block_on(device_poll_with(&client, &endpoints(&server), &flows, &cancelled.id, recording_store(&stored))).unwrap_err(), "This sign-in is no longer running.");
+
+    // Expired: polling fails, and polling any sign-in sweeps out every expired one.
+    let short = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.short")).unwrap();
+    let other_short = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.short")).unwrap();
+    let live = rt.block_on(device_start_with(&client, &endpoints(&server), &flows, "Iv1.long")).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(rt.block_on(device_poll_with(&client, &endpoints(&server), &flows, &short.id, recording_store(&stored))).unwrap_err(), "This sign-in is no longer running.");
+    {
+        let map = flows.0.lock().unwrap();
+        assert!(!map.contains_key(&other_short.id), "the other expired sign-in was swept too");
+        assert!(map.contains_key(&live.id));
+    }
+    assert!(server.requests().iter().all(|seen| seen.path != "/token"), "no token was asked for a cancelled or expired sign-in");
+    assert!(stored.lock().unwrap().is_none());
+    // The live one still completes.
+    assert_eq!(rt.block_on(device_poll_with(&client, &endpoints(&server), &flows, &live.id, recording_store(&stored))).unwrap().state, "done");
+    assert!(flows.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sign_in_uses_https_only_outside_tests() {
+    // The real sign-in client refuses plain HTTP before connecting.
+    let server = Server::start(|_| ok("{}"));
+    let flows = DeviceFlows::default();
+    let result = runtime().block_on(device_start_with(&auth_client(Duration::from_secs(5)).unwrap(), &endpoints(&server), &flows, "Iv1.abc"));
+    assert!(result.is_err());
+    assert_eq!(server.connections(), 0, "plain HTTP is never contacted by the real sign-in client");
+}
+
+#[test]
+fn sensitive_commands_are_limited_to_the_main_window() {
+    assert!(main_window_label("main").is_ok());
+    for label in ["", "Main", "preview", "main-2", "devtools"] {
+        assert!(main_window_label(label).is_err(), "{label:?}");
+    }
+    // Every command that reaches credentials or provider requests checks the window first.
+    let sources = [include_str!("ai_http.rs"), include_str!("ai.rs"), include_str!("git.rs")];
+    for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in"] {
+        let source = sources.iter().find(|source| source.contains(&format!("pub async fn {name}(")) || source.contains(&format!("pub fn {name}("))).unwrap_or_else(|| panic!("{name} not found"));
+        let start = source.find(&format!("fn {name}(")).unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("main_window_only(&webview)?"), "{name} must check the window");
+    }
 }

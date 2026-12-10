@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests`; tested locally on Linux, Windows code compiled only, CI not run; ships as its own release | see Step 9 | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (with the audit fixes); tested locally on Linux, Windows code compiled only, CI not run; ships as its own release | see Step 9 | |
 
 ---
 
@@ -1708,8 +1708,9 @@ evidence)
     request's files, its comments, and posting a comment, by `/repos/{owner}/{repo}/…` or the
     `/repositories/{id}/…` form GitHub uses when it redirects a renamed repository. Owner and
     repository names are limited to letters, digits, `.`, `_` and `-`; any other path, method or
-    query parameter is refused. `github-models` can't reach `api.github.com` and the other way round;
-    both read the same saved "github" token, as before.
+    query parameter is refused. `github-models` can't reach `api.github.com` and the other way round,
+    and each has its own credential (see "Audit follow-up", M2): GitHub Models uses the "github"
+    token from Settings → AI; pull requests use only the GitHub account git is signed in to.
   - **Headers:** an exact list per provider, measured from what the code sends today: Anthropic
     `accept`, `content-type`, `anthropic-version`, `anthropic-beta` (Still sends a `betas` list);
     OpenAI, Gemini, DeepSeek and Kimi `accept`, `content-type`; both GitHub ids `accept`,
@@ -1720,7 +1721,9 @@ evidence)
   - **Keys:** read by Rust from the credential store (`ai::stored_key`, held in `Zeroizing`), and added
     as `Authorization: Bearer <key>` (how the SDK and the other providers send them today) on each
     allowed hop, marked sensitive. A provider that needs a key sends nothing without one;
-    `github-api` without a token sends none, as before (public repositories).
+    `github-api` when git isn't signed in to GitHub sends none (public repositories still work). A
+    credential is read only after the request has passed every check, and each provider reads only
+    its own.
   - **Redirects:** `reqwest`'s own following is off. For 301, 302, 303, 307 and 308 Still resolves the
     `Location` and checks it with the same rules for the same provider **before** connecting; a
     refused destination is never contacted, so it gets neither key nor body. At most 3 redirects.
@@ -1730,19 +1733,20 @@ evidence)
   - **Cancellation:** every request is registered under an id the page chooses before any network
     activity; connecting, waiting for headers, each redirect hop and each chunk read race against its
     cancel signal, and cancelling drops the connection. A cancel that arrives before its request
-    starts is remembered for 5 minutes, so the start is refused. Unread requests are cancelled after
-    30 minutes, and all are cancelled when Still quits.
+    starts is remembered for 5 minutes, so the start is refused. A request whose body nobody has read
+    for 5 minutes is cancelled and forgotten (checked on every new request and by a background sweep
+    every minute), and all are cancelled when Still quits.
   - **What goes back:** status, status text and headers minus `set-cookie`, `set-cookie2`,
     `www-authenticate` and `proxy-authenticate`; the body as raw bytes, one chunk per
     `ai_fetch_read`. Errors are fixed sentences (never a key, header, body or address; transport
     errors are mapped to a phrase, never their own text). Nothing is logged. No production code path
     unwraps or panics; only types without secrets implement `Debug`.
   - **Commands:** `ai_fetch_start`, `ai_fetch_read`, `ai_fetch_cancel`, `github_device_start`,
-    `github_device_poll`, `github_device_cancel` and `github_sign_in_token`, all limited to the `main`
-    window.
+    `github_device_poll`, `github_device_cancel`, `github_sign_in_token` and (audit follow-up)
+    `github_account_signed_in`, all limited to the `main` window, as is `github_account_set` now.
 - **GitHub sign-in in Rust:** the device code stays in Rust; on approval Rust looks the account up
-  (`/user`, `/user/emails`), signs git in (the existing `github_account_set`) and returns only login,
-  name and email. A pasted token goes into Rust once (it is typed into the page) and is never
+  (`/user`, `/user/emails`), signs git in (`github_account_store`, the body of the existing
+  `github_account_set`) and returns only login, name and email. A pasted token goes into Rust once (it is typed into the page) and is never
   returned. The Client ID is checked; the scopes are fixed in Rust; `verification_uri` must be on
   `https://github.com/`. No redirects are followed.
 - **`ai.rs`:** `ai_key_get` is removed; `ai_key_status` and `ai_key_set` accept only the main window.
@@ -1765,8 +1769,49 @@ evidence)
 - **CI:** a "Provider request checks" step (Linux) runs the new Node check; the Rust tests run in the
   existing `cargo test` steps on Windows and Linux.
 
+**Audit follow-up** (independent audit of `690df20`: pass with concerns; all items fixed in one batch)
+
+- **M2, credential separation (Option A, approved).** Before, `github-models` and `github-api` both read
+  the "github" token saved in Settings → AI. Now:
+  - `github-models` reads only that keychain entry ("github"). If it is missing, nothing is sent; the
+    signed-in account is never asked for and never sent to `models.github.ai`.
+  - `github-api` (pull requests) reads only the token git's credential helper keeps for
+    `https://github.com`, in Rust, just before each request (policy key `"github-account"`). If git
+    has none, the request goes without any credential, so public repositories can still be read; the
+    Models token is never read for it. If git can't be asked, the request fails with "Couldn't ask git
+    for the signed-in GitHub account." and nothing is sent.
+  - **How the token is read without exposing it:** Rust runs `git credential fill` with only
+    `protocol=https` and `host=github.com` on its input, with `GIT_TERMINAL_PROMPT=0`,
+    `GCM_INTERACTIVE=never` and empty `GIT_ASKPASS`/`SSH_ASKPASS` (so no prompt or sign-in window can
+    appear), stderr discarded, and a 10-second limit after which the process is killed. Only the
+    `password=` line of a successful run is kept, in `Zeroizing`; the rest of the output buffer is
+    wiped. The token goes straight into the request's `Authorization` header (marked sensitive) and
+    is never returned, emitted, logged or put in an error. The page can only ask
+    `github_account_signed_in`, which answers yes or no.
+  - The pull-request view's messages now say to sign in to GitHub in Settings → Projects (not to add a
+    token in Settings → AI), and the Settings help for the GitHub account says it is used for pull
+    requests. The browser preview build sends no credential for pull requests.
+- **M1, threat-model limit (documented):** see "Known limitations" below.
+- **L1:** the model lists cancel the unread body of a failed response, so Rust drops the request at
+  once; the registry now cancels requests nobody has read for 5 minutes (was 30 minutes from the
+  start), runs that sweep every minute in the background as well as on each new request, and sweeps
+  old early-cancel notes.
+- **L2:** if the page's abort signal fires while `ai_fetch_start` is finishing, the page cancels the
+  request in Rust and throws `AbortError` instead of returning a response.
+- **L3:** method, address, operation, body and headers are all checked before any credential store is
+  read; a refused request reads nothing.
+- **L4:** each device-flow poll also removes every expired sign-in, not only starting a new one.
+- **L5:** the sign-in client is HTTPS-only; the policy's test-only plain-HTTP hosts exist only in test
+  builds (`#[cfg(test)]`).
+- **L6:** `github_account_set` accepts only the main window.
+
 **Known limitations**
 
+- **Not a sandbox (M1).** Step 9 keeps provider keys and GitHub tokens out of the page and limits what
+  the provider transport will send. It does not contain a fully compromised page: such a page can
+  still use Still's other capabilities, such as the terminal and running processes, and through them
+  reach the operating system's credential stores and the network on its own. Those capabilities are
+  outside this step.
 - **Browser preview build:** keys are kept in the page's session storage and requests use the page's
   own `fetch`; it has none of the desktop app's protection and is for trying the interface only.
 - **Typed keys and pasted tokens** pass through the page once, when you type them.
@@ -1785,7 +1830,7 @@ evidence)
 
 **Tests added**
 
-- `ai_http::tests` (24, real requests to local recording servers that log every connection, header
+- `ai_http::tests` (34 after the audit follow-up; 24 originally, real requests to local recording servers that log every connection, header
   and body; plain HTTP to `127.0.0.1` is allowed only through a test-only policy field):
   - the policy lists exactly the seven providers, no credential or wildcard header, and only
     `github-api` has operations; production address rules (downgrade, other port, user name, user name
@@ -1813,7 +1858,23 @@ evidence)
   - GitHub sign-in: the device code and the token stay in Rust (checked on what is serialised for the
     page), pending, slow-down, denied and expired are mapped, the private primary address isn't used,
     bad Client IDs never reach GitHub, a rejected pasted token isn't kept.
-- `scripts/check-provider-fetch.mjs` (new, 50 checks, against `scripts/provider-transport-mock.mjs`,
+  - **audit follow-up (10):** each GitHub provider reads only its own credential (a recording stand-in
+    store, and the recording server shows the other token never arrives); a missing Models token
+    sends nothing and never asks for the account; signed out, pull requests go with no credential and
+    never read the Models token; a git failure sends nothing; ten kinds of invalid request read no
+    credential; pull-request paths with `.`, `-` and `_` pass and look-alikes fail; cancelling at 24
+    different moments of a start leaves the registry empty and every connection closed; an unread
+    request is swept while one being read is kept, old early-cancel notes are swept, and shutdown
+    cancels everything and closes the connections; 300 ms gaps pass a 500 ms idle limit over 1.2 s in
+    total while an 800 ms gap times out; a cancelled or expired sign-in can't be polled, polling sweeps
+    other expired ones, and no token is asked for; the real sign-in client refuses plain HTTP; every
+    sensitive command checks the main window.
+- `git::signing_tests` (3 new): the account token is read from the helper's output only (none, empty
+  and failed runs mean signed out; a missing program is an error); a hanging helper is killed at the
+  limit; and the real `git credential fill` path, in a throwaway home with a test helper, returns its
+  token, asks only for `https://github.com`, answers at once with no helper, and never runs an
+  `GIT_ASKPASS`/`SSH_ASKPASS` program. None of them can reach the real credential store.
+- `scripts/check-provider-fetch.mjs` (new, 50 checks; 63 after the audit follow-up, against `scripts/provider-transport-mock.mjs`,
   a stand-in for Rust that applies the same policy file): the real Anthropic SDK streams through the
   transport with exactly the listed headers reaching the provider and only its placeholder leaving
   the page; for OpenAI, Gemini, DeepSeek, Kimi and GitHub Models a streamed reply, the provider's own
@@ -1822,7 +1883,12 @@ evidence)
   401 and Claude's 401; aborting before the answer, mid-stream and mid-reply in the SDK; a
   pull-request list with the GitHub token added; no `keys.get`, no `ai_key_get`; the suggestion
   cache holds a boolean; no marker key in anything the page sent; no `set-cookie` reaching the page;
-  Ollama only on localhost, never with a key, and refused by the transport.
+  Ollama only on localhost, never with a key, and refused by the transport. Added with the audit
+  follow-up: pull requests carry the account token and never the Models token; the view's real path
+  builders (bundled from `PullRequests.tsx`) produce exactly the paths the Rust test checks, for
+  `my-org/my_repo.js` and an SSH remote; signed out, no credential and no fallback; no Models token,
+  nothing sent and no account used; the new messages; a refused address reads no credential; failed
+  model lists cancel their body (L1); an abort while the start finishes cancels and throws (L2).
 - `scripts/check-agent.mjs` now runs through the same stand-in.
 
 **Local results** (Linux container; not CI evidence)
@@ -1845,6 +1911,25 @@ evidence)
   sending; the device sign-in checks the Client ID; the page can no longer reach a provider through
   the HTTP plugin; Settings → AI opens with the key field. `simconnect` 8/8.
 
+**Local results after the audit follow-up** (Linux container; not CI evidence)
+
+- `cargo test` (throwaway `HOME`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), three runs:
+  398 passed, 2 ignored in two; the third failed only
+  `quarantine::tests::history_keeps_ordinary_files_privately_with_meta`, the known intermittent Step 4
+  test (not changed here). `cargo test ai_http` three runs, 34/34 each; `cargo test signing_tests`
+  three runs, 9/9 each. One `ai_http` test skips as before (the unroutable address is refused at once
+  here); the loopback connecting tests ran.
+- Mutation checks, each restored afterwards: removing the L1 body cancel or the L2 abort check makes
+  the matching Node checks fail (60/63).
+- clippy (`--all-targets`) on Linux and for `x86_64-pc-windows-gnu`, and `cargo check` for the Windows
+  target: no warning in the changed code (the remaining warnings are older, elsewhere). The Windows
+  code is **compiled only**.
+- TypeScript check passes; `test:sensitive` 79/79, `test:agent` 35/35, `test:run-env` 39/39,
+  `test:provider-fetch` 63/63.
+- Desktop check `simstep9` 13/13 (throwaway home, system git settings off, no request left the
+  machine), with two new checks: `github_account_signed_in` answers no, and a refused pull-request
+  call is stopped before anything is read or sent. `simconnect` was not re-run.
+
 **Unverified**
 
 - **Windows:** the `ai_http` tests (redirects and cancellation on loopback included) haven't run on
@@ -1853,4 +1938,5 @@ evidence)
 - **Real providers:** no request to a real provider has been made from this branch (no keys, and the
   sandbox blocks those hosts). A manual check with a real key is needed: a reply streams, stopping
   works, model lists load, a wrong key gives the usual message, GitHub sign-in (device flow and pasted
-  token) works, and the pull-request view lists, shows and comments.
+  token) works, and the pull-request view lists, shows and comments, both signed in (private
+  repository) and signed out (public repository, no credential sent).

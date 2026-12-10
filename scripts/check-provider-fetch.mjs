@@ -23,7 +23,7 @@ const stubs = {
       contents: {
         core: 'export const invoke = (...args) => globalThis.__invoke(...args)',
         http: 'export const fetch = (...args) => globalThis.__pluginFetch(...args)',
-        bridge: 'export const desktop = true',
+        bridge: 'export const desktop = true, api = {}',
       }[args.path],
       loader: 'js',
     }))
@@ -34,7 +34,7 @@ let results = []
 function check(name, ok, detail = '') { results.push(Boolean(ok)); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : ' — ' + String(detail).slice(0, 300))) }
 
 const mark = name => 'STILLTEST-' + name + '-' + Math.random().toString(36).slice(2, 12)
-const KEYS = { anthropic: mark('ANTHROPIC'), openai: mark('OPENAI'), gemini: mark('GEMINI'), deepseek: mark('DEEPSEEK'), kimi: mark('KIMI'), github: mark('GITHUB') }
+const KEYS = { anthropic: mark('ANTHROPIC'), openai: mark('OPENAI'), gemini: mark('GEMINI'), deepseek: mark('DEEPSEEK'), kimi: mark('KIMI'), github: mark('GITHUB'), 'github-account': mark('ACCOUNT') }
 const ALL_KEYS = Object.values(KEYS)
 const hasKey = text => ALL_KEYS.some(key => String(text).includes(key))
 
@@ -54,7 +54,8 @@ const anthropicStream = text => sse([
 const compatStream = text => sse([...[...text].map(ch => `data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`), 'data: [DONE]\n\n'])
 
 let script = null // (url, init) => Response | Promise<Response>
-const { invoke, log } = transport({ root, keys: { ...KEYS }, provider: (url, init) => script(url, init) })
+const store = { ...KEYS }
+const { invoke, log } = transport({ root, keys: store, provider: (url, init) => script(url, init) })
 globalThis.__invoke = invoke
 const pluginRequests = []
 globalThis.__pluginFetch = async (url, init = {}) => { pluginRequests.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers)) }); return String(url).endsWith('/api/tags') ? json({ models: [{ name: 'qwen2.5-coder' }] }) : json({ response: 'ollama-suggestion' }) }
@@ -174,7 +175,99 @@ script = () => json([{ number: 1, title: 'A change' }])
 {
   const response = await ai.providerFetch('github-api')('https://api.github.com/repos/o/r/pulls?state=open&per_page=50', { headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } })
   const sent = log.toProvider.at(-1)
-  check('pull requests: listed through Rust with the saved GitHub token', response.ok && sent.headers.authorization === 'Bearer ' + KEYS.github && sent.headers['x-github-api-version'] === '2022-11-28')
+  check('pull requests: listed through Rust with the signed-in account\'s token', response.ok && sent.headers.authorization === 'Bearer ' + KEYS['github-account'] && sent.headers['x-github-api-version'] === '2022-11-28')
+  check('pull requests: the GitHub Models token is never sent to the pull-request API', !JSON.stringify(sent).includes(KEYS.github) && log.keyReads.at(-1) === 'github-account')
+}
+
+// ---- Option A: each GitHub use has its own credential, with no fallback -------------------------
+
+const prStubs = {
+  name: 'pr-stubs',
+  setup(builder) {
+    builder.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react|\.\/Preview|\.\/ui)$/ }, args => ({ path: args.path, namespace: 'pr-stub' }))
+    builder.onLoad({ filter: /.*/, namespace: 'pr-stub' }, args => ({
+      contents: {
+        react: 'export const useEffect = () => {}, useMemo = () => {}, useState = () => [undefined, () => {}]',
+        'react/jsx-runtime': 'export const jsx = () => null, jsxs = () => null, Fragment = null',
+        'lucide-react': 'export const ExternalLink = null, GitPullRequest = null, RefreshCw = null',
+        './Preview': 'export const renderMarkdown = () => \'\'',
+        './ui': 'export const Icon = null, IconButton = null, relativeTime = () => \'\'',
+      }[args.path],
+      loader: 'js',
+    }))
+  },
+}
+const prBundle = await build({ entryPoints: [root + 'src/PullRequests.tsx'], bundle: true, write: false, format: 'esm', platform: 'node', jsx: 'automatic', logLevel: 'silent', plugins: [stubs, prStubs] })
+const pr = await import('data:text/javascript;base64,' + Buffer.from(prBundle.outputFiles[0].text).toString('base64'))
+{
+  const repo = pr.repoFrom('https://github.com/my-org/my_repo.js.git')
+  check('pull requests: a repository name with ".", "-" and "_" is read from the remote', repo?.owner === 'my-org' && repo?.repo === 'my_repo.js', JSON.stringify(repo))
+  const ssh = pr.repoFrom('git@github.com:a.b_c-d/e-f.g_h.git')
+  check('pull requests: the SSH form is read too', ssh?.owner === 'a.b_c-d' && ssh?.repo === 'e-f.g_h', JSON.stringify(ssh))
+  // The same literal paths are checked against the Rust policy in ai_http_tests.rs.
+  const paths = [pr.prPaths.list(repo), pr.prPaths.files(repo, 12), pr.prPaths.comments(repo, 12), pr.prPaths.reply(repo, 12)]
+  check('pull requests: the view builds exactly the paths Rust allows', JSON.stringify(paths) === JSON.stringify(['/repos/my-org/my_repo.js/pulls?state=open&per_page=50', '/repos/my-org/my_repo.js/pulls/12/files?per_page=100', '/repos/my-org/my_repo.js/issues/12/comments?per_page=100', '/repos/my-org/my_repo.js/issues/12/comments']), paths.join(' '))
+  script = () => json({})
+  let allPassed = true
+  for (const [index, path] of paths.entries()) {
+    const post = index === 3
+    const response = await ai.providerFetch('github-api')('https://api.github.com' + path, { method: post ? 'POST' : 'GET', headers: { Accept: 'application/vnd.github+json', ...(post ? { 'Content-Type': 'application/json' } : {}) }, body: post ? '{"body":"hi"}' : undefined })
+    await response.text()
+    const sent = log.toProvider.at(-1)
+    allPassed &&= response.ok && sent.url === 'https://api.github.com' + path && sent.headers.authorization === 'Bearer ' + KEYS['github-account']
+  }
+  check('pull requests: every path goes through with the account token', allPassed)
+}
+{
+  // Not signed in, but a GitHub Models token is saved: the request goes without any credential.
+  delete store['github-account']
+  script = () => json([])
+  const reads = log.keyReads.length
+  const response = await ai.providerFetch('github-api')('https://api.github.com/repos/octo/hello/pulls?state=open&per_page=50', { headers: { Accept: 'application/vnd.github+json' } })
+  await response.text()
+  const sent = log.toProvider.at(-1)
+  check('no fallback: signed out, pull requests go without a credential (not the Models token)', response.ok && !sent.headers.authorization && !JSON.stringify(sent).includes(KEYS.github) && JSON.stringify(log.keyReads.slice(reads)) === '["github-account"]')
+  check('no fallback: the view knows nobody is signed in', await invoke('github_account_signed_in') === false)
+  store['github-account'] = KEYS['github-account']
+  // No Models token, but an account is signed in: GitHub Models refuses; the account isn't used.
+  delete store.github
+  const before = log.toProvider.length
+  const error = await ai.githubModels().then(() => null, e => e)
+  check('no fallback: without a Models token, GitHub Models sends nothing (the account token isn\'t used)', error && /No key is saved/.test(error.message) && log.toProvider.length === before && log.keyReads.at(-1) === 'github')
+  store.github = KEYS.github
+}
+{
+  const messages = [pr.prError(404, '', false), pr.prError(404, '', true), pr.prError(401, 'Bad credentials', false), pr.prError(403, 'Forbidden', true), pr.prError(500, 'oops', true)]
+  check('pull requests: messages point to signing in, not to a token in Settings → AI', messages[0].includes('sign in to GitHub in Settings → Projects') && messages[2].startsWith('GitHub needs you to sign in for this (Settings → Projects)') && messages[3].startsWith('GitHub refused your signed-in account') && messages.every(text => !text.includes('Settings → AI') && !/token/i.test(text)) && messages[4] === 'GitHub: oops', messages.join(' | '))
+}
+{
+  // An invalid request is refused before any credential is read.
+  const reads = log.keyReads.length
+  const error = await ai.providerFetch('github-api')('https://evil.example/repos/o/r/pulls?state=open&per_page=50').then(() => null, e => e)
+  check('order: a refused address reads no credential', error && log.keyReads.length === reads)
+}
+
+// ---- Responses nobody reads are cancelled (L1) and an abort during the start (L2) --------------
+
+for (const [name, run, status] of [['GitHub Models list', () => ai.githubModels(), 401], ['OpenAI model list', () => ai.compatModels('openai'), 500]]) {
+  script = () => new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode('{"message":"x"}')) } }), { status, headers: { 'content-type': 'application/json' } })
+  const error = await run().then(() => null, e => e)
+  const id = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
+  check(`unread bodies: a failed ${name} (${status}) cancels its request in Rust`, error && log.cancelled.includes(id), error && error.message)
+}
+{
+  // The start finishes in Rust just as the page aborts: the page must cancel and throw AbortError.
+  script = () => json({ ok: true })
+  const controller = new AbortController()
+  globalThis.__invoke = async (command, args) => {
+    const answer = await invoke(command, args)
+    if (command === 'ai_fetch_start') { controller.abort(); await new Promise(resolve => setTimeout(resolve, 0)) }
+    return answer
+  }
+  const error = await ai.providerFetch('openai')('https://api.openai.com/v1/models', { signal: controller.signal }).then(() => null, e => e)
+  globalThis.__invoke = invoke
+  const id = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
+  check('stop: an abort while the start is finishing cancels in Rust and rejects with AbortError', error?.name === 'AbortError' && log.cancelled.includes(id), error && error.name)
 }
 
 // ---- What the page holds ------------------------------------------------------------------------

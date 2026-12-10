@@ -66,6 +66,8 @@ fn main() {
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
             quarantine::startup(app.handle());
+            // Provider requests nobody reads any more are cleaned up in the background (Step 9).
+            ai_http::start_sweeper(app.handle());
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();
@@ -239,6 +241,7 @@ fn main() {
             git::git_signing_set,
             git::git_signing_protect,
             git::github_account_set,
+            git::github_account_signed_in,
             git::github_account_clear,
             git::git_commit_detail,
             ssh::ssh_forward_start,

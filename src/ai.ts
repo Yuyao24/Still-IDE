@@ -92,7 +92,9 @@ export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : f
 
 /** Where a request goes. Rust has a fixed list of hosts (and, for github-api, operations) for each. */
 export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-models' | 'github-api'
-const savedKeyOf: Record<RemoteId, KeyedProvider> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': 'github' }
+/** The saved key each remote uses in the browser preview. Pull requests ('github-api') use only the
+ *  GitHub account git is signed in to (desktop, read by Rust), never the GitHub Models token. */
+const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': null }
 /** The remote a chat provider talks to (GitHub Models for the "github" provider). */
 export const remoteFor = (provider: KeyedProvider): RemoteId => provider === 'github' ? 'github-models' : provider
 /** What the Anthropic SDK is given instead of a key: Rust replaces whatever the page sends. */
@@ -118,7 +120,8 @@ function requestBody(body: BodyInit | null | undefined): string | null {
 export function providerFetch(remote: RemoteId): typeof fetch {
   if (!desktop) {
     return (input, init = {}) => {
-      const key = sessionStorage.getItem('still.' + savedKeyOf[remote] + '-key')
+      const saved = savedKeyOf[remote]
+      const key = saved ? sessionStorage.getItem('still.' + saved + '-key') : null
       const headers = new Headers(init.headers)
       headers.delete('authorization'); headers.delete('x-api-key')
       if (key) headers.set('authorization', 'Bearer ' + key)
@@ -142,6 +145,8 @@ export function providerFetch(remote: RemoteId): typeof fetch {
         headers: [...new Headers(init.headers ?? request?.headers).entries()], body: requestBody(init.body),
       })
     } catch (error) { settled(); throw failure(error) }
+    // Aborted while the start was finishing: the answer arrived anyway, so cancel it in Rust.
+    if (signal?.aborted) { cancel(); settled(); throw abortError() }
     if ([101, 204, 205, 304].includes(head.status)) {
       cancel(); settled()
       return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers })
@@ -679,8 +684,14 @@ export const githubFallbackModels: GithubModel[] = [
   { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
 ]
 
+/** Drops a response body nobody will read, so Rust cancels the request at once. */
+export async function discard(response: Response) {
+  await response.body?.cancel().catch(() => {})
+}
+
 export async function githubModels(): Promise<GithubModel[]> {
   const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() })
+  if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
   if (!response.ok) throw new Error('GitHub answered ' + response.status)
   const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
@@ -692,6 +703,7 @@ export async function githubModels(): Promise<GithubModel[]> {
 export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
   if (provider === 'github') return (await githubModels()).map(model => model.id)
   const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) })
+  if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
   if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
   const body = await response.json() as { data?: { id: string }[] }

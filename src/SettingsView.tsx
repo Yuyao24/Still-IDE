@@ -1065,7 +1065,7 @@ function GithubAccount() {
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
-    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub and pushes don't ask for a password.
+    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub, pushes don't ask for a password, and Pull requests can read private repositories and post replies.
       {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
     {account ? <div className="setting-row">
       <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>

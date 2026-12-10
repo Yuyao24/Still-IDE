@@ -7,17 +7,21 @@ import { readFileSync } from 'node:fs'
 
 export const CANCELLED = 'STILL_REQUEST_CANCELLED'
 
-/** `keys`: saved keys by credential entry (anthropic, github, openai, …). `provider(url, init)`: the
- *  simulated provider, returning a Response. Returns `invoke` for '@tauri-apps/api/core' and a log. */
+/** `keys`: saved keys by credential entry (anthropic, github, openai, …), plus "github-account" for
+ *  the GitHub account git is signed in to (pull requests only; Rust reads it from git). Each provider
+ *  reads only its own entry, after the request has passed every check, and never falls back to
+ *  another. `provider(url, init)`: the simulated provider, returning a Response. Returns `invoke` for
+ *  '@tauri-apps/api/core' and a log. */
 export function transport({ root, keys, provider }) {
   const policy = JSON.parse(readFileSync(root + 'src-tauri/src/ai_http_policy.json', 'utf8')).providers
   const live = new Map()
-  const log = { fromPage: [], toProvider: [], cancelled: [] }
+  const log = { fromPage: [], toProvider: [], cancelled: [], keyReads: [] }
   async function invoke(command, args = {}) {
     log.fromPage.push({ command, args: JSON.parse(JSON.stringify(args)) })
     switch (command) {
       case 'ai_key_status': return Boolean(keys[args.provider])
       case 'ai_key_set': if (args.key) keys[args.provider] = args.key; else delete keys[args.provider]; return null
+      case 'github_account_signed_in': return Boolean(keys['github-account'])
       case 'ai_fetch_start': {
         const spec = policy[args.provider]
         if (!spec) throw new Error('Still didn\'t send this request: that provider isn\'t one Still sends keys to.')
@@ -25,6 +29,7 @@ export function transport({ root, keys, provider }) {
         if (url.protocol !== 'https:' || !spec.hosts.includes(url.hostname) || url.port || url.username) throw new Error('Still didn\'t send this request: that host isn\'t on this provider\'s list.')
         const headers = new Headers()
         for (const [name, value] of args.headers) if (spec.headers.includes(name.toLowerCase())) headers.set(name, value)
+        log.keyReads.push(spec.key)
         const key = keys[spec.key]
         if (spec.keyRequired && !key) throw new Error('No key is saved for this provider. Add one in Settings → AI.')
         if (key) headers.set('authorization', 'Bearer ' + key)

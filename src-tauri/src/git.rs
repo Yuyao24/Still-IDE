@@ -654,8 +654,15 @@ fn credential(action: &str, input: &str) -> Result<()> {
 
 /// Signs git in to a GitHub account: commits are made with this name and email, and pushes to
 /// github.com use the token, which git's own credential helper keeps (the system's credential store).
+/// Only the main window may do this (Step 9).
 #[tauri::command]
-pub async fn github_account_set(login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+    crate::ai_http::main_window_only(&webview)?;
+    github_account_store(login, name, email, token).await
+}
+
+/// What `github_account_set` does, for Rust callers (the GitHub sign-in in ai_http.rs).
+pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<String>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
         check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
@@ -784,6 +791,67 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
         check(global_git().args(["config", "--global", name, value]).output().map_err(err)?)?;
     }
     Ok(key)
+}
+
+/// The signed-in GitHub account's token, as git's credential helper keeps it for github.com, for Rust
+/// only (Step 9: the pull-request API). It never asks for one (no prompt, no sign-in window: an empty
+/// GIT_ASKPASS also stops git falling back to core.askPass or SSH_ASKPASS), gives up after 10 seconds,
+/// and wipes git's output once read. Ok(None): not signed in. Err: git couldn't be asked or didn't answer.
+pub(crate) fn github_account_token() -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+    let mut command = global_git();
+    command.args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
+    credential_fill(command, std::time::Duration::from_secs(10))
+}
+
+/// Runs a `git credential fill`-style command for github.com and returns its password, if any.
+/// Ok(None) when it has none; Err when it can't run or takes longer than `limit` (it is then
+/// killed). Its output is wiped from memory once read. Tests pass a stand-in command.
+fn credential_fill(mut command: std::process::Command, limit: std::time::Duration) -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+    use std::io::{Read, Write};
+    use zeroize::Zeroize;
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    let written = child.stdin.take().map(|mut stdin| stdin.write_all(b"protocol=https\nhost=github.com\n\n").is_ok()).unwrap_or(false);
+    let mut stdout = child.stdout.take().ok_or(())?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(mut bytes) = reader.join() {
+                    bytes.zeroize();
+                }
+                return Err(());
+            }
+        }
+    };
+    let mut bytes = reader.join().map_err(|_| ())?;
+    let token = if written && status.success() {
+        std::str::from_utf8(&bytes).ok().and_then(|text| text.lines().find_map(|line| line.strip_prefix("password=").map(|value| value.trim().to_string()))).filter(|value| !value.is_empty()).map(zeroize::Zeroizing::new)
+    } else {
+        None
+    };
+    bytes.zeroize();
+    Ok(token)
+}
+
+/// Whether git has a GitHub account signed in (yes or no only; the token stays in Rust).
+#[tauri::command]
+pub async fn github_account_signed_in(webview: tauri::Webview) -> Result<bool> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(|| github_account_token().map(|token| token.is_some()).map_err(|_| "Couldn't ask git whether a GitHub account is signed in.".to_string())).await.map_err(err)?
 }
 
 /// The token git keeps for github.com, without ever asking for one (no prompt, no sign-in window).
@@ -1086,6 +1154,85 @@ mod signing_tests {
             assert!(request.contains("Bearer tok") || request.contains("bearer tok"));
             assert!(request.contains("Still commit signing"));
         }
+        });
+    }
+
+    // ---- The signed-in account's token (Step 9, pull requests) ----------------------------------
+
+    #[cfg(unix)]
+    fn marker() -> String {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 8];
+        ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+        format!("STILLTEST-ACCOUNT-{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    }
+
+    #[cfg(unix)]
+    fn stand_in(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_token_is_read_from_the_helper_output_only() {
+        let token = marker();
+        let limit = std::time::Duration::from_secs(5);
+        let script = format!("cat >/dev/null; printf 'protocol=https\\nhost=github.com\\nusername=octo\\npassword={token}\\n'");
+        assert_eq!(credential_fill(stand_in(&script), limit).unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+        // No password, an empty one, a failing helper: not signed in (and no fallback).
+        assert!(credential_fill(stand_in("cat >/dev/null; printf 'protocol=https\\nhost=github.com\\n'"), limit).unwrap().is_none());
+        assert!(credential_fill(stand_in("cat >/dev/null; printf 'password=\\n'"), limit).unwrap().is_none());
+        assert!(credential_fill(stand_in(&format!("cat >/dev/null; printf 'password={token}\\n'; exit 1")), limit).unwrap().is_none(), "a failed run's output isn't trusted");
+        // It can't run: an error, not "signed out".
+        assert!(credential_fill(Command::new("/nonexistent/still-test-git"), limit).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_stopped_at_the_limit() {
+        let started = std::time::Instant::now();
+        let result = credential_fill(stand_in("exec sleep 30"), std::time::Duration::from_millis(500));
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// The real `git credential fill` path, against a throwaway home whose only credential helper is
+    /// a test one. Never touches the real credential store.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_asked_without_prompts_and_only_for_github() {
+        with_home("account token", |home| {
+            // Not signed in, no helper, no terminal: git must answer at once instead of prompting.
+            let started = std::time::Instant::now();
+            assert!(github_account_token().unwrap().is_none());
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+            // Even with an askpass program set in the environment, it is never run.
+            let asked = home.join("askpass-ran");
+            let askpass = home.join("askpass.sh");
+            std::fs::write(&askpass, format!("#!/bin/sh\ntouch '{}'\necho nope\n", asked.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::env::set_var("GIT_ASKPASS", &askpass);
+            std::env::set_var("SSH_ASKPASS", &askpass);
+            let result = github_account_token();
+            std::env::remove_var("GIT_ASKPASS");
+            std::env::remove_var("SSH_ASKPASS");
+            assert!(result.unwrap().is_none());
+            assert!(!asked.exists(), "no askpass program was run");
+            // A helper that has a github.com credential: its password comes back; it was asked for
+            // https://github.com only.
+            let token = marker();
+            let seen = home.join("helper-saw");
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat > '{}'\nprintf 'username=octo\\npassword={token}\\n'\n", seen.display())).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let out = global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(github_account_token().unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+            let request = std::fs::read_to_string(&seen).unwrap();
+            assert!(request.contains("protocol=https") && request.contains("host=github.com"), "asked for github.com over HTTPS");
         });
     }
 }
