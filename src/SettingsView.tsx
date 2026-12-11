@@ -9,6 +9,7 @@ import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
 import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
@@ -1095,49 +1096,75 @@ function GithubAccount() {
         </div>
       </form>
     </>}
-    {desktop && <SignedCommits signedIn={Boolean(account)} />}
+    {desktop && <SignedCommits login={account?.login ?? null} />}
     {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }
 
-/** `protection`: Still's own key file, checked without changing it: 'protected', 'needed: <reason>', or '' when signing doesn't use Still's key. */
-type Signing = { enabled: boolean; publicKey: string; github: string; protection: string }
-
-/** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. */
-function SignedCommits({ signedIn }: { signedIn: boolean }) {
+/** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. Each step is reported
+ *  separately (key on this computer, added to GitHub, confirmed by GitHub's own list); "ready" only
+ *  when GitHub confirms it. Only the public key is ever shown or copied. */
+function SignedCommits({ login }: { login: string | null }) {
   const [signing, setSigning] = useState<Signing | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState<'' | 'turning' | 'adding' | 'checking' | 'protecting'>('')
   const [error, setError] = useState('')
-  useEffect(() => { void invoke<Signing>('git_signing').then(setSigning).catch(() => setSigning(null)) }, [])
+  /** Feedback for the last local action (key made, copied, page opened); cleared by the next one. */
+  const [action, setAction] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  /** Runs one Rust command; returns its result, or null if it failed (then nothing is claimed). */
+  async function run(kind: typeof busy, work: () => Promise<Signing>): Promise<Signing | null> {
+    setBusy(kind); setError(''); setAction(null)
+    try { const result = await work(); setSigning(result); return result } catch (problem) { setError(String(problem)); return null } finally { setBusy('') }
+  }
+  // When Settings opens: what git uses now, then (if signing is on) what GitHub's list says.
+  useEffect(() => {
+    let live = true
+    void invoke<Signing>('git_signing').then(now => {
+      if (!live) return
+      setSigning(now)
+      if (now.enabled) void invoke<Signing>('git_signing_check', { login }).then(checked => { if (live) setSigning(checked) }).catch(() => {})
+    }).catch(() => { if (live) setSigning(null) })
+    return () => { live = false }
+  }, [login])
   async function turn(enable: boolean) {
-    setBusy(true); setError('')
-    try { setSigning(await invoke<Signing>('git_signing_set', { enable, title: 'Still' })) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
+    const wasOn = Boolean(signing?.enabled)
+    const result = await run('turning', () => invoke<Signing>('git_signing_set', { enable, title: 'Still', login }))
+    // Only when Rust reports signing really on with a public key (an error returns null).
+    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: git now signs new commits with it.' })
   }
-  // Only on request: restricts the key file to your account, then checks it. Nothing else changes.
-  async function protect() {
-    setBusy(true); setError('')
-    try { setSigning(await invoke<Signing>('git_signing_protect')) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
-  }
+  const view = describeSigning(signing, login)
   const protection = signing?.protection ?? ''
-  const outcome = signing?.github ?? ''
-  const manual = signing?.enabled && (outcome === 'no-token' || outcome === 'no-permission' || outcome.startsWith('failed'))
+  const stepMark = { done: '✓', failed: '✗', 'not-yet': '○', unknown: '?' } as const
+  const stepWord = { done: 'done', failed: 'not done', 'not-yet': 'not yet', unknown: 'not known' } as const
   return <>
-    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (signedIn ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (login ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
     <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
+    {action && <p className="help" role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
     {signing?.enabled && protection.startsWith('needed: ') && <div className="signing-key">
       <p className="help" role="alert">Other accounts on this computer may be able to read the signing key file ({protection.slice('needed: '.length)}). Still hasn't changed it.</p>
-      <div className="flex items-center gap-3 mt-1"><button className="text-btn" disabled={busy} onClick={() => { void protect() }}>Protect the key file</button></div>
+      <div className="flex items-center gap-3 mt-1"><button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('protecting', () => invoke<Signing>('git_signing_protect')) }}>Protect the key file</button></div>
     </div>}
-    {signing?.enabled && outcome === 'added' && <p className="help" role="status">Added to your GitHub account as a signing key. New commits show as Verified.</p>}
-    {signing?.enabled && outcome === 'already' && <p className="help" role="status">The key is already on your GitHub account. New commits show as Verified.</p>}
-    {manual && <div className="signing-key">
-      <p className="help">{outcome === 'no-permission' ? 'GitHub didn’t let Still add the key (the token needs “SSH signing keys: write”, or sign in through the browser again).' : outcome === 'no-token' ? 'Still isn’t signed in to GitHub, so add the key yourself.' : 'Couldn’t reach GitHub (' + outcome.replace('failed: ', '') + ').'}
-        {' '}On GitHub: Settings → SSH and GPG keys → New SSH key, with key type <b>Signing Key</b>, and paste:</p>
-      <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
-        <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).catch(() => {}) }}>Copy</button>
-        <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).catch(() => {}) }}>Open GitHub</button></div>
+    {view && <div className="signing-key" aria-live="polite">
+      <p className="help" role={view.ready ? 'status' : 'alert'}><b>{view.headline.text}</b></p>
+      <ul className="help">{view.steps.map(step => <li key={step.label}>{stepMark[step.state]} {step.label} ({stepWord[step.state]})</li>)}</ul>
+      {view.notes.map(note => <p key={note.text} className="help" role={note.tone === 'error' ? 'alert' : undefined}>{note.text}</p>)}
+      <div className="flex items-center gap-3 mt-1">
+        <button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('checking', async () => {
+          const checked = await invoke<Signing>('git_signing_check', { login })
+          // A check reports only GitHub's list; keep what the last attempt to add this same key said.
+          return { ...checked, github: checked.publicKey === signing?.publicKey ? signing?.github ?? '' : '' }
+        }) }}>Check again</button>
+        {view.offerRetry && <button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('adding', () => invoke<Signing>('git_signing_register', { title: 'Still', login })) }}>Try again</button>}
+        {view.offerKeyList && <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/keys' }).then(() => setAction({ tone: 'ok', text: 'Opened your SSH and GPG keys on GitHub in your browser. Signing keys are listed under “Signing keys”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/keys to see your keys.' })) }}>Open my keys on GitHub</button>}
+      </div>
+      {view.offerAdd && signing && <>
+        <p className="help">To add it yourself (if it isn’t already there): on GitHub, Settings → SSH and GPG keys → New SSH key, choose key type <b>Signing Key</b>, paste this public key, then come back and choose Check again.</p>
+        <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
+          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).then(() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })) }}>Copy</button>
+          <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).then(() => setAction({ tone: 'ok', text: 'Opened GitHub’s “Add new SSH key” page in your browser. Choose key type “Signing Key”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/ssh/new.' })) }}>Open GitHub</button></div>
+      </>}
     </div>}
     {error && <p className="help" role="alert">{error}</p>}
   </>

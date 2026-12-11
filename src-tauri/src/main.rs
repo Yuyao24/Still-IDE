@@ -240,6 +240,8 @@ fn main() {
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
+            git::git_signing_register,
+            git::git_signing_check,
             git::github_account_set,
             git::github_account_signed_in,
             git::github_account_clear,

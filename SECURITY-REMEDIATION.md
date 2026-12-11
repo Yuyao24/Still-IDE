@@ -2131,11 +2131,55 @@ items (accepted for now, each with a known fix):
 - Older than Step 9: a key typed into Settings reaches Rust as a plain `String` in `ai_key_set`
   (`src-tauri/src/ai.rs` 65; from Step 1).
 
+**Signing-key setup feedback** (follow-up on this branch, after a Windows manual test)
+
+On Windows, adding Still's signing key failed because the personal access token lacked "SSH signing
+keys: write"; the key was then added by hand, GitHub said it was "already in use", and Settings kept
+showing Copy and Open GitHub with no way to confirm whether the key was on the account. Changes:
+
+- **Rust (`src-tauri/src/git.rs`):** upload outcomes are told apart (`added`, `already-in-use`,
+  `auth-failed` for 401, `no-permission` for 403/404, `network`, `failed: GitHub answered N`), with no
+  raw error text. A new read-only check asks GitHub's public list of the account's signing keys
+  (`GET /users/{login}/ssh_signing_keys`, no token sent, so it works whatever the token may do) whether
+  this public key is there, comparing key type and data only (GitHub drops comments): `registered`,
+  `missing`, `unknown-account`, `rate-limited`, `no-account`, `network` or `failed: …`. Every attempt
+  to add the key ends with this check, because an error doesn't prove the key is missing and "already
+  in use" doesn't prove it is on this account. The login comes from the signed-in account; if the page
+  doesn't know it, from `GET /user` with the token; a name that isn't a valid GitHub user name is never
+  sent. New commands `git_signing_register` (adds the existing key again; never makes a new key) and
+  `git_signing_check` (checks only); `git_signing_set`, `git_signing_register` and `git_signing_check`
+  are limited to the main window. Found while reviewing this change: git lets `user.signingkey` name a
+  *private* key file, and Still read that file as "the public key", so its text could reach the page,
+  the upload and messages. Only a single public-key line is now accepted (from the matching `.pub`
+  file when the setting names a private key); anything else gives an empty key.
+- **Settings (`src/signingStatus.ts`, `src/SettingsView.tsx`):** three separate steps (key on this
+  computer, added to GitHub, confirmed on GitHub). "Signing is ready" only when GitHub's list confirms
+  the key; otherwise "Signing setup isn't finished". Each outcome has its own explanation and next step
+  (for a token without permission: the exact permission "SSH signing keys: Read and write", or "Sign in
+  through the browser", then Try again). After "already in use" Still doesn't ask for the key to be
+  added again; it checks the account and offers the key list on GitHub. Check again (also run when
+  Settings opens with signing on), Try again, Copy and Open GitHub each report what happened. Only the
+  public key is shown or copied.
+- **Tests:** Rust `git::signing_tests` (4 new, local stand-in server: each upload answer; the check's
+  answers, no token sent, invalid names never sent; the combined flows; a private key named by `user.signingkey` is never returned) and the updated upload test;
+  Node `npm run test:signing` (18 checks over `signingStatus.ts`, including invariants over all 162
+  combinations of upload result, check result and account: "ready" or "Confirmed" only when GitHub
+  lists the key, "accepted" only after a 2xx, never "add it again" after "already in use", never a
+  new key, never key material in a message); a desktop check of the signing section (10/10, throwaway
+  home, nobody contacted). Mutation checks: treating "accepted" or "already in use" as ready, or offering
+  Copy/Open after "already in use", make `test:signing` fail.
+- **Manual check (Windows, to do):** with signing on and signed in, open Settings → Projects: it should
+  say "Signing is ready" if the key is on the account (the reported case), or explain what is missing.
+  With a token lacking the permission, the message should name "SSH signing keys: Read and write" and
+  offer Try again; after adding the key by hand, Check again should report it as confirmed and stop
+  showing Copy and Open GitHub.
+
 **Unverified** (manual checks still needed; no CI run)
 
 - **Windows:** GitHub sign-in through Git Credential Manager (a signed-in account is read, no
   console window flashes); a hanging credential helper is stopped in about 10 s with no `git.exe`
-  left running; the signing-key upload with and without a signed-in account.
+  left running; the signing-key setup feedback above, with and without a signed-in account and
+  with a token lacking "SSH signing keys: write".
 - **GitHub:** device-flow sign-in (including a wrong Client ID); pasted-token sign-in; the
   pull-request view listing, showing files and commenting, signed in (private repository) and
   signed out (public repository, no credential sent).

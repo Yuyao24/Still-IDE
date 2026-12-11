@@ -703,8 +703,14 @@ pub async fn github_account_clear(webview: tauri::Webview) -> Result<()> {
 pub struct Signing {
     enabled: bool,
     public_key: String,
-    /// What happened on GitHub when signing was turned on: added, already, no-token, no-permission or failed.
+    /// What this call's attempt to add the key to GitHub did (see `upload_signing_key`): "added",
+    /// "already-in-use", "auth-failed", "no-permission", "no-token", "network" or "failed: …".
+    /// Empty when no attempt was made. Never by itself proof that the key is on the account.
     github: String,
+    /// What GitHub's own list of the account's signing keys says about this key (see
+    /// `signing_key_listed`): "registered", "missing", "unknown-account", "rate-limited",
+    /// "no-account", "network" or "failed: …". Empty when not checked.
+    verified: String,
     /// Still's own key file (Step 8), checked without changing anything: "protected", or
     /// "needed: <reason>". Empty when signing isn't set up with Still's key.
     protection: String,
@@ -752,18 +758,34 @@ fn ssh_keygen() -> std::ffi::OsString {
     "ssh-keygen".into()
 }
 
+/// The public key git signs with, from `user.signingkey`. Only a public key ("<type> <data> [comment]")
+/// is ever returned: git also lets that setting name a *private* key file, and private key text must
+/// never reach the page, GitHub or a message. For a private key, the matching ".pub" file is used if
+/// there is one; otherwise nothing.
 fn signing_key_text(key: &str) -> String {
     let key = key.trim();
-    if let Some(literal) = key.strip_prefix("key::") { return literal.trim().to_string() }
-    if key.starts_with("ssh-") { return key.to_string() }
+    if let Some(literal) = key.strip_prefix("key::") { return public_key_only(literal) }
+    if key_material(key).is_some() { return public_key_only(key) }
     let path = match key.strip_prefix("~/") { Some(rest) => home_dir().join(rest), None => std::path::PathBuf::from(key) };
-    std::fs::read_to_string(path).map(|text| text.trim().to_string()).unwrap_or_default()
+    let named = std::fs::read_to_string(&path).map(|text| public_key_only(&text)).unwrap_or_default();
+    if !named.is_empty() {
+        return named;
+    }
+    let mut public = path.into_os_string();
+    public.push(".pub");
+    std::fs::read_to_string(public).map(|text| public_key_only(&text)).unwrap_or_default()
+}
+
+/// `text` if it is exactly one public key line, else "" (a private key, or anything else).
+fn public_key_only(text: &str) -> String {
+    let text = text.trim();
+    if text.lines().count() == 1 && !text.contains("PRIVATE KEY") && key_material(text).is_some() { text.to_string() } else { String::new() }
 }
 
 fn signing_now() -> Signing {
     let key = global_value("user.signingkey");
     let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
-    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), protection: protection_now(&key) }
+    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), verified: String::new(), protection: protection_now(&key) }
 }
 
 /// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
@@ -1108,10 +1130,16 @@ fn github_token_within(command: Command, limit: std::time::Duration) -> Option<z
     credential_fill(command, limit).ok().flatten()
 }
 
+/// The agent for GitHub's API in the signing-key flow: 15-second limit, statuses returned as values.
+fn github_agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).build().into()
+}
+
 /// Adds the public key to the account as a signing key. `api` is GitHub's API address (a stand-in in tests).
+/// The result says only what GitHub answered to this request; it is never shown as proof that the key
+/// is on the account (see `signing_key_listed`). Raw error text is never returned.
 fn upload_signing_key(api: &str, token: &str, key: &str, title: &str) -> String {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).build().into();
-    let response = agent.post(&format!("{api}/user/ssh_signing_keys"))
+    let response = github_agent().post(&format!("{api}/user/ssh_signing_keys"))
         .header("Authorization", &format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -1120,16 +1148,109 @@ fn upload_signing_key(api: &str, token: &str, key: &str, title: &str) -> String 
     match response {
         Ok(mut response) => {
             let status = response.status().as_u16();
-            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = response.body_mut().with_config().limit(64 * 1024).read_to_string().unwrap_or_default();
             match status {
                 200..=299 => "added".into(),
-                422 if body.contains("already") => "already".into(),
-                401 | 403 | 404 => "no-permission".into(),
+                // GitHub says this for a key on this account, on another account, or used another way.
+                422 if body.contains("already") => "already-in-use".into(),
+                401 => "auth-failed".into(),
+                403 | 404 => "no-permission".into(),
                 _ => format!("failed: GitHub answered {status}"),
             }
         }
-        Err(error) => format!("failed: {error}"),
+        Err(_) => "network".into(),
     }
+}
+
+/// The key type and data of a public key, without its comment ("ssh-ed25519 AAAA… comment").
+fn key_material(key: &str) -> Option<(String, String)> {
+    let mut parts = key.split_whitespace();
+    let (kind, data) = (parts.next()?, parts.next()?);
+    let public_type = kind.starts_with("ssh-") || kind.starts_with("ecdsa-sha2-") || kind.starts_with("sk-ssh-") || kind.starts_with("sk-ecdsa-");
+    (public_type && data.starts_with("AAAA")).then(|| (kind.to_string(), data.to_string()))
+}
+
+/// A GitHub user name: letters, digits and single hyphens, at most 39 characters.
+fn valid_login(login: &str) -> bool {
+    !login.is_empty() && login.len() <= 39 && !login.starts_with('-') && login.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Whether GitHub lists `key` among `login`'s signing keys, from GitHub's public list
+/// (`GET /users/{login}/ssh_signing_keys`). No token is sent, so this works whatever the saved token
+/// may do. "registered" or "missing" only when GitHub answered with the list; otherwise why not.
+fn signing_key_listed(api: &str, login: &str, key: &str) -> String {
+    if !valid_login(login) {
+        return "no-account".into();
+    }
+    let Some(wanted) = key_material(key) else { return "failed: the public key couldn't be read".into() };
+    let response = github_agent().get(&format!("{api}/users/{login}/ssh_signing_keys?per_page=100"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "Still")
+        .call();
+    let mut response = match response {
+        Ok(response) => response,
+        Err(_) => return "network".into(),
+    };
+    let status = response.status().as_u16();
+    let rate_limited = response.headers().get("x-ratelimit-remaining").and_then(|value| value.to_str().ok()) == Some("0");
+    let body = response.body_mut().with_config().limit(1024 * 1024).read_to_string().unwrap_or_default();
+    match status {
+        200 => match serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+            Ok(list) => {
+                let found = list.iter().filter_map(|item| item.get("key").and_then(|value| value.as_str())).filter_map(key_material).any(|listed| listed == wanted);
+                if found { "registered".into() } else { "missing".into() }
+            }
+            Err(_) => "failed: GitHub's answer couldn't be read".into(),
+        },
+        404 => "unknown-account".into(),
+        429 => "rate-limited".into(),
+        403 if rate_limited => "rate-limited".into(),
+        _ => format!("failed: GitHub answered {status}"),
+    }
+}
+
+/// The signed-in account's GitHub user name, from `GET /user` with the token (only when the page
+/// didn't say which account is signed in).
+fn login_from_token(api: &str, token: &str) -> Option<String> {
+    let mut response = github_agent().get(&format!("{api}/user"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "Still")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let body = response.body_mut().with_config().limit(1024 * 1024).read_to_string().ok()?;
+    let login = serde_json::from_str::<serde_json::Value>(&body).ok()?.get("login")?.as_str()?.to_string();
+    valid_login(&login).then_some(login)
+}
+
+/// Checks `key` against the account's signing keys: the login the page knows, else the one the
+/// token belongs to, else "no-account".
+fn verify_signing_key(api: &str, login: Option<&str>, token: Option<&str>, key: &str) -> String {
+    let login = match login.filter(|login| valid_login(login)) {
+        Some(login) => login.to_string(),
+        None => match token.and_then(|token| login_from_token(api, token)) {
+            Some(login) => login,
+            None => return "no-account".into(),
+        },
+    };
+    signing_key_listed(api, &login, key)
+}
+
+/// Adds git's signing key to GitHub (when a token is available), then checks GitHub's list whatever
+/// the upload answered: an error doesn't prove the key is missing, and "already in use" doesn't prove
+/// it is on this account.
+fn register_and_verify(api: &str, key: &str, title: &str, login: Option<&str>, token: Option<zeroize::Zeroizing<String>>) -> (String, String) {
+    let github = match &token {
+        Some(token) => upload_signing_key(api, token, key, title),
+        None => "no-token".into(),
+    };
+    let verified = verify_signing_key(api, login, token.as_ref().map(|token| token.as_str()), key);
+    (github, verified)
 }
 
 /// Whether git signs commits, and with which public key.
@@ -1150,20 +1271,55 @@ pub async fn git_signing_protect() -> Result<Signing> {
     .map_err(err)?
 }
 
-/// Turns commit signing on (making Still's key, and adding it to the GitHub account git is signed in to) or off.
+/// Turns commit signing on (making Still's key if there isn't one, adding it to the GitHub account git
+/// is signed in to, and checking GitHub's list) or off. Only the main window may do this.
 #[tauri::command]
-pub async fn git_signing_set(enable: bool, title: String) -> Result<Signing> {
+pub async fn git_signing_set(webview: tauri::Webview, enable: bool, title: String, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         if !enable {
             check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().map_err(err)?)?;
             return Ok(signing_now());
         }
         let key = signing_enable()?;
-        let github = match github_token() {
-            Some(token) => upload_signing_key("https://api.github.com", &token, &key, &title),
-            None => "no-token".into(),
-        };
-        Ok(Signing { github, ..signing_now() })
+        let (github, verified) = register_and_verify("https://api.github.com", &key, &title, login.as_deref(), github_token());
+        Ok(Signing { github, verified, ..signing_now() })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Tries again to add the key git already signs with to GitHub, then checks GitHub's list. Never
+/// makes a new key. Only the main window may do this.
+#[tauri::command]
+pub async fn git_signing_register(webview: tauri::Webview, title: String, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = signing_now();
+        if !now.enabled || key_material(&now.public_key).is_none() {
+            return Err("Commit signing isn't on, so there is no key to add. Turn on “Sign my commits” first.".to_string());
+        }
+        let (github, verified) = register_and_verify("https://api.github.com", &now.public_key, &title, login.as_deref(), github_token());
+        Ok(Signing { github, verified, ..now })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Checks GitHub's list of the account's signing keys for the key git signs with. Changes nothing.
+/// Only the main window may do this.
+#[tauri::command]
+pub async fn git_signing_check(webview: tauri::Webview, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = signing_now();
+        if !now.enabled || key_material(&now.public_key).is_none() {
+            return Ok(now);
+        }
+        // The token is used only to learn the account name when the page doesn't know it.
+        let token = if login.as_deref().is_some_and(valid_login) { None } else { github_token() };
+        let verified = verify_signing_key("https://api.github.com", login.as_deref(), token.as_ref().map(|token| token.as_str()), &now.public_key);
+        Ok(Signing { verified, ..now })
     })
     .await
     .map_err(err)?
@@ -1371,7 +1527,7 @@ mod signing_tests {
         assert!(!signing_now().enabled);
 
         // The upload: a stand-in for GitHub's API answers as it would.
-        for (status, body, expected) in [(201, "{}", "added"), (422, r#"{"message":"key is already in use"}"#, "already"), (403, "{}", "no-permission")] {
+        for (status, body, expected) in [(201, "{}", "added"), (422, r#"{"message":"key is already in use"}"#, "already-in-use"), (403, "{}", "no-permission")] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = std::thread::spawn(move || {
@@ -1688,5 +1844,170 @@ mod signing_tests {
         assert!(child.try_wait().unwrap().is_none(), "still running after release");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    // ---- Signing key on GitHub: what each answer means (stand-in server; no real GitHub) -----------
+
+    /// A local stand-in for GitHub's API: answers each connection with the next reply and records
+    /// each request's first line and headers. Returns its address and the recorded requests.
+    /// One stand-in reply: status, extra headers and body.
+    type Reply = (u16, Vec<(&'static str, String)>, String);
+
+    fn github_stand_in(replies: Vec<Reply>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut seen = Vec::new();
+            for (status, headers, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    if n == 0 { break }
+                    request.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break }
+                    }
+                }
+                let mut head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
+                for (name, value) in headers { head.push_str(&format!("{name}: {value}\r\n")) }
+                let _ = write!(stream, "{head}\r\n{body}");
+                seen.push(String::from_utf8_lossy(&request).to_string());
+            }
+            seen
+        });
+        (address, server)
+    }
+
+    fn closed_address() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial Still commit signing";
+
+    #[test]
+    fn each_upload_answer_has_its_own_outcome_and_no_raw_text() {
+        for (status, body, expected) in [
+            (201, "{}".to_string(), "added"),
+            (422, r#"{"message":"Validation Failed","errors":[{"message":"key is already in use"}]}"#.to_string(), "already-in-use"),
+            (422, r#"{"message":"Validation Failed","errors":[{"message":"key is invalid"}]}"#.to_string(), "failed: GitHub answered 422"),
+            (401, r#"{"message":"Bad credentials"}"#.to_string(), "auth-failed"),
+            (403, r#"{"message":"Resource not accessible by personal access token"}"#.to_string(), "no-permission"),
+            (404, r#"{"message":"Not Found"}"#.to_string(), "no-permission"),
+            (500, "oops".to_string(), "failed: GitHub answered 500"),
+        ] {
+            let (api, server) = github_stand_in(vec![(status, vec![], body)]);
+            assert_eq!(upload_signing_key(&api, "tok", KEY, "Still"), expected, "status {status}");
+            server.join().unwrap();
+        }
+        // No connection at all: "network", with none of the transport's own text.
+        assert_eq!(upload_signing_key(&closed_address(), "tok", KEY, "Still"), "network");
+    }
+
+    #[test]
+    fn github_s_list_decides_whether_the_key_is_registered() {
+        let listed = |keys: &[&str]| serde_json::to_string(&keys.iter().map(|key| serde_json::json!({ "id": 1, "key": key, "title": "x" })).collect::<Vec<_>>()).unwrap();
+        // The same key with another comment (GitHub drops comments) is the same key.
+        let (api, server) = github_stand_in(vec![(200, vec![], listed(&["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial", "ssh-ed25519 AAAAother"]))]);
+        assert_eq!(signing_key_listed(&api, "octo-cat", KEY), "registered");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /users/octo-cat/ssh_signing_keys"), "{}", requests[0]);
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"), "the check sends no token");
+        for (status, headers, body, expected) in [
+            (200, vec![], listed(&["ssh-ed25519 AAAAother"]), "missing"),
+            (200, vec![], "[]".to_string(), "missing"),
+            (404, vec![], r#"{"message":"Not Found"}"#.to_string(), "unknown-account"),
+            (403, vec![("x-ratelimit-remaining", "0".to_string())], "{}".to_string(), "rate-limited"),
+            (429, vec![], "{}".to_string(), "rate-limited"),
+            (403, vec![("x-ratelimit-remaining", "12".to_string())], "{}".to_string(), "failed: GitHub answered 403"),
+            (200, vec![], "not json".to_string(), "failed: GitHub's answer couldn't be read"),
+            (502, vec![], "".to_string(), "failed: GitHub answered 502"),
+        ] {
+            let (api, server) = github_stand_in(vec![(status, headers, body)]);
+            assert_eq!(signing_key_listed(&api, "octo", KEY), expected);
+            server.join().unwrap();
+        }
+        assert_eq!(signing_key_listed(&closed_address(), "octo", KEY), "network");
+        // A name that isn't a GitHub user name is never sent anywhere.
+        for login in ["", "-octo", "octo/../x", "octo cat", &"a".repeat(40)] {
+            assert_eq!(signing_key_listed(&closed_address(), login, KEY), "no-account", "{login:?}");
+        }
+    }
+
+    #[test]
+    fn registering_always_ends_with_a_check_of_github_s_list() {
+        // GitHub lists keys without their comment.
+        let list = |found: bool| if found { r#"[{"id":1,"key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial"}]"#.to_string() } else { "[]".to_string() };
+        let token = || Some(zeroize::Zeroizing::new("tok".to_string()));
+        // Added, and confirmed.
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("added".into(), "registered".into()));
+        server.join().unwrap();
+        // Added, but the check can't be made: the result says exactly that, not "registered".
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (429, vec![], "{}".into())]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("added".into(), "rate-limited".into()));
+        server.join().unwrap();
+        // "Already in use", and it is on this account.
+        let (api, server) = github_stand_in(vec![(422, vec![], r#"{"message":"key is already in use"}"#.into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("already-in-use".into(), "registered".into()));
+        server.join().unwrap();
+        // "Already in use", but not as a signing key on this account (another account, or another type).
+        let (api, server) = github_stand_in(vec![(422, vec![], r#"{"message":"key is already in use"}"#.into()), (200, vec![], list(false))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("already-in-use".into(), "missing".into()));
+        server.join().unwrap();
+        // The token can't add keys, but the key is already there (added by hand): the check says so.
+        let (api, server) = github_stand_in(vec![(403, vec![], "{}".into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("no-permission".into(), "registered".into()));
+        server.join().unwrap();
+        // Signed out (or the sign-in was cancelled): nothing is uploaded, and the public list is still checked.
+        let (api, server) = github_stand_in(vec![(200, vec![], list(false))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), None), ("no-token".into(), "missing".into()));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "no upload without a token");
+        // Signed out and no account name known: nothing is sent at all.
+        assert_eq!(register_and_verify(&closed_address(), KEY, "Still", None, None), ("no-token".into(), "no-account".into()));
+        // A rejected token, with the account name unknown: the name can't be learned, so no check.
+        let (api, server) = github_stand_in(vec![(401, vec![], "{}".into()), (401, vec![], "{}".into())]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", None, token()), ("auth-failed".into(), "no-account".into()));
+        server.join().unwrap();
+        // The account name learned from the token when the page doesn't know it.
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (200, vec![], r#"{"login":"octo"}"#.into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", None, token()), ("added".into(), "registered".into()));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /user ") && requests[2].starts_with("GET /users/octo/ssh_signing_keys"));
+    }
+
+    /// git lets `user.signingkey` name a private key file. Still must never read that as "the public
+    /// key" (it would reach the page, GitHub and messages): only a public key line is returned, from
+    /// the matching ".pub" file when there is one. The private key text here is a fake.
+    #[test]
+    fn a_private_key_named_by_git_is_never_returned_as_the_public_key() {
+        with_home("private signing key", |home| {
+            let ssh = home.join(".ssh");
+            std::fs::create_dir_all(&ssh).unwrap();
+            let private = ssh.join("my_signing");
+            std::fs::write(&private, "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAStillFakePrivateKeyMaterialForATest\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
+            for (name, value) in [("gpg.format", "ssh"), ("commit.gpgsign", "true"), ("user.signingkey", &private.to_string_lossy().replace('\\', "/"))] {
+                check(global_git().args(["config", "--global", name, value]).output().unwrap()).unwrap();
+            }
+            let now = signing_now();
+            assert!(now.enabled);
+            assert_eq!(now.public_key, "", "no .pub next to it: nothing, never the private key");
+            let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial me@example";
+            std::fs::write(ssh.join("my_signing.pub"), format!("{public}\n")).unwrap();
+            assert_eq!(signing_now().public_key, public, "the matching .pub file is used");
+            // A literal setting that isn't a public key is refused too.
+            check(global_git().args(["config", "--global", "user.signingkey", "key::-----BEGIN OPENSSH PRIVATE KEY----- AAAA"]).output().unwrap()).unwrap();
+            assert_eq!(signing_now().public_key, "");
+            check(global_git().args(["config", "--global", "user.signingkey", &format!("key::{public}")]).output().unwrap()).unwrap();
+            assert_eq!(signing_now().public_key, public);
+        });
     }
 }
