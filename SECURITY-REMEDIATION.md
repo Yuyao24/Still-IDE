@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (with the audit fixes); tested locally on Linux, Windows code compiled only, CI not run; ships as its own release | see Step 9 | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (tip `072e1ee`, local; GitHub has `692c78a`); tested locally on Linux and by hand on Windows (full Rust suite, build, desktop launch, DeepSeek chat); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `072e1ee` | |
 
 ---
 
@@ -1821,6 +1821,12 @@ evidence)
   them out of the page, not out of the user's account.
 - **Hosts only, not paths,** for the model providers (the roadmap's rule); only `github-api` is limited
   to operations.
+- **GitHub sign-in scope:** the device flow asks for `repo` (read and write access to all of the
+  account's repositories), which the pull-request view, pushes and the signing-key upload need. Not
+  changed in Step 9; a product-permissions question for later.
+- **Test entries:** a Windows Credential Manager test process that is killed outright (not one that
+  fails) leaves its uniquely named `dev.still.editor.test.…` entry behind. There is no wildcard
+  clean-up, because it could delete another run's live entry.
 - **The Step 5 desktop sim** (`simstep5`) now fails three of its checks by design: it confirmed saved
   keys with `ai_key_get`, which no longer exists, and mocked the page-side GitHub sign-in, which now
   runs in Rust. Its Step 5 property still held in that run (the fields were cleared). Because Rust
@@ -2020,13 +2026,111 @@ evidence)
   `test:provider-fetch` 63/63. Desktop check `simstep9` 13/13 (throwaway home, system git
   settings off).
 
-**Unverified**
+**Later commits** (after `692c78a`; all on the same branch, local only)
 
-- **Windows:** the `ai_http` tests (redirects and cancellation on loopback included) haven't run on
-  Windows; CI hasn't run.
+| Commit | What changed |
+|---|---|
+| `4783375` | Windows credential reader: Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; git started suspended, put in the job, then resumed; `TerminateJobObject` on timeout; kill limit cleared on normal completion; bounded `taskkill` fallback; every cleanup wait limited to 2 s (details above, "Windows Job Object"). |
+| `0a14001` | Test only: the main-window source check normalised line endings, so it works on a Windows (CRLF) checkout. Every command is still checked. |
+| `de5fd11` | Provider error text redaction (`safeDetail()` in `src/ai.ts`). A rejected key (401/403) shows only Still's own message; DeepSeek's 401 text had shown the end of the key. Other provider texts (compatible errors, streamed errors, GitHub Models, Claude 400/API errors, pull requests) are filtered: masked fragments, key and token formats, `Bearer` values, values after credential words, addresses, emails, UUIDs and long opaque strings are hidden; 200-character cap. |
+| `ee7d853` | `safeDetail()` cuts input to 2 KB (`MAX_DETAIL_INPUT`) before any pattern runs, and patterns are anchored so they can't scan from every position (200,000 letters had taken 67 s; 1 MB now takes about 2 ms). Also hides values after "ending in", after an ellipsis, and quoted after "key". GitHub device-flow errors map known codes to fixed messages; GitHub's `error_description` and unknown codes are never shown. |
+| `58f7c92` | Provider error bodies (any status outside 200–299) are read only up to 32 KiB (`MAX_ERROR_BODY`): counted as chunks arrive (Content-Length never trusted); past the limit the request is cancelled in Rust and the body fails with a fixed error, so no cut-off JSON is parsed. Covers `compatError`, `githubError`, the pull-request view and the Anthropic SDK's own error read. A shared `readErrorBody()` enforces the same limit on any `Response`. Successful responses are not limited. |
+| `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. |
+
+**Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
+
+- **Credential Manager tests, before `072e1ee`:** 20 sequential runs of
+  `cargo test credential_manager_tests` passed 17 times; `deleting_twice_is_fine` failed with
+  "nothing should be left" (`src/ai.rs:203` at the time), while passing when run alone. In one full run the suite
+  reported 372 passed, 1 failed, 2 ignored.
+- **Cause: suspected, not established.** Every test used one fixed Credential Manager entry per
+  provider (e.g. `openai-api-key.dev.still.editor.test`), and Credential Manager is shared by all
+  processes of the Windows user, so two test processes running at once could interleave. Nothing in
+  one process was found to collide (each test uses its own provider; `db.rs` uses other names;
+  nothing re-runs this test inside the suite; the store isn't swapped on Windows). The failure was
+  never reproduced in a controlled way, so this explanation is not proven, and the unique names are
+  test isolation, not a confirmed fix for every earlier failure.
+- **After `072e1ee`:** `cargo test credential_manager_tests -- --test-threads=1`: 7 passed, 0
+  failed. 20 sequential runs: 20/20 passed.
+- **Full Rust suite at the branch tip:** `cargo test`: 374 passed, 0 failed, 2 ignored. (Linux
+  runs 410: several tests are compiled only on one platform.)
+- **Clippy:** `cargo clippy --all-targets` completed with 16 warnings, all in code Step 9 didn't
+  change (`container.rs`, `db.rs`, `docs.rs`, `history.rs`, `jdebug.rs`, `tools.rs`, `git.rs`
+  line 603, `process.rs`, `projects.rs`, `ssh.rs`, `terminal.rs`); none in `ai.rs`, `ai_http.rs`
+  or `ai_http_tests.rs`. Not changed here.
+- **Node:** `npm.cmd run test:provider-fetch`: 100/100.
+- **Production build:** `npm.cmd run build`: `tsc --noEmit` passed; Vite built 3,574 modules in
+  16.75 s.
+- **Desktop (`npm.cmd run tauri dev`):** at first Vite failed with `EBUSY: resource busy or locked`
+  while watching a build output inside `src-tauri\target\debug\build\still-ide\…\out\still_ide.exe`.
+  Excluding `src-tauri` from Vite's file watcher fixed it (below); Vite then started, Tauri
+  compiled and the app opened normally.
+- **Real provider:** DeepSeek chat returned a reply, streaming worked, and Stop interrupted the
+  reply.
+
+**Development change not yet committed: Vite watcher**
+
+On the Windows checkout, `vite.config.ts` was changed locally (not committed, so not in this branch)
+to stop Vite watching Rust build output:
+
+```ts
+server: {
+  port: 1420,
+  strictPort: true,
+  watch: {
+    ignored: ['**/src-tauri/**'],
+  },
+},
+```
+
+It affects only the development server, not the app or its security. Recommended: commit it on its
+own (it is what made the Windows desktop run possible). The frontend never imports from
+`src-tauri`, so the exclusion hides nothing Vite needs.
+
+**Local results at `072e1ee`** (Linux container, rerun for the final audit; not CI evidence)
+
+- TypeScript check passes; `test:sensitive` 79/79, `test:agent` 35/35, `test:run-env` 39/39,
+  `test:provider-fetch` 100/100.
+- `cargo test` (throwaway `HOME`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`): 410
+  passed, 0 failed, 2 ignored; `cargo test -- ai_http signing_tests`: 55/55.
+- Earlier, at `58f7c92`: desktop check `simstep9` 13/13 (not rerun at `072e1ee`, which changed
+  only Windows test code).
+
+**Final audit at `072e1ee`**
+
+No Critical, High or Medium findings. Checked against the code: provider requests go through Rust
+while SDKs and parsing stay in JavaScript; the seven approved hosts; HTTPS only, no IP address,
+`localhost`, user name or non-standard port; GET and POST only; listed headers with printable ASCII
+values of at most 512 bytes; redirects re-checked per hop, at most 3, key added per allowed hop and
+never sent to a refused destination; connect 15 s, headers 60 s, idle 120 s, overall 15 min;
+cancellation at every stage; error bodies limited to 32 KiB; keys added in Rust, never returned
+to the page, not logged (no logging plugin; `Debug` types hold no secrets; errors are fixed
+sentences); GitHub account (git credential helper) and GitHub Models key (Settings → AI) separate,
+with no fallback; Windows Job Object clean-up; `Zeroizing` on the main secret paths. Open Low
+items (accepted for now, each with a known fix):
+
+- A request removed by the sweep after its deadline, with no read in progress, is reported to the
+  page as cancelled rather than timed out (`src-tauri/src/ai_http.rs` 612–614 and 702–704).
+- The device-flow limit is checked, unlocked while GitHub is asked, then checked again, so
+  simultaneous sign-ins can each contact GitHub, though at most 4 are kept (`ai_http.rs` 937–947).
+- Some secret copies aren't wiped: `read_json`'s growing buffer (895), the form body with the
+  device code (878), and the `access_token` inside the parsed JSON (1014).
+- On Windows, clearing the job's kill limit before closing ignores failure; if it failed, helper
+  processes left after a successful read would be ended (`src-tauri/src/git.rs` 1046).
+- The chunk that crosses the 32 KiB error-body limit has already arrived from Rust before it is
+  discarded; Rust hands over chunks as the network delivers them (`src/ai.ts` 177).
+- Older than Step 9: a key typed into Settings reaches Rust as a plain `String` in `ai_key_set`
+  (`src-tauri/src/ai.rs` 65; from Step 1).
+
+**Unverified** (manual checks still needed; no CI run)
+
+- **Windows:** GitHub sign-in through Git Credential Manager (a signed-in account is read, no
+  console window flashes); a hanging credential helper is stopped in about 10 s with no `git.exe`
+  left running; the signing-key upload with and without a signed-in account.
+- **GitHub:** device-flow sign-in (including a wrong Client ID); pasted-token sign-in; the
+  pull-request view listing, showing files and commenting, signed in (private repository) and
+  signed out (public repository, no credential sent).
+- **Providers other than DeepSeek:** GitHub Models requests; model lists; inline suggestions; a
+  wrong key shows Still's own "rejected the key" message.
 - **macOS:** no build or test has run.
-- **Real providers:** no request to a real provider has been made from this branch (no keys, and the
-  sandbox blocks those hosts). A manual check with a real key is needed: a reply streams, stopping
-  works, model lists load, a wrong key gives the usual message, GitHub sign-in (device flow and pasted
-  token) works, and the pull-request view lists, shows and comments, both signed in (private
-  repository) and signed out (public repository, no credential sent).
+- **CI:** no run for any Step 9 commit.
