@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (tip `072e1ee`, local; GitHub has `692c78a`); tested locally on Linux and by hand on Windows (full Rust suite, build, desktop launch, DeepSeek chat); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `072e1ee` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (latest implementation commit `072e1ee`, covered by the final audit; documentation-only commit `a0e428b` after it; both local. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message; CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `072e1ee` | |
 
 ---
 
@@ -2026,7 +2026,9 @@ evidence)
   `test:provider-fetch` 63/63. Desktop check `simstep9` 13/13 (throwaway home, system git
   settings off).
 
-**Later commits** (after `692c78a`; all on the same branch, local only)
+**Later commits** (after `692c78a`; all on the same branch, local only. `692c78a` was the last commit
+on GitHub's copy of this branch when the final audit checked; that is the last known remote state,
+not necessarily the current one)
 
 | Commit | What changed |
 |---|---|
@@ -2035,7 +2037,8 @@ evidence)
 | `de5fd11` | Provider error text redaction (`safeDetail()` in `src/ai.ts`). A rejected key (401/403) shows only Still's own message; DeepSeek's 401 text had shown the end of the key. Other provider texts (compatible errors, streamed errors, GitHub Models, Claude 400/API errors, pull requests) are filtered: masked fragments, key and token formats, `Bearer` values, values after credential words, addresses, emails, UUIDs and long opaque strings are hidden; 200-character cap. |
 | `ee7d853` | `safeDetail()` cuts input to 2 KB (`MAX_DETAIL_INPUT`) before any pattern runs, and patterns are anchored so they can't scan from every position (200,000 letters had taken 67 s; 1 MB now takes about 2 ms). Also hides values after "ending in", after an ellipsis, and quoted after "key". GitHub device-flow errors map known codes to fixed messages; GitHub's `error_description` and unknown codes are never shown. |
 | `58f7c92` | Provider error bodies (any status outside 200–299) are read only up to 32 KiB (`MAX_ERROR_BODY`): counted as chunks arrive (Content-Length never trusted); past the limit the request is cancelled in Rust and the body fails with a fixed error, so no cut-off JSON is parsed. Covers `compatError`, `githubError`, the pull-request view and the Anthropic SDK's own error read. A shared `readErrorBody()` enforces the same limit on any `Response`. Successful responses are not limited. |
-| `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. |
+| `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. The latest implementation commit; the final audit covers the branch up to here. |
+| `a0e428b` | Documentation only (this record): the history, results and audit below. No application code, tests or configuration. |
 
 **Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
 
@@ -2065,6 +2068,9 @@ evidence)
   while watching a build output inside `src-tauri\target\debug\build\still-ide\…\out\still_ide.exe`.
   Excluding `src-tauri` from Vite's file watcher fixed it (below); Vite then started, Tauri
   compiled and the app opened normally.
+- **Real provider, invalid key:** with an invalid DeepSeek key, Still showed its own rejection
+  message and no part of the key. (The message the code gives for this case is "DeepSeek rejected
+  the key. Check it in Settings → AI."; the exact wording seen was not reported.)
 - **Real provider:** DeepSeek chat returned a reply, streaming worked, and Stop interrupted the
   reply.
 
@@ -2097,6 +2103,9 @@ own (it is what made the Windows desktop run possible). The frontend never impor
   only Windows test code).
 
 **Final audit at `072e1ee`**
+
+`072e1ee` is the latest implementation commit the audit covers. `a0e428b` came after it and changes
+only this document, so the audit's findings apply to it unchanged.
 
 No Critical, High or Medium findings. Checked against the code: provider requests go through Rust
 while SDKs and parsing stay in JavaScript; the seven approved hosts; HTTPS only, no IP address,
