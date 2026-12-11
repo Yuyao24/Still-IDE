@@ -155,21 +155,39 @@ mod credential_manager_tests {
 
     const TEST_SERVICE: &str = "dev.still.editor.test";
 
+    /// A service name used by one test entry only: unique to this process and this entry.
+    ///
+    /// Credential Manager is shared by every process of the Windows user, and entries are named
+    /// "<user>.<service>". With one fixed service, two test runs at once (a second terminal, an IDE's
+    /// test runner, another worktree) shared "openai-api-key.dev.still.editor.test": one run's
+    /// cleanup or save landed between the other's deletes and its final read ("nothing should be
+    /// left"). The provider part still goes through `entry_in`, as in the app.
+    fn unique_service() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        format!("{TEST_SERVICE}.{}.{n}.{nanos:x}", std::process::id())
+    }
+
     /// The test's own entry, deleted when the test ends, whether it passed or failed.
-    struct Disposable(keyring::Entry);
+    struct Disposable {
+        entry: keyring::Entry,
+        service: String,
+    }
 
     impl Disposable {
         fn new(provider: &str) -> Self {
-            let entry = entry_in(TEST_SERVICE, provider).expect("make the test entry");
-            // Anything left by an earlier run that crashed is cleared first.
+            let service = unique_service();
+            let entry = entry_in(&service, provider).expect("make the test entry");
+            // A name nobody else uses can't hold anything yet; cleared anyway, to be sure.
             let _ = entry.delete_credential();
-            Disposable(entry)
+            Disposable { entry, service }
         }
     }
 
     impl Drop for Disposable {
         fn drop(&mut self) {
-            let _ = self.0.delete_credential();
+            let _ = self.entry.delete_credential();
         }
     }
 
@@ -181,26 +199,26 @@ mod credential_manager_tests {
     #[test]
     fn save_read_update_delete() {
         let test = Disposable::new("anthropic");
-        assert!(!key_status(&test.0).expect("status before saving"), "the test entry should start empty");
+        assert!(!key_status(&test.entry).expect("status before saving"), "the test entry should start empty");
         let first = marker("first");
-        key_set(&test.0, Some(first.clone())).expect("save");
-        assert!(key_status(&test.0).expect("status after saving"), "a saved key should report as saved");
-        assert!(key_get(&test.0).expect("read").as_deref() == Some(first.as_str()), "the saved value didn't read back unchanged");
+        key_set(&test.entry, Some(first.clone())).expect("save");
+        assert!(key_status(&test.entry).expect("status after saving"), "a saved key should report as saved");
+        assert!(key_get(&test.entry).expect("read").as_deref() == Some(first.as_str()), "the saved value didn't read back unchanged");
         let second = marker("second");
-        key_set(&test.0, Some(second.clone())).expect("update");
-        assert!(key_get(&test.0).expect("read after update").as_deref() == Some(second.as_str()), "the update didn't replace the first value");
-        key_set(&test.0, None).expect("delete");
-        assert!(key_get(&test.0).expect("read after delete").is_none(), "the entry is still there after deleting it");
-        assert!(!key_status(&test.0).expect("status after delete"), "a deleted key should report as not saved");
+        key_set(&test.entry, Some(second.clone())).expect("update");
+        assert!(key_get(&test.entry).expect("read after update").as_deref() == Some(second.as_str()), "the update didn't replace the first value");
+        key_set(&test.entry, None).expect("delete");
+        assert!(key_get(&test.entry).expect("read after delete").is_none(), "the entry is still there after deleting it");
+        assert!(!key_status(&test.entry).expect("status after delete"), "a deleted key should report as not saved");
     }
 
     #[test]
     fn deleting_twice_is_fine() {
         let test = Disposable::new("openai");
-        key_set(&test.0, Some(marker("delete"))).expect("save");
-        key_set(&test.0, None).expect("first delete");
-        key_set(&test.0, None).expect("deleting a key that's already gone counts as done");
-        assert!(key_get(&test.0).expect("read").is_none(), "nothing should be left");
+        key_set(&test.entry, Some(marker("delete"))).expect("save");
+        key_set(&test.entry, None).expect("first delete");
+        key_set(&test.entry, None).expect("deleting a key that's already gone counts as done");
+        assert!(key_get(&test.entry).expect("read").is_none(), "nothing should be left");
     }
 
     /// Windows keeps at most 2,560 bytes (CRED_MAX_CREDENTIAL_BLOB_SIZE) and keyring stores text
@@ -209,10 +227,10 @@ mod credential_manager_tests {
     fn longest_key_is_1280_utf16_units() {
         let test = Disposable::new("gemini");
         let longest = "a".repeat(1280);
-        key_set(&test.0, Some(longest.clone())).expect("1,280 units should fit");
-        assert!(key_get(&test.0).expect("read").as_deref() == Some(longest.as_str()), "the longest value didn't read back unchanged");
-        assert!(key_set(&test.0, Some("a".repeat(1281))).is_err(), "1,281 units should be refused");
-        assert!(key_get(&test.0).expect("read after refusal").as_deref() == Some(longest.as_str()), "a refused value must leave the saved one alone");
+        key_set(&test.entry, Some(longest.clone())).expect("1,280 units should fit");
+        assert!(key_get(&test.entry).expect("read").as_deref() == Some(longest.as_str()), "the longest value didn't read back unchanged");
+        assert!(key_set(&test.entry, Some("a".repeat(1281))).is_err(), "1,281 units should be refused");
+        assert!(key_get(&test.entry).expect("read after refusal").as_deref() == Some(longest.as_str()), "a refused value must leave the saved one alone");
     }
 
     /// Characters outside the Basic Multilingual Plane are two UTF-16 units each.
@@ -221,9 +239,33 @@ mod credential_manager_tests {
         let test = Disposable::new("deepseek");
         let fits = "\u{1F600}".repeat(640);
         assert_eq!(fits.encode_utf16().count(), 1280);
-        key_set(&test.0, Some(fits.clone())).expect("640 emoji (1,280 units) should fit");
-        assert!(key_get(&test.0).expect("read").as_deref() == Some(fits.as_str()), "the emoji value didn't read back unchanged");
-        assert!(key_set(&test.0, Some("\u{1F600}".repeat(641))).is_err(), "641 emoji (1,282 units) should be refused");
+        key_set(&test.entry, Some(fits.clone())).expect("640 emoji (1,280 units) should fit");
+        assert!(key_get(&test.entry).expect("read").as_deref() == Some(fits.as_str()), "the emoji value didn't read back unchanged");
+        assert!(key_set(&test.entry, Some("\u{1F600}".repeat(641))).is_err(), "641 emoji (1,282 units) should be refused");
+    }
+
+    /// The cause of the old flaky failure, made deterministic: another run's entry for the same
+    /// provider (another process, or another test) is a different Credential Manager entry, so its
+    /// saves and deletes never reach this one. With the old fixed name both were
+    /// "openai-api-key.dev.still.editor.test" and this test failed.
+    #[test]
+    fn another_runs_entry_for_the_same_provider_is_separate() {
+        let ours = Disposable::new("openai");
+        let theirs = Disposable::new("openai");
+        assert_ne!(ours.service, theirs.service, "each test entry has its own service name");
+        assert!(ours.service.starts_with(TEST_SERVICE) && ours.service.contains(&std::process::id().to_string()));
+        let kept = marker("ours");
+        key_set(&ours.entry, Some(kept.clone())).expect("save ours");
+        // The other run saves, deletes twice and saves again, as deleting_twice_is_fine and Disposable do.
+        key_set(&theirs.entry, Some(marker("theirs"))).expect("save theirs");
+        key_set(&theirs.entry, None).expect("delete theirs");
+        key_set(&theirs.entry, None).expect("delete theirs again");
+        assert!(key_get(&ours.entry).expect("read ours").as_deref() == Some(kept.as_str()), "the other entry's deletes reached ours");
+        key_set(&theirs.entry, Some(marker("theirs-again"))).expect("save theirs again");
+        key_set(&ours.entry, None).expect("delete ours");
+        key_set(&ours.entry, None).expect("delete ours again");
+        assert!(key_get(&ours.entry).expect("read ours after deleting").is_none(), "the other entry's save reached ours");
+        assert!(key_get(&theirs.entry).expect("read theirs").is_some(), "ours deleted theirs");
     }
 
     /// Reports how Windows persists the test entry (read-only: nothing about the entry is changed).
@@ -233,9 +275,9 @@ mod credential_manager_tests {
             CredFree, CredReadW, CREDENTIALW, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC,
         };
         let test = Disposable::new("kimi");
-        key_set(&test.0, Some(marker("persist"))).expect("save");
+        key_set(&test.entry, Some(marker("persist"))).expect("save");
         // keyring names Windows entries "<user>.<service>".
-        let target: Vec<u16> = format!("kimi-api-key.{TEST_SERVICE}").encode_utf16().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = format!("kimi-api-key.{}", test.service).encode_utf16().chain(std::iter::once(0)).collect();
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
         let read = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) };
         assert!(read != 0 && !found.is_null(), "the test entry wasn't found under the expected name");
