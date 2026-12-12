@@ -2367,6 +2367,18 @@ found in a read-only review of draft PR #1 by the same assistant, so not an inde
   `npm.cmd run test:signing` 18/18; TypeScript check and production build passed.
 - **Not run:** CI and macOS.
 
+**CI workflow additions** (`.github/workflows/build.yml`, commits `4636f97` and `09799a7`; **not yet
+run**: no CI run has used them, so they are not evidence of anything yet)
+
+- **Linux:** a "Signing status checks" step runs `npm run test:signing`, after the other Node checks.
+- **macOS:** a "Rust tests (macOS)" step runs the full Rust suite as
+  `cargo test --locked -- --skip run_env`, after the existing macOS steps. The `run_env` tests are
+  skipped there because they already run against the temporary keychain in "Run environment
+  credential tests". Before this, macOS ran only those and the `safe_fs`, `remote` and `quarantine`
+  tests.
+- Publishing, signing, tagging and the update manifest are unchanged; both steps run before the
+  publish step, which still runs only on `main`.
+
 **Unverified** (manual checks still needed; no CI run)
 
 - **Windows:** the signed-in account read through Git Credential Manager for pull requests
