@@ -213,6 +213,13 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked -- safe_fs remote quarantine --nocapture --test-threads=1
 
+      # macOS: the full Rust suite (Steps 7–9 have macOS paths the steps above don't cover). The
+      # run-environment tests ran above against the temporary keychain, so they're skipped here.
+      - name: Rust tests (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: cargo test --locked -- --skip run_env
+
       # Windows and Linux: the local history, backup and quarantine tests again with their output shown,
       # so a SKIPPED or NOTE line (running as root, no file-link permission) is in the log.
       - name: Protected-copy tests, with skip notes (Windows, Linux)
