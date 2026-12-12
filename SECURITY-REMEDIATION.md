@@ -15,8 +15,10 @@ and what is still assumed, unverified or limited. It is updated with every step.
 Steps 1–5 are on the branch `security/step1-windows-credential-tests`. Step 6 is on
 `security/step6-run-env` (one commit on top of it), Step 7 on `security/step7-ssh-token` (on top of
 Step 6), Step 8 on `security/step8-signing-key-permissions` (on top of Step 7) and Step 9 on
-`security/step9-provider-requests` (on top of Step 8). Nothing has been merged into `main`, released, tagged or added to the
-updater manifest.
+`security/step9-provider-requests` (on top of Step 8). Step 9 was then merged into
+`security/step8-signing-key-permissions` through PR #1 (merge commit `5950d8b`), so that branch now
+holds Steps 1–9. Nothing has been merged into `main`, released, tagged or added to the updater
+manifest.
 
 | Step | Topic | Status | Commit | CI |
 |---|---|---|---|---|
@@ -29,8 +31,8 @@ updater manifest.
 | 5 | Key cache invalidation, secret-field clearing | Done (CI regression run #32 passes on all three platforms; Step 5's own tests are local only) | `695155d` | [run #32](https://github.com/Yuyao24/Still-IDE/actions/runs/46934724816) |
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
-| 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation) and the latest implementation commit, the cancellation-race fix committed after `3fd2f50`; pushed to GitHub (the final audit had seen the branch at `692c78a`); final Windows verification run at `157db04`; not merged; Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`, and the final verification run at `157db04`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … the cancellation-race fix after `3fd2f50` | |
+| 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests since run by hand in the developer's full Windows suite on the Step 9 branch (see Step 8), CI not run | `62eac44`, fix `0ed63a3` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation) and the latest implementation commit, the cancellation-race fix committed after `3fd2f50`; pushed to GitHub (the final audit had seen the branch at `692c78a`); final Windows verification run at `157db04`; merged into `security/step8-signing-key-permissions` through PR #1 (merge commit `5950d8b`), not into `main`; Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`, and the final verification run at `157db04`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … the cancellation-race fix after `3fd2f50` | |
 
 ---
 
@@ -1235,9 +1237,14 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
 
 **What could only be compiled, or wasn't run**
 
-- **Windows:** `cargo check --target x86_64-pc-windows-gnu --all-targets` and `--tests` compile. No
-  Windows test ran (including the Credential Manager oversize test): no Windows runner was available
-  without pushing, and pushing wasn't allowed. **Unverified.**
+- **Windows:** at the time of this step, `cargo check --target x86_64-pc-windows-gnu --all-targets`
+  and `--tests` compiled, and no Windows test ran (including the Credential Manager oversize test):
+  no Windows runner was available without pushing, and pushing wasn't allowed. Since then (on the
+  Step 9 branch) Step 6's Windows tests, including
+  `windows_oversize_values_are_refused_by_the_credential_manager`, have run as part of the
+  developer's full Windows `cargo test` runs (run by hand and reported; not CI): 380 passed at
+  `157db04`, 381 with the cancellation-race fix, 0 failed, with only the 2 helper tests (not these)
+  ignored. **No Windows CI run.**
 - **macOS:** not compiled here (the `objc2-exception-helper` build script needs Apple's toolchain).
   Nothing ran. **Unverified.**
 - **Secret Service prompts on a real desktop:** keyring connects with no prompt timeout. Where a
@@ -1654,8 +1661,11 @@ evidence)
 
 **Unverified**
 
-- **Windows automated tests:** the Windows-only tests in `key_protect` and the Windows paths of the
-  shared tests are compiled only; they haven't run in CI or anywhere else. The manual results above
+- **Windows automated tests:** at the time of this step they were compiled only. Since then (on
+  the Step 9 branch) the Windows-only tests in `key_protect` and the Windows paths of the shared
+  tests have run as part of the developer's full Windows `cargo test` runs (run by hand and
+  reported; not CI): 380 passed at `157db04`, 381 with the cancellation-race fix, 0 failed, with
+  only the 2 helper tests (not these) ignored. They haven't run in CI. The manual results above
   cover one PC and one account; which account type it is (local or Microsoft) wasn't recorded.
 - **macOS:** no build or test has run.
 - **Account types:** domain accounts and accounts with non-ASCII names are not tested, nor any

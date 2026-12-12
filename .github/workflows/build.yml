@@ -87,6 +87,12 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:provider-fetch
 
+      # Signing-key status in Settings (Step 9): "ready" only when GitHub lists the key, no "add it
+      # again" after "already in use", never key material in a message.
+      - name: Signing status checks
+        if: runner.os == 'Linux'
+        run: npm run test:signing
+
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       - name: Stamp the version
         shell: bash
