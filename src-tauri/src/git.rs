@@ -654,8 +654,17 @@ fn credential(action: &str, input: &str) -> Result<()> {
 
 /// Signs git in to a GitHub account: commits are made with this name and email, and pushes to
 /// github.com use the token, which git's own credential helper keeps (the system's credential store).
+/// Only the main window may do this (Step 9).
 #[tauri::command]
-pub async fn github_account_set(login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+    // Wiped when dropped, whether or not the window may do this.
+    let token = token.map(zeroize::Zeroizing::new);
+    crate::ai_http::main_window_only(&webview)?;
+    github_account_store(login, name, email, token).await
+}
+
+/// What `github_account_set` does, for Rust callers (the GitHub sign-in in ai_http.rs).
+pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
         check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
@@ -668,7 +677,8 @@ pub async fn github_account_set(login: String, name: String, email: String, toke
                 check(global_git().args(["config", "--global", "credential.helper", helper]).output().map_err(err)?)?;
             }
             credential("reject", "protocol=https\nhost=github.com\n\n").ok();
-            credential("approve", &format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()))?;
+            let input = zeroize::Zeroizing::new(format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()));
+            credential("approve", &input)?;
         }
         Ok(())
     })
@@ -677,8 +687,10 @@ pub async fn github_account_set(login: String, name: String, email: String, toke
 }
 
 /// Forgets the GitHub password or token git keeps (the commit name and email stay as they are).
+/// Only the main window may do this.
 #[tauri::command]
-pub async fn github_account_clear() -> Result<()> {
+pub async fn github_account_clear(webview: tauri::Webview) -> Result<()> {
+    crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
 }
 
@@ -691,8 +703,14 @@ pub async fn github_account_clear() -> Result<()> {
 pub struct Signing {
     enabled: bool,
     public_key: String,
-    /// What happened on GitHub when signing was turned on: added, already, no-token, no-permission or failed.
+    /// What this call's attempt to add the key to GitHub did (see `upload_signing_key`): "added",
+    /// "already-in-use", "auth-failed", "no-permission", "no-token", "network" or "failed: …".
+    /// Empty when no attempt was made. Never by itself proof that the key is on the account.
     github: String,
+    /// What GitHub's own list of the account's signing keys says about this key (see
+    /// `signing_key_listed`): "registered", "missing", "unknown-account", "rate-limited",
+    /// "no-account", "network" or "failed: …". Empty when not checked.
+    verified: String,
     /// Still's own key file (Step 8), checked without changing anything: "protected", or
     /// "needed: <reason>". Empty when signing isn't set up with Still's key.
     protection: String,
@@ -740,18 +758,34 @@ fn ssh_keygen() -> std::ffi::OsString {
     "ssh-keygen".into()
 }
 
+/// The public key git signs with, from `user.signingkey`. Only a public key ("<type> <data> [comment]")
+/// is ever returned: git also lets that setting name a *private* key file, and private key text must
+/// never reach the page, GitHub or a message. For a private key, the matching ".pub" file is used if
+/// there is one; otherwise nothing.
 fn signing_key_text(key: &str) -> String {
     let key = key.trim();
-    if let Some(literal) = key.strip_prefix("key::") { return literal.trim().to_string() }
-    if key.starts_with("ssh-") { return key.to_string() }
+    if let Some(literal) = key.strip_prefix("key::") { return public_key_only(literal) }
+    if key_material(key).is_some() { return public_key_only(key) }
     let path = match key.strip_prefix("~/") { Some(rest) => home_dir().join(rest), None => std::path::PathBuf::from(key) };
-    std::fs::read_to_string(path).map(|text| text.trim().to_string()).unwrap_or_default()
+    let named = std::fs::read_to_string(&path).map(|text| public_key_only(&text)).unwrap_or_default();
+    if !named.is_empty() {
+        return named;
+    }
+    let mut public = path.into_os_string();
+    public.push(".pub");
+    std::fs::read_to_string(public).map(|text| public_key_only(&text)).unwrap_or_default()
+}
+
+/// `text` if it is exactly one public key line, else "" (a private key, or anything else).
+fn public_key_only(text: &str) -> String {
+    let text = text.trim();
+    if text.lines().count() == 1 && !text.contains("PRIVATE KEY") && key_material(text).is_some() { text.to_string() } else { String::new() }
 }
 
 fn signing_now() -> Signing {
     let key = global_value("user.signingkey");
     let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
-    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), protection: protection_now(&key) }
+    Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), verified: String::new(), protection: protection_now(&key) }
 }
 
 /// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
@@ -786,20 +820,326 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
     Ok(key)
 }
 
-/// The token git keeps for github.com, without ever asking for one (no prompt, no sign-in window).
-fn github_token() -> Option<String> {
-    use std::io::Write;
-    let mut child = global_git().args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "")
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-    child.stdin.take()?.write_all(b"protocol=https\nhost=github.com\n\n").ok()?;
-    let out = child.wait_with_output().ok().filter(|out| out.status.success())?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| line.strip_prefix("password=").map(str::to_string)).filter(|token| !token.is_empty())
+/// The signed-in GitHub account's token, as git's credential helper keeps it for github.com, for Rust
+/// only (Step 9: the pull-request API). It never asks for one (no prompt, no sign-in window: an empty
+/// GIT_ASKPASS also stops git falling back to core.askPass or SSH_ASKPASS), gives up after 10 seconds,
+/// and wipes git's output once read. Ok(None): not signed in. Err: git couldn't be asked or didn't answer.
+pub(crate) fn github_account_token() -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+    credential_fill(credential_fill_command(), CREDENTIAL_LIMIT)
+}
+
+/// How long git (and any credential helper it starts) may take to answer.
+const CREDENTIAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `git credential fill`, never interactive. The input (github.com over HTTPS) is written by
+/// `credential_fill`; nothing here comes from the page or goes through a shell.
+fn credential_fill_command() -> Command {
+    let mut command = global_git();
+    command.args(["credential", "fill"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
+    command
+}
+
+/// Runs a `git credential fill`-style command for github.com and returns its password, if any.
+/// Ok(None) when it has none; Err when it can't run, fails to finish, or takes longer than `limit`.
+///
+/// The whole operation is bounded by `limit`, plus at most a few seconds of cleanup, including a
+/// helper that outlives git and keeps its output pipe open: the output is read on a separate thread
+/// and waited for with a deadline, never joined without one. On timeout everything the command
+/// started is killed: its process group on Unix (it is started with `process_group(0)`), its Job
+/// Object on Windows (it is started suspended and put in the job before it runs, so nothing it
+/// starts can escape). A reader thread still blocked after that is left to finish on its own and
+/// wipes what it read. All output is wiped once read. Tests pass a stand-in command.
+fn credential_fill(mut command: Command, limit: std::time::Duration) -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
+    use std::io::{Read, Write};
+    use zeroize::{Zeroize, Zeroizing};
+    let deadline = std::time::Instant::now() + limit;
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut tree = Tree::spawn(command)?;
+    let written = tree.child.stdin.take().map(|mut stdin| stdin.write_all(b"protocol=https\nhost=github.com\n\n").is_ok()).unwrap_or(false);
+    let Some(mut stdout) = tree.child.stdout.take() else {
+        tree.kill();
+        return Err(());
+    };
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Zeroizing<Vec<u8>>>(1);
+    std::thread::spawn(move || {
+        const MAX: usize = 64 * 1024;
+        // Allocated once, so growing never leaves an unwiped copy behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX));
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if bytes.len() + count > MAX {
+                        // Far more than a credential: stop reading (git then fails on a full pipe).
+                        bytes.zeroize();
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..count]);
+                }
+            }
+        }
+        chunk.zeroize();
+        // If nobody waits any more, the Zeroizing buffer is wiped when dropped here.
+        let _ = sender.send(bytes);
+    });
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let output = receiver.recv_timeout(remaining());
+    let status = match output {
+        // The pipe closed, so everything that could write to it has finished or closed it.
+        Ok(_) => loop {
+            match tree.child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if !remaining().is_zero() => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => break None,
+            }
+        },
+        Err(_) => None,
+    };
+    let (Ok(bytes), Some(status)) = (output, status) else {
+        // Timed out (or git didn't exit): stop git and everything it started; don't wait for the reader.
+        tree.kill();
+        return Err(());
+    };
+    tree.finish();
+    if !written || !status.success() {
+        return Ok(None);
+    }
+    let token = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("password=").map(|value| Zeroizing::new(value.trim().to_owned()))))
+        .filter(|value| !value.is_empty());
+    Ok(token)
+}
+
+/// How long cleanup may wait for a killed process to be reaped, or for taskkill to finish.
+const CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A command started by `credential_fill`, with what is needed to stop everything it starts.
+struct Tree {
+    child: std::process::Child,
+    /// The Job Object holding the command and its descendants (None if Windows wouldn't create one).
+    #[cfg(windows)]
+    job: Option<windows_job::Job>,
+}
+
+impl Tree {
+    fn spawn(mut command: Command) -> std::result::Result<Tree, ()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            let child = command.spawn().map_err(|_| ())?;
+            Ok(Tree { child })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let Some(job) = windows_job::Job::new() else {
+                // No job available: run as before; a timeout falls back to a bounded taskkill.
+                let child = command.spawn().map_err(|_| ())?;
+                return Ok(Tree { child, job: None });
+            };
+            // Suspended until it is in the job, so nothing it starts can run outside the job.
+            command.creation_flags(CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+            let mut child = command.spawn().map_err(|_| ())?;
+            let assigned = job.assign(&child);
+            if !windows_job::resume(child.id()) {
+                // It can't run; stop it (the job, if assigned, also goes when dropped here).
+                if assigned {
+                    job.terminate();
+                }
+                let _ = child.kill();
+                reap(&mut child);
+                return Err(());
+            }
+            Ok(Tree { child, job: assigned.then_some(job) })
+        }
+    }
+
+    /// Kills the command and everything it started; waits only a bounded time for any of it.
+    fn kill(mut self) {
+        #[cfg(unix)]
+        {
+            // The child leads its own process group (process_group(0)), so its id is the group's id.
+            if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+                // SAFETY: kill(2) with a negative pid signals that process group; no memory is involved.
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        match self.job.take() {
+            // Every process in the job, at once; dropping the job closes it (kill-on-close).
+            Some(job) => job.terminate(),
+            None => taskkill_tree(self.child.id()),
+        }
+        let _ = self.child.kill();
+        reap(&mut self.child);
+    }
+
+    /// The command finished normally: anything it left running is left alone, as without a job.
+    fn finish(self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            job.release();
+        }
+    }
+}
+
+/// Waits up to CLEANUP_LIMIT for a killed process to be reaped; gives up after that.
+fn reap(child: &mut std::process::Child) {
+    let end = std::time::Instant::now() + CLEANUP_LIMIT;
+    while std::time::Instant::now() < end {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => return,
+        }
+    }
+}
+
+/// Fallback when no Job Object could be made: System32's taskkill on the tree, by process id (a
+/// number, no shell), waited for at most CLEANUP_LIMIT.
+#[cfg(windows)]
+fn taskkill_tree(pid: u32) {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let started = crate::process::command(system.join("System32").join("taskkill.exe"), std::path::Path::new("."))
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut taskkill) = started {
+        reap(&mut taskkill);
+        let _ = taskkill.kill();
+        reap(&mut taskkill);
+    }
+}
+
+/// A Windows Job Object that kills its processes when closed, for `credential_fill`.
+#[cfg(windows)]
+mod windows_job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub(super) struct Job(HANDLE);
+
+    // SAFETY: a job handle can be used and closed from any thread.
+    unsafe impl Send for Job {}
+
+    fn set_limits(handle: HANDLE, flags: JOB_OBJECT_LIMIT) -> bool {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `info` is a valid, initialised struct of the size passed, alive for the call.
+        unsafe { SetInformationJobObject(handle, JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) != 0 }
+    }
+
+    impl Job {
+        /// An unnamed job whose processes are all killed when its last handle is closed.
+        pub(super) fn new() -> Option<Job> {
+            // SAFETY: null attributes and name are allowed; the handle is checked before use.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle);
+            set_limits(job.0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+        }
+
+        pub(super) fn assign(&self, child: &std::process::Child) -> bool {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: both handles are valid for the duration of the call.
+            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
+        }
+
+        /// Kills every process in the job now; returns without waiting.
+        pub(super) fn terminate(&self) {
+            // SAFETY: a valid job handle.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// Closes the job without killing what is still in it.
+        pub(super) fn release(self) {
+            set_limits(self.0, 0);
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once. With kill-on-close still
+            // set, closing it kills every process left in the job.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Resumes the threads of a process started suspended. False if none could be resumed.
+    pub(super) fn resume(pid: u32) -> bool {
+        // SAFETY: the snapshot and thread handles are checked and closed; `entry` is a valid
+        // THREADENTRY32 with its size set, as the API requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut resumed = false;
+            if Thread32First(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if !thread.is_null() {
+                            if ResumeThread(thread) != u32::MAX {
+                                resumed = true;
+                            }
+                            CloseHandle(thread);
+                        }
+                    }
+                    if Thread32Next(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+            resumed
+        }
+    }
+}
+
+/// Whether git has a GitHub account signed in (yes or no only; the token stays in Rust).
+#[tauri::command]
+pub async fn github_account_signed_in(webview: tauri::Webview) -> Result<bool> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(|| github_account_token().map(|token| token.is_some()).map_err(|_| "Couldn't ask git whether a GitHub account is signed in.".to_string())).await.map_err(err)?
+}
+
+/// The token git keeps for github.com, for adding the signing key, without ever asking for one (no
+/// prompt, no sign-in window). The same hardened reader as `github_account_token` (bounded, output
+/// wiped); as before, any failure means "no token" and the key is left for the user to add.
+fn github_token() -> Option<zeroize::Zeroizing<String>> {
+    github_token_within(credential_fill_command(), CREDENTIAL_LIMIT)
+}
+
+fn github_token_within(command: Command, limit: std::time::Duration) -> Option<zeroize::Zeroizing<String>> {
+    credential_fill(command, limit).ok().flatten()
+}
+
+/// The agent for GitHub's API in the signing-key flow: 15-second limit, statuses returned as values.
+fn github_agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).build().into()
 }
 
 /// Adds the public key to the account as a signing key. `api` is GitHub's API address (a stand-in in tests).
+/// The result says only what GitHub answered to this request; it is never shown as proof that the key
+/// is on the account (see `signing_key_listed`). Raw error text is never returned.
 fn upload_signing_key(api: &str, token: &str, key: &str, title: &str) -> String {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).build().into();
-    let response = agent.post(&format!("{api}/user/ssh_signing_keys"))
+    let response = github_agent().post(&format!("{api}/user/ssh_signing_keys"))
         .header("Authorization", &format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -808,16 +1148,109 @@ fn upload_signing_key(api: &str, token: &str, key: &str, title: &str) -> String 
     match response {
         Ok(mut response) => {
             let status = response.status().as_u16();
-            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = response.body_mut().with_config().limit(64 * 1024).read_to_string().unwrap_or_default();
             match status {
                 200..=299 => "added".into(),
-                422 if body.contains("already") => "already".into(),
-                401 | 403 | 404 => "no-permission".into(),
+                // GitHub says this for a key on this account, on another account, or used another way.
+                422 if body.contains("already") => "already-in-use".into(),
+                401 => "auth-failed".into(),
+                403 | 404 => "no-permission".into(),
                 _ => format!("failed: GitHub answered {status}"),
             }
         }
-        Err(error) => format!("failed: {error}"),
+        Err(_) => "network".into(),
     }
+}
+
+/// The key type and data of a public key, without its comment ("ssh-ed25519 AAAA… comment").
+fn key_material(key: &str) -> Option<(String, String)> {
+    let mut parts = key.split_whitespace();
+    let (kind, data) = (parts.next()?, parts.next()?);
+    let public_type = kind.starts_with("ssh-") || kind.starts_with("ecdsa-sha2-") || kind.starts_with("sk-ssh-") || kind.starts_with("sk-ecdsa-");
+    (public_type && data.starts_with("AAAA")).then(|| (kind.to_string(), data.to_string()))
+}
+
+/// A GitHub user name: letters, digits and single hyphens, at most 39 characters.
+fn valid_login(login: &str) -> bool {
+    !login.is_empty() && login.len() <= 39 && !login.starts_with('-') && login.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Whether GitHub lists `key` among `login`'s signing keys, from GitHub's public list
+/// (`GET /users/{login}/ssh_signing_keys`). No token is sent, so this works whatever the saved token
+/// may do. "registered" or "missing" only when GitHub answered with the list; otherwise why not.
+fn signing_key_listed(api: &str, login: &str, key: &str) -> String {
+    if !valid_login(login) {
+        return "no-account".into();
+    }
+    let Some(wanted) = key_material(key) else { return "failed: the public key couldn't be read".into() };
+    let response = github_agent().get(&format!("{api}/users/{login}/ssh_signing_keys?per_page=100"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "Still")
+        .call();
+    let mut response = match response {
+        Ok(response) => response,
+        Err(_) => return "network".into(),
+    };
+    let status = response.status().as_u16();
+    let rate_limited = response.headers().get("x-ratelimit-remaining").and_then(|value| value.to_str().ok()) == Some("0");
+    let body = response.body_mut().with_config().limit(1024 * 1024).read_to_string().unwrap_or_default();
+    match status {
+        200 => match serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+            Ok(list) => {
+                let found = list.iter().filter_map(|item| item.get("key").and_then(|value| value.as_str())).filter_map(key_material).any(|listed| listed == wanted);
+                if found { "registered".into() } else { "missing".into() }
+            }
+            Err(_) => "failed: GitHub's answer couldn't be read".into(),
+        },
+        404 => "unknown-account".into(),
+        429 => "rate-limited".into(),
+        403 if rate_limited => "rate-limited".into(),
+        _ => format!("failed: GitHub answered {status}"),
+    }
+}
+
+/// The signed-in account's GitHub user name, from `GET /user` with the token (only when the page
+/// didn't say which account is signed in).
+fn login_from_token(api: &str, token: &str) -> Option<String> {
+    let mut response = github_agent().get(&format!("{api}/user"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "Still")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let body = response.body_mut().with_config().limit(1024 * 1024).read_to_string().ok()?;
+    let login = serde_json::from_str::<serde_json::Value>(&body).ok()?.get("login")?.as_str()?.to_string();
+    valid_login(&login).then_some(login)
+}
+
+/// Checks `key` against the account's signing keys: the login the page knows, else the one the
+/// token belongs to, else "no-account".
+fn verify_signing_key(api: &str, login: Option<&str>, token: Option<&str>, key: &str) -> String {
+    let login = match login.filter(|login| valid_login(login)) {
+        Some(login) => login.to_string(),
+        None => match token.and_then(|token| login_from_token(api, token)) {
+            Some(login) => login,
+            None => return "no-account".into(),
+        },
+    };
+    signing_key_listed(api, &login, key)
+}
+
+/// Adds git's signing key to GitHub (when a token is available), then checks GitHub's list whatever
+/// the upload answered: an error doesn't prove the key is missing, and "already in use" doesn't prove
+/// it is on this account.
+fn register_and_verify(api: &str, key: &str, title: &str, login: Option<&str>, token: Option<zeroize::Zeroizing<String>>) -> (String, String) {
+    let github = match &token {
+        Some(token) => upload_signing_key(api, token, key, title),
+        None => "no-token".into(),
+    };
+    let verified = verify_signing_key(api, login, token.as_ref().map(|token| token.as_str()), key);
+    (github, verified)
 }
 
 /// Whether git signs commits, and with which public key.
@@ -838,20 +1271,55 @@ pub async fn git_signing_protect() -> Result<Signing> {
     .map_err(err)?
 }
 
-/// Turns commit signing on (making Still's key, and adding it to the GitHub account git is signed in to) or off.
+/// Turns commit signing on (making Still's key if there isn't one, adding it to the GitHub account git
+/// is signed in to, and checking GitHub's list) or off. Only the main window may do this.
 #[tauri::command]
-pub async fn git_signing_set(enable: bool, title: String) -> Result<Signing> {
+pub async fn git_signing_set(webview: tauri::Webview, enable: bool, title: String, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         if !enable {
             check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().map_err(err)?)?;
             return Ok(signing_now());
         }
         let key = signing_enable()?;
-        let github = match github_token() {
-            Some(token) => upload_signing_key("https://api.github.com", &token, &key, &title),
-            None => "no-token".into(),
-        };
-        Ok(Signing { github, ..signing_now() })
+        let (github, verified) = register_and_verify("https://api.github.com", &key, &title, login.as_deref(), github_token());
+        Ok(Signing { github, verified, ..signing_now() })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Tries again to add the key git already signs with to GitHub, then checks GitHub's list. Never
+/// makes a new key. Only the main window may do this.
+#[tauri::command]
+pub async fn git_signing_register(webview: tauri::Webview, title: String, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = signing_now();
+        if !now.enabled || key_material(&now.public_key).is_none() {
+            return Err("Commit signing isn't on, so there is no key to add. Turn on “Sign my commits” first.".to_string());
+        }
+        let (github, verified) = register_and_verify("https://api.github.com", &now.public_key, &title, login.as_deref(), github_token());
+        Ok(Signing { github, verified, ..now })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Checks GitHub's list of the account's signing keys for the key git signs with. Changes nothing.
+/// Only the main window may do this.
+#[tauri::command]
+pub async fn git_signing_check(webview: tauri::Webview, login: Option<String>) -> Result<Signing> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = signing_now();
+        if !now.enabled || key_material(&now.public_key).is_none() {
+            return Ok(now);
+        }
+        // The token is used only to learn the account name when the page doesn't know it.
+        let token = if login.as_deref().is_some_and(valid_login) { None } else { github_token() };
+        let verified = verify_signing_key("https://api.github.com", login.as_deref(), token.as_ref().map(|token| token.as_str()), &now.public_key);
+        Ok(Signing { verified, ..now })
     })
     .await
     .map_err(err)?
@@ -1059,7 +1527,7 @@ mod signing_tests {
         assert!(!signing_now().enabled);
 
         // The upload: a stand-in for GitHub's API answers as it would.
-        for (status, body, expected) in [(201, "{}", "added"), (422, r#"{"message":"key is already in use"}"#, "already"), (403, "{}", "no-permission")] {
+        for (status, body, expected) in [(201, "{}", "added"), (422, r#"{"message":"key is already in use"}"#, "already-in-use"), (403, "{}", "no-permission")] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = std::thread::spawn(move || {
@@ -1086,6 +1554,460 @@ mod signing_tests {
             assert!(request.contains("Bearer tok") || request.contains("bearer tok"));
             assert!(request.contains("Still commit signing"));
         }
+        });
+    }
+
+    // ---- The signed-in account's token (Step 9, pull requests) ----------------------------------
+
+    fn marker() -> String {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 8];
+        ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+        format!("STILLTEST-ACCOUNT-{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    }
+
+    #[cfg(unix)]
+    fn stand_in(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_token_is_read_from_the_helper_output_only() {
+        let token = marker();
+        let limit = std::time::Duration::from_secs(5);
+        let script = format!("cat >/dev/null; printf 'protocol=https\\nhost=github.com\\nusername=octo\\npassword={token}\\n'");
+        assert_eq!(credential_fill(stand_in(&script), limit).unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+        // No password, an empty one, a failing helper: not signed in (and no fallback).
+        assert!(credential_fill(stand_in("cat >/dev/null; printf 'protocol=https\\nhost=github.com\\n'"), limit).unwrap().is_none());
+        assert!(credential_fill(stand_in("cat >/dev/null; printf 'password=\\n'"), limit).unwrap().is_none());
+        assert!(credential_fill(stand_in(&format!("cat >/dev/null; printf 'password={token}\\n'; exit 1")), limit).unwrap().is_none(), "a failed run's output isn't trusted");
+        // It can't run: an error, not "signed out".
+        assert!(credential_fill(Command::new("/nonexistent/still-test-git"), limit).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_stopped_at_the_limit() {
+        let started = std::time::Instant::now();
+        let result = credential_fill(stand_in("exec sleep 30"), std::time::Duration::from_millis(500));
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// The real `git credential fill` path, against a throwaway home whose only credential helper is
+    /// a test one. Never touches the real credential store.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_asked_without_prompts_and_only_for_github() {
+        with_home("account token", |home| {
+            // Not signed in, no helper, no terminal: git must answer at once instead of prompting.
+            let started = std::time::Instant::now();
+            assert!(github_account_token().unwrap().is_none());
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+            // Even with an askpass program set in the environment, it is never run.
+            let asked = home.join("askpass-ran");
+            let askpass = home.join("askpass.sh");
+            std::fs::write(&askpass, format!("#!/bin/sh\ntouch '{}'\necho nope\n", asked.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::env::set_var("GIT_ASKPASS", &askpass);
+            std::env::set_var("SSH_ASKPASS", &askpass);
+            let result = github_account_token();
+            std::env::remove_var("GIT_ASKPASS");
+            std::env::remove_var("SSH_ASKPASS");
+            assert!(result.unwrap().is_none());
+            assert!(!asked.exists(), "no askpass program was run");
+            // A helper that has a github.com credential: its password comes back; it was asked for
+            // https://github.com only.
+            let token = marker();
+            let seen = home.join("helper-saw");
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat > '{}'\nprintf 'username=octo\\npassword={token}\\n'\n", seen.display())).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let out = global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(github_account_token().unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+            let request = std::fs::read_to_string(&seen).unwrap();
+            assert!(request.contains("protocol=https") && request.contains("host=github.com"), "asked for github.com over HTTPS");
+        });
+    }
+
+    /// Whether a process id is still running (not a zombie we can no longer signal).
+    #[cfg(unix)]
+    fn running(pid: &str) -> bool {
+        let Ok(pid) = pid.trim().parse::<libc::pid_t>() else { return false };
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn wait_gone(pid: &str) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            if !running(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The audit's case: the command exits but leaves a process that keeps its output pipe open.
+    /// The read must still end at the limit, and the leftover process must be stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_git_and_holds_the_pipe_cannot_block_the_read() {
+        let dir = std::env::temp_dir().join(format!("still-credential-outlive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let token = marker();
+        // The background sleep inherits stdout and outlives the shell (paths are passed as arguments, not interpolated).
+        let mut command = Command::new("sh");
+        command.args(["-c", "cat >/dev/null; sleep 30 & echo $! > \"$1\"; printf 'password=%s\\n' \"$2\"; exit 0", "sh"]).arg(&pid_file).arg(&token);
+        let started = std::time::Instant::now();
+        let result = credential_fill(command, std::time::Duration::from_millis(800));
+        let took = started.elapsed();
+        assert!(result.is_err(), "output that never ends isn't trusted");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(wait_gone(&pid), "the leftover process was stopped");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same through real git: a helper that hangs (and has a child of its own) is stopped with git.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_helper_and_its_children_are_stopped_with_git() {
+        with_home("helper hangs", |home| {
+            let pid_file = home.join("helper-child");
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > '{}'\nwait\n", pid_file.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).status().unwrap().success());
+            let started = std::time::Instant::now();
+            assert!(credential_fill(credential_fill_command(), std::time::Duration::from_millis(800)).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            assert!(wait_gone(&pid), "the helper's own child was stopped too");
+        });
+    }
+
+    /// The signing-key upload's reader: the token when git has one, none when it hasn't, and none
+    /// (quickly) when the helper hangs.
+    #[cfg(unix)]
+    #[test]
+    fn the_signing_key_reader_is_bounded_and_unchanged_in_meaning() {
+        with_home("signing token", |home| {
+            use std::os::unix::fs::PermissionsExt;
+            let limit = std::time::Duration::from_millis(800);
+            assert!(github_token_within(credential_fill_command(), limit).is_none(), "no helper: no token");
+            let token = marker();
+            let helper = home.join("helper.sh");
+            std::fs::write(&helper, format!("#!/bin/sh\ncat >/dev/null\nprintf 'username=octo\\npassword={token}\\n'\n")).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(global_git().args(["config", "--global", "credential.helper", &format!("!'{}'", helper.display())]).status().unwrap().success());
+            assert_eq!(github_token_within(credential_fill_command(), limit).as_deref().map(String::as_str), Some(token.as_str()));
+            std::fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n").unwrap();
+            let started = std::time::Instant::now();
+            assert!(github_token_within(credential_fill_command(), limit).is_none(), "a hanging helper: no token");
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        });
+    }
+
+    // ---- Windows: the Job Object (compiled on every target; run only on Windows) -----------------
+
+    /// Whether a process id is still running (Windows).
+    #[cfg(windows)]
+    fn running(pid: &str) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(pid) = pid.trim().trim_start_matches('\u{feff}').parse::<u32>() else { return false };
+        // SAFETY: the handle is checked and closed; `code` outlives the call.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+
+    /// A PowerShell stand-in for git. The script has no double quotes, so no quoting can change it;
+    /// values reach it through environment variables, never by building the command text.
+    #[cfg(windows)]
+    fn powershell(script: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        command
+    }
+
+    #[cfg(windows)]
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("still-credential-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_the_password_is_read_and_missing_or_failed_mean_signed_out() {
+        let token = marker();
+        let limit = std::time::Duration::from_secs(20);
+        let mut found = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10 + 'host=github.com' + [char]10 + 'password=' + $env:STILL_TEST_TOKEN + [char]10)");
+        found.env("STILL_TEST_TOKEN", &token);
+        assert_eq!(credential_fill(found, limit).unwrap().as_deref().map(String::as_str), Some(token.as_str()));
+        let missing = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10)");
+        assert!(credential_fill(missing, limit).unwrap().is_none());
+        let mut failed = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('password=' + $env:STILL_TEST_TOKEN + [char]10); exit 1");
+        failed.env("STILL_TEST_TOKEN", &token);
+        assert!(credential_fill(failed, limit).unwrap().is_none(), "a failed run's output isn't trusted");
+        assert!(credential_fill(Command::new(r"C:\nonexistent\still-test-git.exe"), limit).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_hanging_command_is_killed_at_the_limit() {
+        let dir = temp_dir("hang");
+        let pid_file = dir.join("pid");
+        let mut command = powershell("Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60");
+        command.env("STILL_TEST_PIDFILE", &pid_file);
+        let limit = std::time::Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        assert!(credential_fill(command, limit).is_err());
+        let took = started.elapsed();
+        assert!(took < limit + std::time::Duration::from_secs(5), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).expect("the stand-in started within the limit");
+        assert!(wait_gone(&pid), "the hanging process was killed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The audit's case on Windows: the command exits but a process it started keeps the inherited
+    /// output pipe open (cmd's `start /B` passes its handles on). The read must still end at the
+    /// limit, and the Job Object must kill the leftover process.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_process_that_outlives_git_and_holds_the_pipe_is_killed_with_the_job() {
+        use std::os::windows::process::CommandExt;
+        let dir = temp_dir("outlive");
+        let pid_file = dir.join("pid");
+        let mut command = Command::new("cmd.exe");
+        // /S: cmd strips exactly the outer quotes. The inner PowerShell text has no %VAR% for cmd to expand.
+        command.raw_arg("/D /S /C \"start \"\" /B powershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60\" & echo password=leftover\"");
+        command.env("STILL_TEST_PIDFILE", &pid_file);
+        let limit = std::time::Duration::from_secs(8);
+        let started = std::time::Instant::now();
+        let result = credential_fill(command, limit);
+        let took = started.elapsed();
+        assert!(result.is_err(), "output that never ends isn't trusted");
+        assert!(took < limit + std::time::Duration::from_secs(5), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).expect("the leftover process started within the limit");
+        assert!(wait_gone(&pid), "the leftover process was killed with the job");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The job itself: a process in it is killed by terminate, and by closing the job.
+    #[cfg(windows)]
+    #[test]
+    fn windows_the_job_kills_its_processes_on_terminate_and_on_close() {
+        for close_only in [false, true] {
+            let job = windows_job::Job::new().expect("a job object");
+            let mut child = powershell("Start-Sleep -Seconds 60").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            assert!(job.assign(&child));
+            if !close_only {
+                job.terminate();
+            }
+            drop(job);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let exited = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break true,
+                    _ if std::time::Instant::now() > end => break false,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            };
+            assert!(exited, "close_only={close_only}");
+        }
+        // A released job leaves its processes running.
+        let job = windows_job::Job::new().expect("a job object");
+        let mut child = powershell("Start-Sleep -Seconds 60").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(job.assign(&child));
+        job.release();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "still running after release");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // ---- Signing key on GitHub: what each answer means (stand-in server; no real GitHub) -----------
+
+    /// A local stand-in for GitHub's API: answers each connection with the next reply and records
+    /// each request's first line and headers. Returns its address and the recorded requests.
+    /// One stand-in reply: status, extra headers and body.
+    type Reply = (u16, Vec<(&'static str, String)>, String);
+
+    fn github_stand_in(replies: Vec<Reply>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut seen = Vec::new();
+            for (status, headers, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    if n == 0 { break }
+                    request.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break }
+                    }
+                }
+                let mut head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
+                for (name, value) in headers { head.push_str(&format!("{name}: {value}\r\n")) }
+                let _ = write!(stream, "{head}\r\n{body}");
+                seen.push(String::from_utf8_lossy(&request).to_string());
+            }
+            seen
+        });
+        (address, server)
+    }
+
+    fn closed_address() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial Still commit signing";
+
+    #[test]
+    fn each_upload_answer_has_its_own_outcome_and_no_raw_text() {
+        for (status, body, expected) in [
+            (201, "{}".to_string(), "added"),
+            (422, r#"{"message":"Validation Failed","errors":[{"message":"key is already in use"}]}"#.to_string(), "already-in-use"),
+            (422, r#"{"message":"Validation Failed","errors":[{"message":"key is invalid"}]}"#.to_string(), "failed: GitHub answered 422"),
+            (401, r#"{"message":"Bad credentials"}"#.to_string(), "auth-failed"),
+            (403, r#"{"message":"Resource not accessible by personal access token"}"#.to_string(), "no-permission"),
+            (404, r#"{"message":"Not Found"}"#.to_string(), "no-permission"),
+            (500, "oops".to_string(), "failed: GitHub answered 500"),
+        ] {
+            let (api, server) = github_stand_in(vec![(status, vec![], body)]);
+            assert_eq!(upload_signing_key(&api, "tok", KEY, "Still"), expected, "status {status}");
+            server.join().unwrap();
+        }
+        // No connection at all: "network", with none of the transport's own text.
+        assert_eq!(upload_signing_key(&closed_address(), "tok", KEY, "Still"), "network");
+    }
+
+    #[test]
+    fn github_s_list_decides_whether_the_key_is_registered() {
+        let listed = |keys: &[&str]| serde_json::to_string(&keys.iter().map(|key| serde_json::json!({ "id": 1, "key": key, "title": "x" })).collect::<Vec<_>>()).unwrap();
+        // The same key with another comment (GitHub drops comments) is the same key.
+        let (api, server) = github_stand_in(vec![(200, vec![], listed(&["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial", "ssh-ed25519 AAAAother"]))]);
+        assert_eq!(signing_key_listed(&api, "octo-cat", KEY), "registered");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /users/octo-cat/ssh_signing_keys"), "{}", requests[0]);
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"), "the check sends no token");
+        for (status, headers, body, expected) in [
+            (200, vec![], listed(&["ssh-ed25519 AAAAother"]), "missing"),
+            (200, vec![], "[]".to_string(), "missing"),
+            (404, vec![], r#"{"message":"Not Found"}"#.to_string(), "unknown-account"),
+            (403, vec![("x-ratelimit-remaining", "0".to_string())], "{}".to_string(), "rate-limited"),
+            (429, vec![], "{}".to_string(), "rate-limited"),
+            (403, vec![("x-ratelimit-remaining", "12".to_string())], "{}".to_string(), "failed: GitHub answered 403"),
+            (200, vec![], "not json".to_string(), "failed: GitHub's answer couldn't be read"),
+            (502, vec![], "".to_string(), "failed: GitHub answered 502"),
+        ] {
+            let (api, server) = github_stand_in(vec![(status, headers, body)]);
+            assert_eq!(signing_key_listed(&api, "octo", KEY), expected);
+            server.join().unwrap();
+        }
+        assert_eq!(signing_key_listed(&closed_address(), "octo", KEY), "network");
+        // A name that isn't a GitHub user name is never sent anywhere.
+        for login in ["", "-octo", "octo/../x", "octo cat", &"a".repeat(40)] {
+            assert_eq!(signing_key_listed(&closed_address(), login, KEY), "no-account", "{login:?}");
+        }
+    }
+
+    #[test]
+    fn registering_always_ends_with_a_check_of_github_s_list() {
+        // GitHub lists keys without their comment.
+        let list = |found: bool| if found { r#"[{"id":1,"key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial"}]"#.to_string() } else { "[]".to_string() };
+        let token = || Some(zeroize::Zeroizing::new("tok".to_string()));
+        // Added, and confirmed.
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("added".into(), "registered".into()));
+        server.join().unwrap();
+        // Added, but the check can't be made: the result says exactly that, not "registered".
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (429, vec![], "{}".into())]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("added".into(), "rate-limited".into()));
+        server.join().unwrap();
+        // "Already in use", and it is on this account.
+        let (api, server) = github_stand_in(vec![(422, vec![], r#"{"message":"key is already in use"}"#.into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("already-in-use".into(), "registered".into()));
+        server.join().unwrap();
+        // "Already in use", but not as a signing key on this account (another account, or another type).
+        let (api, server) = github_stand_in(vec![(422, vec![], r#"{"message":"key is already in use"}"#.into()), (200, vec![], list(false))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("already-in-use".into(), "missing".into()));
+        server.join().unwrap();
+        // The token can't add keys, but the key is already there (added by hand): the check says so.
+        let (api, server) = github_stand_in(vec![(403, vec![], "{}".into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), token()), ("no-permission".into(), "registered".into()));
+        server.join().unwrap();
+        // Signed out (or the sign-in was cancelled): nothing is uploaded, and the public list is still checked.
+        let (api, server) = github_stand_in(vec![(200, vec![], list(false))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", Some("octo"), None), ("no-token".into(), "missing".into()));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "no upload without a token");
+        // Signed out and no account name known: nothing is sent at all.
+        assert_eq!(register_and_verify(&closed_address(), KEY, "Still", None, None), ("no-token".into(), "no-account".into()));
+        // A rejected token, with the account name unknown: the name can't be learned, so no check.
+        let (api, server) = github_stand_in(vec![(401, vec![], "{}".into()), (401, vec![], "{}".into())]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", None, token()), ("auth-failed".into(), "no-account".into()));
+        server.join().unwrap();
+        // The account name learned from the token when the page doesn't know it.
+        let (api, server) = github_stand_in(vec![(201, vec![], "{}".into()), (200, vec![], r#"{"login":"octo"}"#.into()), (200, vec![], list(true))]);
+        assert_eq!(register_and_verify(&api, KEY, "Still", None, token()), ("added".into(), "registered".into()));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /user ") && requests[2].starts_with("GET /users/octo/ssh_signing_keys"));
+    }
+
+    /// git lets `user.signingkey` name a private key file. Still must never read that as "the public
+    /// key" (it would reach the page, GitHub and messages): only a public key line is returned, from
+    /// the matching ".pub" file when there is one. The private key text here is a fake.
+    #[test]
+    fn a_private_key_named_by_git_is_never_returned_as_the_public_key() {
+        with_home("private signing key", |home| {
+            let ssh = home.join(".ssh");
+            std::fs::create_dir_all(&ssh).unwrap();
+            let private = ssh.join("my_signing");
+            std::fs::write(&private, "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAStillFakePrivateKeyMaterialForATest\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
+            for (name, value) in [("gpg.format", "ssh"), ("commit.gpgsign", "true"), ("user.signingkey", &private.to_string_lossy().replace('\\', "/"))] {
+                check(global_git().args(["config", "--global", name, value]).output().unwrap()).unwrap();
+            }
+            let now = signing_now();
+            assert!(now.enabled);
+            assert_eq!(now.public_key, "", "no .pub next to it: nothing, never the private key");
+            let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStillTestKeyMaterial me@example";
+            std::fs::write(ssh.join("my_signing.pub"), format!("{public}\n")).unwrap();
+            assert_eq!(signing_now().public_key, public, "the matching .pub file is used");
+            // A literal setting that isn't a public key is refused too.
+            check(global_git().args(["config", "--global", "user.signingkey", "key::-----BEGIN OPENSSH PRIVATE KEY----- AAAA"]).output().unwrap()).unwrap();
+            assert_eq!(signing_now().public_key, "");
+            check(global_git().args(["config", "--global", "user.signingkey", &format!("key::{public}")]).output().unwrap()).unwrap();
+            assert_eq!(signing_now().public_key, public);
         });
     }
 }

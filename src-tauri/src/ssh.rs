@@ -58,6 +58,11 @@ const MAX_THROTTLED: usize = 256;
 const THROTTLE_RESET: Duration = Duration::from_secs(30);
 /// The one reply every rejection gets, byte for byte the same as a cancelled prompt's.
 const REJECT_REPLY: &[u8] = b"{\"answer\":null}\n";
+/// After its reply, a rejected connection stays open this long at most, so that what the other end
+/// sent can be read and discarded before it is closed (see `Closer`).
+const LINGER: Duration = Duration::from_secs(2);
+/// At most this many rejected connections wait to be closed; beyond it they are closed at once.
+const MAX_LINGERING: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct PromptRequest {
@@ -197,6 +202,7 @@ struct Gate {
 struct Throttle {
     state: Mutex<ThrottleState>,
     ready: std::sync::Condvar,
+    closer: std::sync::Arc<Closer>,
 }
 
 #[derive(Default)]
@@ -212,11 +218,94 @@ fn throttle_delay(failures: u32) -> Duration {
     Duration::from_millis(250u64 << failures.saturating_sub(1).min(3))
 }
 
-/// Writes the rejection reply and closes. Errors are ignored: the other end may already be gone.
-fn reject_now(mut stream: std::net::TcpStream) {
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    let _ = stream.write_all(REJECT_REPLY);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+/// Sends rejection replies and closes the connections cleanly.
+///
+/// Closing a socket while data the other end sent is still unread (or arrives afterwards) makes
+/// the system reset the connection instead of ending it normally. On Windows a reset throws away
+/// data the other end has received but not yet read, so the rejection reply could be lost: a
+/// connection refused at once for having no free slot is closed before its request was read.
+/// So after the reply the sending side is ended (the other end sees the reply, then the end of the
+/// stream, at once) and the connection waits here, without a slot or a thread of its own, until
+/// the other end closes, at most LINGER and MAX_REQUEST bytes later. What it sends meanwhile is
+/// read and discarded. One thread serves all of them; at most MAX_LINGERING wait, and beyond that
+/// (or without a thread) a connection is closed at once, as before.
+#[derive(Default)]
+struct Closer {
+    state: Mutex<CloserState>,
+}
+
+#[derive(Default)]
+struct CloserState {
+    open: Vec<(Instant, std::net::TcpStream, usize)>,
+    serving: bool,
+    closed: bool,
+}
+
+impl Closer {
+    /// Writes the rejection reply and ends the connection. Errors are ignored: the other end may
+    /// already be gone.
+    fn reject_now(self: &std::sync::Arc<Self>, mut stream: std::net::TcpStream) {
+        let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+        let _ = stream.write_all(REJECT_REPLY);
+        if stream.shutdown(std::net::Shutdown::Write).is_err() || stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else { return };
+        if state.closed || state.open.len() >= MAX_LINGERING {
+            return;
+        }
+        if !state.serving {
+            let closer = self.clone();
+            if thread::Builder::new().spawn(move || closer.serve()).is_err() {
+                return;
+            }
+            state.serving = true;
+        }
+        state.open.push((Instant::now() + LINGER, stream, 0));
+    }
+
+    fn serve(&self) {
+        let mut chunk = [0u8; 1024];
+        loop {
+            thread::sleep(Duration::from_millis(10));
+            let Ok(mut state) = self.state.lock() else { return };
+            let (now, closed) = (Instant::now(), state.closed);
+            state.open.retain_mut(|(until, stream, taken)| {
+                if closed || now >= *until {
+                    return false;
+                }
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => return false,
+                        Ok(count) => {
+                            *taken += count;
+                            if *taken > MAX_REQUEST {
+                                return false;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return false,
+                    }
+                }
+            });
+            if state.open.is_empty() {
+                state.serving = false;
+                return;
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn lingering(&self) -> usize {
+        self.state.lock().map(|state| state.open.len()).unwrap_or(0)
+    }
 }
 
 impl Throttle {
@@ -224,7 +313,7 @@ impl Throttle {
         let now = Instant::now();
         let mut state = match self.state.lock() {
             Ok(state) => state,
-            Err(_) => return reject_now(stream),
+            Err(_) => return self.closer.reject_now(stream),
         };
         if state.last.is_none_or(|last| now.duration_since(last) > THROTTLE_RESET) {
             state.failures = 0;
@@ -233,14 +322,14 @@ impl Throttle {
         state.last = Some(now);
         if state.closed || state.queue.len() >= MAX_THROTTLED {
             drop(state);
-            return reject_now(stream);
+            return self.closer.reject_now(stream);
         }
         if !state.serving {
             let throttle = self.clone();
             if thread::Builder::new().spawn(move || throttle.serve()).is_err() {
                 // No thread to wait on: reply at once rather than hold the connection.
                 drop(state);
-                return reject_now(stream);
+                return self.closer.reject_now(stream);
             }
             state.serving = true;
         }
@@ -266,7 +355,7 @@ impl Throttle {
             }
             if let Some((_, stream)) = state.queue.pop_front() {
                 drop(state);
-                reject_now(stream);
+                self.closer.reject_now(stream);
                 state = match self.state.lock() {
                     Ok(state) => state,
                     Err(_) => return,
@@ -280,6 +369,7 @@ impl Throttle {
             state.closed = true;
         }
         self.ready.notify_all();
+        self.closer.close();
     }
 }
 
@@ -367,7 +457,7 @@ where
         };
         if gate.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             gate.active.fetch_sub(1, Ordering::SeqCst);
-            reject_now(stream);
+            gate.throttle.closer.reject_now(stream);
             continue;
         }
         let slot = Slot(gate.clone());
@@ -2772,6 +2862,76 @@ mod step7_tests {
         assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(ask(bridge.port, &request(&bridge.token, "Password:")).0, OK_REPLY);
         drop(idle);
+    }
+
+    /// A connection refused at once (no free slot) is never read, so the relay used to close it
+    /// with its request unread, or before the request arrived. The system then resets the
+    /// connection, and on Windows a reset discards the reply the other end hasn't read yet: the
+    /// refused client saw an empty answer. Now the reply is followed by a normal end of stream and
+    /// the connection is only closed once the other end is done, so no reset is sent. (On Linux
+    /// and macOS the reply survives a reset, so the reset itself is what is checked here: it shows
+    /// up as a pending error on the client's socket.)
+    #[test]
+    fn a_refused_connection_ends_normally_whenever_its_request_arrives() {
+        let bridge = relay();
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), MAX_CONNECTIONS);
+        // The request sent at once, and sent only after the relay has already answered.
+        for wait in [Duration::ZERO, Duration::from_millis(200)] {
+            let started = Instant::now();
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            thread::sleep(wait);
+            stream.write_all(&request(&bridge.token, "Password:")).unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).expect("the reply, then a normal end of stream");
+            assert_eq!(reply, REJECT_REPLY, "waited {wait:?}");
+            assert!(started.elapsed() < wait + Duration::from_millis(500), "{:?}", started.elapsed());
+            thread::sleep(Duration::from_millis(200));
+            assert!(stream.take_error().unwrap().is_none(), "the relay reset the connection (waited {wait:?})");
+        }
+        drop(idle);
+    }
+
+    /// Rejected connections waiting to be closed are bounded: at most MAX_LINGERING of them, each
+    /// for at most LINGER, and one that keeps sending is closed once it has sent MAX_REQUEST bytes.
+    #[test]
+    fn rejected_connections_wait_to_close_within_bounds() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closer = Arc::new(Closer::default());
+        // Clients that never close their side.
+        let mut clients = Vec::new();
+        for _ in 0..(MAX_LINGERING + 20) {
+            clients.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            closer.reject_now(listener.accept().unwrap().0);
+        }
+        assert_eq!(closer.lingering(), MAX_LINGERING);
+        for client in &mut clients {
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY);
+        }
+        thread::sleep(LINGER + Duration::from_millis(500));
+        assert_eq!(closer.lingering(), 0, "closed after LINGER even though the clients stayed open");
+        // A client that keeps sending is closed as soon as it passes MAX_REQUEST bytes.
+        let mut talker = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        closer.reject_now(listener.accept().unwrap().0);
+        assert_eq!(closer.lingering(), 1);
+        let _ = talker.write_all(&vec![b'x'; MAX_REQUEST + 2048]);
+        let started = Instant::now();
+        while closer.lingering() > 0 && started.elapsed() < LINGER {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(closer.lingering(), 0);
+        assert!(started.elapsed() < LINGER / 2, "{:?}", started.elapsed());
+        // After the relay closes, nothing more waits.
+        let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        closer.close();
+        closer.reject_now(listener.accept().unwrap().0);
+        assert_eq!(closer.lingering(), 0);
     }
 
     #[test]

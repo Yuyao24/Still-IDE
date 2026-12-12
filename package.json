@@ -13,7 +13,9 @@
     "tauri": "tauri",
     "test:sensitive": "node scripts/check-sensitive.mjs",
     "test:agent": "node scripts/check-agent.mjs",
-    "test:run-env": "node scripts/check-run-env.mjs"
+    "test:run-env": "node scripts/check-run-env.mjs",
+    "test:provider-fetch": "node scripts/check-provider-fetch.mjs",
+    "test:signing": "node scripts/check-signing.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.6.0",

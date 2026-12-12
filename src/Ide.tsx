@@ -1217,8 +1217,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return sensitive
   }
 
-  // AI inline suggestions: keys are read once from the keychain (keyCache drops the copy when that
-  // provider's key is saved or removed), and a missing key is said once.
+  // AI inline suggestions: whether a key is saved is checked once (keyCache forgets the answer when that
+  // provider's key is saved or removed), and a missing key is said once. The key itself stays in Rust.
   const suggestWarned = useRef(false)
   const suggestKeys = useRef<ReturnType<typeof keyCache> | null>(null)
   useEffect(() => {
@@ -1237,21 +1237,21 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (sensitive || signal.aborted) return ''
     }
     const provider = settings.aiCompleteProvider
-    let key: string | null = null
+    let hasKey = false
     if (provider !== 'ollama') {
       const read = await suggestKeys.current?.get(provider)
-      // Undefined: the key changed during the read, so nothing from it is used; the next pause reads again.
+      // Undefined: the key changed during the check, so its answer isn't used; the next pause asks again.
       if (read === undefined || signal.aborted) return ''
-      key = read
+      hasKey = read
     }
-    if (provider !== 'ollama' && !key) {
+    if (provider !== 'ollama' && !hasKey) {
       if (!suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions need ' + (provider === 'anthropic' ? 'an Anthropic API key' : 'a ' + compatible[provider].keyName) + ' in Settings → AI.') }
       return ''
     }
     try {
       return await suggestCode({
         settings: { provider, model: settings.aiCompleteModel, ollamaUrl: settings.ollamaUrl, githubModel: provider === 'github' ? settings.aiCompleteModel : settings.githubModel },
-        key, path: active.path, language: mode ?? 'text', prefix, suffix, signal,
+        hasKey, path: active.path, language: mode ?? 'text', prefix, suffix, signal,
       })
     } catch (error) {
       if (!signal.aborted && !suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions: ' + explain(error)) }

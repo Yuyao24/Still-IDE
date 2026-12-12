@@ -7,6 +7,7 @@
 // model: approvals, what each request carries, and what the stored history keeps.
 import { build } from 'esbuild'
 import { fileURLToPath } from 'node:url'
+import { transport } from './provider-transport-mock.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const stubs = {
@@ -17,7 +18,8 @@ const stubs = {
     builder.onResolve({ filter: /^\.\/bridge$/ }, () => ({ path: 'bridge', namespace: 'stub' }))
     builder.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({
       contents: {
-        core: 'export const invoke = () => { throw new Error("no Rust in this test") }',
+        // Provider requests go through a stand-in for Rust's transport (Step 9), which adds the key.
+        core: 'export const invoke = (...args) => globalThis.__invoke(...args)',
         http: 'export const fetch = (...args) => globalThis.__mockFetch(...args)',
         bridge: 'export const desktop = true',
       }[args.path],
@@ -26,6 +28,7 @@ const stubs = {
   },
 }
 const bundled = await build({ entryPoints: [root + 'src/ai.ts'], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent', plugins: [stubs] })
+globalThis.__invoke = transport({ root, keys: { anthropic: 'test-key', openai: 'test-key' }, provider: (url, init) => globalThis.__mockFetch(url, init) }).invoke
 const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'))
 
 // ---- Test values (never printed) ---------------------------------------------------------------
@@ -156,8 +159,8 @@ const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'l
 
 /** Runs one reply with the given provider; returns the new history. */
 async function ask(provider, { host, history = [], prompt = 'Help me', redactor, signal = new AbortController().signal, events = recorder().events }) {
-  if (provider === 'claude') return ai.askClaude({ apiKey: 'test-key', settings, mode: 'agent', history, prompt, host, events, signal, redactor })
-  if (provider === 'compat') return ai.askCompatible({ provider: 'openai', key: 'test-key', model: 'gpt-4.1', settings, mode: 'agent', history, prompt, host, events, signal, tools: true, redactor })
+  if (provider === 'claude') return ai.askClaude({ settings, mode: 'agent', history, prompt, host, events, signal, redactor })
+  if (provider === 'compat') return ai.askCompatible({ provider: 'openai', model: 'gpt-4.1', settings, mode: 'agent', history, prompt, host, events, signal, tools: true, redactor })
   return ai.askOllama({ settings, mode: 'agent', history, prompt, host, events, signal, redactor })
 }
 

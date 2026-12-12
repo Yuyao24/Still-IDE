@@ -9,7 +9,8 @@ import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
-import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, fetchForAi, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
+import { type Signing, describeSigning } from './signingStatus'
+import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
 import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
 
@@ -896,7 +897,7 @@ function GithubSettings() {
   const [draft, setDraft] = useState('')
   const [message, setMessage] = useState('')
   const [models, setModels] = useState<GithubModel[]>(githubFallbackModels)
-  const load = () => { void keys.get('github').then(token => token ? githubModels(token).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
+  const load = () => { void keys.status('github').then(saved => saved ? githubModels().then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
   useEffect(() => { void keys.status('github').then(value => { setHasToken(value); if (value) load() }).catch(() => setHasToken(false)) }, [])
   return <section className="settings-group">
     <h3>GitHub Models</h3>
@@ -934,7 +935,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
   const [message, setMessage] = useState('')
   const [models, setModels] = useState<string[]>(info.models)
   const model = settings.compatModels[provider] || info.models[0]
-  const load = () => { void keys.get(provider).then(key => key ? compatModels(provider, key).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
+  const load = () => { void keys.status(provider).then(saved => saved ? compatModels(provider).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
   useEffect(() => { void keys.status(provider).then(value => { setHasKey(value); if (value) load() }).catch(() => setHasKey(false)) }, [provider])
   return <section className="settings-group">
     <h3>{info.label}</h3>
@@ -969,7 +970,7 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   useEffect(() => {
     if (!isCompatible(provider) || provider === 'github') return
     let live = true
-    void keys.get(provider).then(key => key ? compatModels(provider, key) : []).then(models => { if (live && models.length) setFetched({ provider, models }) }).catch(() => {})
+    void keys.status(provider).then(saved => saved ? compatModels(provider) : []).then(models => { if (live && models.length) setFetched({ provider, models }) }).catch(() => {})
     return () => { live = false }
   }, [provider])
   const choices = provider === 'anthropic' ? claudeModels.map(model => ({ id: model.id, label: model.label + (model.id.includes('haiku') ? ' (fastest)' : '') }))
@@ -1008,58 +1009,51 @@ function GithubAccount() {
   const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
   const cancelled = useRef(false)
   useEffect(() => () => { cancelled.current = true }, [])
-  /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device. */
+  /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device.
+   *  On desktop the exchange happens in Rust: the device code and the access token never reach this page. */
   async function browserSignIn() {
     const clientId = (settings.githubClientId || builtInGithubClientId).trim()
     if (!clientId) return
     setBusy(true); setMessage(''); cancelled.current = false
+    let flow = ''
     try {
-      const form = (body: Record<string, string>) => ({ method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() })
-      const start = await fetchForAi('https://github.com/login/device/code', form({ client_id: clientId, scope: 'repo read:user user:email write:ssh_signing_key' }))
-      const code = await start.json() as { device_code?: string; user_code?: string; verification_uri?: string; interval?: number; expires_in?: number; error?: string; error_description?: string }
-      if (!start.ok || !code.device_code || !code.user_code) throw new Error(code.error_description || code.error || 'GitHub didn\'t start the sign-in (' + start.status + '). Check the Client ID and that Device Flow is enabled on the app.')
-      setDevice({ code: code.user_code, url: code.verification_uri ?? 'https://github.com/login/device' })
-      void navigator.clipboard.writeText(code.user_code).catch(() => {})
-      void invoke('open_external', { url: code.verification_uri ?? 'https://github.com/login/device' }).catch(() => {})
-      let wait = Math.max(5, code.interval ?? 5)
-      const until = Date.now() + (code.expires_in ?? 900) * 1000
+      const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId })
+      flow = start.id
+      setDevice({ code: start.userCode, url: start.verificationUri })
+      void navigator.clipboard.writeText(start.userCode).catch(() => {})
+      void invoke('open_external', { url: start.verificationUri }).catch(() => {})
+      let wait = Math.max(5, start.interval)
+      const until = Date.now() + start.expiresIn * 1000
       while (!cancelled.current && Date.now() < until) {
         await new Promise(done => setTimeout(done, wait * 1000))
         if (cancelled.current) return
-        const poll = await fetchForAi('https://github.com/login/oauth/access_token', form({ client_id: clientId, device_code: code.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }))
-        const answer = await poll.json() as { access_token?: string; error?: string; error_description?: string; interval?: number }
-        if (answer.access_token) { setDevice(null); await signIn(answer.access_token); return }
-        if (answer.error === 'authorization_pending') continue
-        if (answer.error === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
-        throw new Error(answer.error === 'access_denied' ? 'Sign-in was cancelled on GitHub.' : answer.error === 'expired_token' ? 'The code expired. Try again.' : answer.error_description || answer.error || 'GitHub answered ' + poll.status + '.')
+        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: { login: string; name: string; email: string } }>('github_device_poll', { id: flow })
+        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account); return }
+        if (answer.state === 'pending') continue
+        if (answer.state === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
+        flow = ''
+        throw new Error(answer.state === 'denied' ? 'Sign-in was cancelled on GitHub.' : 'The code expired. Try again.')
       }
       if (!cancelled.current) throw new Error('The code expired. Try again.')
-    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error)) } finally { setBusy(false) }
+    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error)) } finally {
+      if (flow) void invoke('github_device_cancel', { id: flow }).catch(() => {})
+      setBusy(false)
+    }
   }
-  async function signIn(given?: string) {
-    const token = (given ?? draft).trim()
+  /** After either sign-in: remember who is signed in (not the token, which git keeps). */
+  function signedIn(signed: { login: string; name: string; email: string }) {
+    setAccount(signed)
+    try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
+    setMessage('Signed in. New commits are made as ' + signed.name + ' <' + signed.email + '>, and pushes to GitHub use this token.')
+    refresh()
+  }
+  /** Signs in with a pasted token: checked with GitHub in Rust and kept by git; it isn't sent back here. */
+  async function signIn() {
+    const token = draft.trim()
     if (!token) return
     setBusy(true); setMessage('')
     try {
-      const headers = { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' }
-      const response = await fetchForAi('https://api.github.com/user', { headers })
-      if (response.status === 401) throw new Error('GitHub rejected that token.')
-      if (!response.ok) throw new Error('GitHub answered ' + response.status + '.')
-      const user = await response.json() as { login: string; id: number; name: string | null; email: string | null }
-      // The address commits are made with: the account's public email, else its private GitHub noreply address.
-      let email = user.email ?? ''
-      if (!email) {
-        const emails = await fetchForAi('https://api.github.com/user/emails', { headers }).then(r => r.ok ? r.json() as Promise<{ email: string; primary: boolean; verified: boolean; visibility: string | null }[]> : []).catch(() => [])
-        email = emails.find(item => item.primary && item.verified && item.visibility !== 'private')?.email ?? ''
-      }
-      if (!email) email = user.id + '+' + user.login + '@users.noreply.github.com'
-      const name = user.name || user.login
-      await invoke('github_account_set', { login: user.login, name, email, token })
-      const signed = { login: user.login, name, email }
-      setAccount(signed)
-      try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
-      setMessage('Signed in. New commits are made as ' + name + ' <' + email + '>, and pushes to GitHub use this token.')
-      refresh()
+      signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
@@ -1072,7 +1066,7 @@ function GithubAccount() {
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
-    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub and pushes don't ask for a password.
+    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub, pushes don't ask for a password, and Pull requests can read private repositories and post replies.
       {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
     {account ? <div className="setting-row">
       <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
@@ -1102,49 +1096,75 @@ function GithubAccount() {
         </div>
       </form>
     </>}
-    {desktop && <SignedCommits signedIn={Boolean(account)} />}
+    {desktop && <SignedCommits login={account?.login ?? null} />}
     {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }
 
-/** `protection`: Still's own key file, checked without changing it: 'protected', 'needed: <reason>', or '' when signing doesn't use Still's key. */
-type Signing = { enabled: boolean; publicKey: string; github: string; protection: string }
-
-/** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. */
-function SignedCommits({ signedIn }: { signedIn: boolean }) {
+/** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. Each step is reported
+ *  separately (key on this computer, added to GitHub, confirmed by GitHub's own list); "ready" only
+ *  when GitHub confirms it. Only the public key is ever shown or copied. */
+function SignedCommits({ login }: { login: string | null }) {
   const [signing, setSigning] = useState<Signing | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState<'' | 'turning' | 'adding' | 'checking' | 'protecting'>('')
   const [error, setError] = useState('')
-  useEffect(() => { void invoke<Signing>('git_signing').then(setSigning).catch(() => setSigning(null)) }, [])
+  /** Feedback for the last local action (key made, copied, page opened); cleared by the next one. */
+  const [action, setAction] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  /** Runs one Rust command; returns its result, or null if it failed (then nothing is claimed). */
+  async function run(kind: typeof busy, work: () => Promise<Signing>): Promise<Signing | null> {
+    setBusy(kind); setError(''); setAction(null)
+    try { const result = await work(); setSigning(result); return result } catch (problem) { setError(String(problem)); return null } finally { setBusy('') }
+  }
+  // When Settings opens: what git uses now, then (if signing is on) what GitHub's list says.
+  useEffect(() => {
+    let live = true
+    void invoke<Signing>('git_signing').then(now => {
+      if (!live) return
+      setSigning(now)
+      if (now.enabled) void invoke<Signing>('git_signing_check', { login }).then(checked => { if (live) setSigning(checked) }).catch(() => {})
+    }).catch(() => { if (live) setSigning(null) })
+    return () => { live = false }
+  }, [login])
   async function turn(enable: boolean) {
-    setBusy(true); setError('')
-    try { setSigning(await invoke<Signing>('git_signing_set', { enable, title: 'Still' })) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
+    const wasOn = Boolean(signing?.enabled)
+    const result = await run('turning', () => invoke<Signing>('git_signing_set', { enable, title: 'Still', login }))
+    // Only when Rust reports signing really on with a public key (an error returns null).
+    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: git now signs new commits with it.' })
   }
-  // Only on request: restricts the key file to your account, then checks it. Nothing else changes.
-  async function protect() {
-    setBusy(true); setError('')
-    try { setSigning(await invoke<Signing>('git_signing_protect')) } catch (problem) { setError(String(problem)) } finally { setBusy(false) }
-  }
+  const view = describeSigning(signing, login)
   const protection = signing?.protection ?? ''
-  const outcome = signing?.github ?? ''
-  const manual = signing?.enabled && (outcome === 'no-token' || outcome === 'no-permission' || outcome.startsWith('failed'))
+  const stepMark = { done: '✓', failed: '✗', 'not-yet': '○', unknown: '?' } as const
+  const stepWord = { done: 'done', failed: 'not done', 'not-yet': 'not yet', unknown: 'not known' } as const
   return <>
-    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (signedIn ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (login ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
     <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
+    {action && <p className="help" role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
     {signing?.enabled && protection.startsWith('needed: ') && <div className="signing-key">
       <p className="help" role="alert">Other accounts on this computer may be able to read the signing key file ({protection.slice('needed: '.length)}). Still hasn't changed it.</p>
-      <div className="flex items-center gap-3 mt-1"><button className="text-btn" disabled={busy} onClick={() => { void protect() }}>Protect the key file</button></div>
+      <div className="flex items-center gap-3 mt-1"><button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('protecting', () => invoke<Signing>('git_signing_protect')) }}>Protect the key file</button></div>
     </div>}
-    {signing?.enabled && outcome === 'added' && <p className="help" role="status">Added to your GitHub account as a signing key. New commits show as Verified.</p>}
-    {signing?.enabled && outcome === 'already' && <p className="help" role="status">The key is already on your GitHub account. New commits show as Verified.</p>}
-    {manual && <div className="signing-key">
-      <p className="help">{outcome === 'no-permission' ? 'GitHub didn’t let Still add the key (the token needs “SSH signing keys: write”, or sign in through the browser again).' : outcome === 'no-token' ? 'Still isn’t signed in to GitHub, so add the key yourself.' : 'Couldn’t reach GitHub (' + outcome.replace('failed: ', '') + ').'}
-        {' '}On GitHub: Settings → SSH and GPG keys → New SSH key, with key type <b>Signing Key</b>, and paste:</p>
-      <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
-        <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).catch(() => {}) }}>Copy</button>
-        <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).catch(() => {}) }}>Open GitHub</button></div>
+    {view && <div className="signing-key" aria-live="polite">
+      <p className="help" role={view.ready ? 'status' : 'alert'}><b>{view.headline.text}</b></p>
+      <ul className="help">{view.steps.map(step => <li key={step.label}>{stepMark[step.state]} {step.label} ({stepWord[step.state]})</li>)}</ul>
+      {view.notes.map(note => <p key={note.text} className="help" role={note.tone === 'error' ? 'alert' : undefined}>{note.text}</p>)}
+      <div className="flex items-center gap-3 mt-1">
+        <button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('checking', async () => {
+          const checked = await invoke<Signing>('git_signing_check', { login })
+          // A check reports only GitHub's list; keep what the last attempt to add this same key said.
+          return { ...checked, github: checked.publicKey === signing?.publicKey ? signing?.github ?? '' : '' }
+        }) }}>Check again</button>
+        {view.offerRetry && <button className="text-btn" disabled={Boolean(busy)} onClick={() => { void run('adding', () => invoke<Signing>('git_signing_register', { title: 'Still', login })) }}>Try again</button>}
+        {view.offerKeyList && <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/keys' }).then(() => setAction({ tone: 'ok', text: 'Opened your SSH and GPG keys on GitHub in your browser. Signing keys are listed under “Signing keys”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/keys to see your keys.' })) }}>Open my keys on GitHub</button>}
+      </div>
+      {view.offerAdd && signing && <>
+        <p className="help">To add it yourself (if it isn’t already there): on GitHub, Settings → SSH and GPG keys → New SSH key, choose key type <b>Signing Key</b>, paste this public key, then come back and choose Check again.</p>
+        <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
+          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).then(() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })) }}>Copy</button>
+          <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).then(() => setAction({ tone: 'ok', text: 'Opened GitHub’s “Add new SSH key” page in your browser. Choose key type “Signing Key”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/ssh/new.' })) }}>Open GitHub</button></div>
+      </>}
     </div>}
     {error && <p className="help" role="alert">{error}</p>}
   </>

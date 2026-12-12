@@ -66,6 +66,9 @@
       "windows": {
         "installMode": "passive"
       }
+    },
+    "http": {
+      "scopeRedirects": true
     }
   }
 }

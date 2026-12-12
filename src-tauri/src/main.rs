@@ -3,6 +3,7 @@
 mod agent;
 mod backup;
 mod ai;
+mod ai_http;
 mod check;
 mod container;
 mod db;
@@ -55,6 +56,8 @@ fn main() {
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
         .manage(agent::Ops::default())
+        .manage(ai_http::Requests::default())
+        .manage(ai_http::DeviceFlows::default())
         .manage(quarantine::Gate::default())
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
@@ -63,6 +66,8 @@ fn main() {
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
             quarantine::startup(app.handle());
+            // Provider requests nobody reads any more are cleaned up in the background (Step 9).
+            ai_http::start_sweeper(app.handle());
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();
@@ -114,8 +119,14 @@ fn main() {
             ssh::ssh_set_password,
             ssh::ssh_command,
             ai::ai_key_status,
-            ai::ai_key_get,
             ai::ai_key_set,
+            ai_http::ai_fetch_start,
+            ai_http::ai_fetch_read,
+            ai_http::ai_fetch_cancel,
+            ai_http::github_device_start,
+            ai_http::github_device_poll,
+            ai_http::github_device_cancel,
+            ai_http::github_sign_in_token,
             run_env::run_env_index_open,
             run_env::run_env_index_choose,
             run_env::run_env_index_state,
@@ -229,7 +240,10 @@ fn main() {
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
+            git::git_signing_register,
+            git::git_signing_check,
             git::github_account_set,
+            git::github_account_signed_in,
             git::github_account_clear,
             git::git_commit_detail,
             ssh::ssh_forward_start,
@@ -254,6 +268,7 @@ fn main() {
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
                 ssh::shut_down(app);
+                ai_http::shut_down(app);
                 run_env::shutdown();
             }
         });
