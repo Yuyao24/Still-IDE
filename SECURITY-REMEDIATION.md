@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (latest implementation commit `072e1ee`, covered by the final audit; documentation-only commit `a0e428b` after it; both local. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message; CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `072e1ee` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; latest implementation commit `235c79c`, signing-key status and feedback, after the final audit; all local. The Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs` is not committed and not in this range. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests after an uncommitted Windows fix; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `235c79c` | |
 
 ---
 
@@ -1457,6 +1457,9 @@ server; not CI evidence)
 - macOS: no build or test has run (CI not run; the macOS target can't be checked locally).
 - The Windows update path (`ssh_before_update` before the installer) during a real update.
 
+Later, on the Step 9 branch: a Windows-only failure of the relay's connection-limit test and its fix
+(not yet committed). See "Step 7 relay fix for Windows" in Step 9.
+
 ---
 
 ## Step 8: Signing-key permissions (branch `security/step8-signing-key-permissions`; no CI run yet)
@@ -2037,8 +2040,10 @@ not necessarily the current one)
 | `de5fd11` | Provider error text redaction (`safeDetail()` in `src/ai.ts`). A rejected key (401/403) shows only Still's own message; DeepSeek's 401 text had shown the end of the key. Other provider texts (compatible errors, streamed errors, GitHub Models, Claude 400/API errors, pull requests) are filtered: masked fragments, key and token formats, `Bearer` values, values after credential words, addresses, emails, UUIDs and long opaque strings are hidden; 200-character cap. |
 | `ee7d853` | `safeDetail()` cuts input to 2 KB (`MAX_DETAIL_INPUT`) before any pattern runs, and patterns are anchored so they can't scan from every position (200,000 letters had taken 67 s; 1 MB now takes about 2 ms). Also hides values after "ending in", after an ellipsis, and quoted after "key". GitHub device-flow errors map known codes to fixed messages; GitHub's `error_description` and unknown codes are never shown. |
 | `58f7c92` | Provider error bodies (any status outside 200–299) are read only up to 32 KiB (`MAX_ERROR_BODY`): counted as chunks arrive (Content-Length never trusted); past the limit the request is cancelled in Rust and the body fails with a fixed error, so no cut-off JSON is parsed. Covers `compatError`, `githubError`, the pull-request view and the Anthropic SDK's own error read. A shared `readErrorBody()` enforces the same limit on any `Response`. Successful responses are not limited. |
-| `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. The latest implementation commit; the final audit covers the branch up to here. |
+| `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. The last commit the final audit covers (the latest implementation commit when the audit ran; `235c79c` came later). |
 | `a0e428b` | Documentation only (this record): the history, results and audit below. No application code, tests or configuration. |
+| `47928ca` | Documentation only (this record): which commits are implementation and which documentation, the last known remote state, and Linux, Windows and CI evidence kept apart. No application code, tests or configuration. |
+| `235c79c` | Signing-key status and feedback (details below, "Signing-key setup feedback"): GitHub's upload answers told apart; GitHub's public list of the account's signing keys checked without a token; new commands `git_signing_register` and `git_signing_check`, and `git_signing_set`, limited to the main window; a private key named by `user.signingkey` is never returned as the public key; Settings shows signing as ready only when GitHub lists the key. The latest implementation commit. Made after the final audit, which does not cover it. |
 
 **Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
 
@@ -2055,8 +2060,9 @@ not necessarily the current one)
   test isolation, not a confirmed fix for every earlier failure.
 - **After `072e1ee`:** `cargo test credential_manager_tests -- --test-threads=1`: 7 passed, 0
   failed. 20 sequential runs: 20/20 passed.
-- **Full Rust suite at the branch tip:** `cargo test`: 374 passed, 0 failed, 2 ignored. (Linux
-  runs 410: several tests are compiled only on one platform.)
+- **Full Rust suite at `072e1ee` (the branch tip at the time, before `235c79c`):** `cargo test`:
+  374 passed, 0 failed, 2 ignored. (Linux runs 410: several tests are compiled only on one
+  platform.)
 - **Clippy:** `cargo clippy --all-targets` completed with 16 warnings, all in code Step 9 didn't
   change (`container.rs`, `db.rs`, `docs.rs`, `history.rs`, `jdebug.rs`, `tools.rs`, `git.rs`
   line 603, `process.rs`, `projects.rs`, `ssh.rs`, `terminal.rs`); none in `ai.rs`, `ai_http.rs`
@@ -2073,6 +2079,51 @@ not necessarily the current one)
   the key. Check it in Settings → AI."; the exact wording seen was not reported.)
 - **Real provider:** DeepSeek chat returned a reply, streaming worked, and Stop interrupted the
   reply.
+- **Hanging Git credential helper (manual Test 3b): pass.** With the inherited helper list cleared
+  and only a helper that waits 60 seconds added, through a temporary `GIT_CONFIG_PARAMETERS`
+  environment override in one PowerShell window (no saved git configuration touched), Still
+  showed "Couldn't ask git for the signed-in GitHub account." No `sleep.exe`, `sh.exe` or
+  `git-credential-manager.exe` process was left running. The temporary override was removed
+  afterwards, and the saved Git configuration was unchanged.
+- **GitHub device-flow sign-in (manual Test 4): pass.** An incorrect Client ID produced "GitHub
+  didn't start the sign-in (404). Check the Client ID and that Device Flow is enabled on the app";
+  cancelling in Still returned to the signed-out state; denying the authorisation on GitHub showed
+  "Sign-in was cancelled on GitHub."; a successful authorisation showed "Signed in." and changed
+  the button to "Sign out", and the developer confirmed the correct GitHub account was connected.
+- **GitHub Models (manual Test 5): blocked, not run.** GitHub has retired GitHub Models, so no
+  live request could be made, and the developer has no GitHub Models token. This is an external
+  service retirement, not a failure of Still; no GitHub Models result is recorded as passed. See
+  "GitHub Models retired" below.
+- **Step 7 relay test before the Windows fix: failed.**
+  `ssh::step7_tests::at_most_32_connections_are_read_at_once_and_slots_come_back` failed every
+  time, also when run alone: with all 32 slots in use (count confirmed), the 33rd connection got an
+  empty reply instead of the rejection reply (`src/ssh.rs:2768` at the time). Full suite: 377
+  passed, 1 failed, 2 ignored. The results below were run with the uncommitted `ssh.rs` change
+  that ends refused connections normally instead of resetting them (not yet committed).
+- **SSH Step 7 tests:** 22 passed (the earlier 20 plus 2 new regression tests) in each of 20
+  consecutive runs (440/440).
+- **Full Rust suite (`235c79c` plus the uncommitted `ssh.rs` change):** `cargo test`: 380
+  passed, 0 failed, 2 ignored.
+- **Rust signing tests:** 11 passed.
+- **Clippy:** `cargo clippy --all-targets` completed successfully, with 16 existing warnings.
+- **Signing UI tests (Node):** `npm.cmd run test:signing`: 18/18 passed.
+- **GitHub signing key (manual): pass.** Registration of the signing key was confirmed for the
+  GitHub account `Yuyao24`, and a real commit to the README was pushed and shown as Verified on
+  GitHub.
+- **Pull-request comment (manual): not verified.** The comment input was enabled, but no comment
+  was submitted.
+
+**GitHub Models retired (external)**
+
+GitHub's changelog entry "GitHub Models is now retired", published 30 July 2026
+(https://blog.github.com/changelog/2026-07-30-github-models-is-now-retired/; checked during this
+update), says: "GitHub Models is now retired. The playground, model catalog, inference API, and
+bring your own key (BYOK) are no longer available to any customer, including existing customers
+with active usage." So Still's `github-models` provider (`models.github.ai`) can no longer be
+tested against the real service, and requests to it are expected to fail upstream. Its transport
+rules, credential separation and error handling remain covered by the automated tests (local
+stand-ins only). Whether to keep, hide or remove the GitHub Models provider in Still is a product
+decision for a separate change; nothing was changed in Step 9 for it.
 
 **Development change not yet committed: Vite watcher**
 
@@ -2104,8 +2155,14 @@ own (it is what made the Windows desktop run possible). The frontend never impor
 
 **Final audit at `072e1ee`**
 
-`072e1ee` is the latest implementation commit the audit covers. `a0e428b` came after it and changes
-only this document, so the audit's findings apply to it unchanged.
+`072e1ee` is the latest implementation commit the audit covers. `a0e428b` and `47928ca` came after
+it and change only this document, so the audit's findings apply to them unchanged. `235c79c`
+(signing-key status and feedback) changes application code and came after this audit: **the audit
+does not cover it** (see "Signing-key setup feedback" and "Review of `235c79c` and the Step 7 relay
+fix" below). Nor does it cover the uncommitted Step 7 relay fix in `src-tauri/src/ssh.rs`.
+
+File and line numbers in the Low items below refer to `072e1ee`; later commits have moved some (for
+example, the `git.rs` 1046 item is at line 1068 in `235c79c`).
 
 No Critical, High or Medium findings. Checked against the code: provider requests go through Rust
 while SDKs and parsing stay in JavaScript; the seven approved hosts; HTTPS only, no IP address,
@@ -2131,7 +2188,8 @@ items (accepted for now, each with a known fix):
 - Older than Step 9: a key typed into Settings reaches Rust as a plain `String` in `ai_key_set`
   (`src-tauri/src/ai.rs` 65; from Step 1).
 
-**Signing-key setup feedback** (follow-up on this branch, after a Windows manual test)
+**Signing-key setup feedback** (commit `235c79c`, on this branch, after a Windows manual test; made
+after the final audit, so not covered by it)
 
 On Windows, adding Still's signing key failed because the personal access token lacked "SSH signing
 keys: write"; the key was then added by hand, GitHub said it was "already in use", and Settings kept
@@ -2168,22 +2226,100 @@ showing Copy and Open GitHub with no way to confirm whether the key was on the a
   new key, never key material in a message); a desktop check of the signing section (10/10, throwaway
   home, nobody contacted). Mutation checks: treating "accepted" or "already in use" as ready, or offering
   Copy/Open after "already in use", make `test:signing` fail.
+- **Local results for `235c79c`** (Linux container; not CI evidence): at the commit, `cargo test`
+  414 passed, 0 failed, 2 ignored; `npm run test:signing` 18/18; TypeScript check passed; Clippy
+  16 existing warnings, none in the changed code; the Windows target (`x86_64-pc-windows-gnu`)
+  compiled (compile only, nothing run). Before the last change in the commit (the private-key
+  check): the desktop check of the signing section 10/10; `test:sensitive` 79/79, `test:agent`
+  35/35, `test:run-env` 39/39, `test:provider-fetch` 100/100; production build passed. Rerun with
+  the uncommitted Step 7 relay fix in the tree: `cargo test -- signing_tests sensitive_commands`
+  17/17, `npm run test:signing` 18/18, TypeScript check passed.
 - **Manual check (Windows, to do):** with signing on and signed in, open Settings → Projects: it should
   say "Signing is ready" if the key is on the account (the reported case), or explain what is missing.
   With a token lacking the permission, the message should name "SSH signing keys: Read and write" and
   offer Try again; after adding the key by hand, Check again should report it as confirmed and stop
   showing Copy and Open GitHub.
+  Reported result (Windows, by hand, not CI): registration confirmed for the account `Yuyao24` and
+  a README commit shown as Verified on GitHub (see the Windows results). The permission error with
+  a personal access token lacking "SSH signing keys: write" was seen with the earlier flow, before
+  `235c79c` (the report above). The new flow has not been tried on Windows or against GitHub with
+  such a token; its handling of that answer (`no-permission` and the message naming the
+  permission) is covered only by the automated tests, against a local stand-in.
+
+**Step 7 relay fix for Windows** (`src-tauri/src/ssh.rs`; **not committed**, so not in the
+commit range above)
+
+- **Failure:** on Windows, `ssh::step7_tests::at_most_32_connections_are_read_at_once_and_slots_come_back`
+  failed every time (see the Windows results above): with all 32 connection slots in use, the 33rd
+  connection got an empty reply instead of the rejection reply.
+- **Root cause:** a connection refused for having no free slot is never read. The relay wrote the
+  rejection reply and closed the socket while the client's request was still unread, or before it
+  had arrived. Closing a TCP socket with unread data, or receiving data after closing, makes the
+  system reset the connection instead of ending it normally. On Linux the client keeps the reply it
+  had already received; on Windows a reset discards data the client has received but not yet
+  read, so the reply was lost. Confirmed on Linux: in that case the client's socket was left with a
+  reset error after it read the reply, and not when the client sent nothing. The Windows half
+  (discarding unread data on a reset) is documented system behaviour, consistent with the empty
+  reply; it was not traced on Windows.
+- **Design:** after the reply, only the sending side is ended, so the client sees the reply and
+  then the end of the stream at once (rejection stays immediate). The connection is then handed to
+  a `Closer`, which reads and discards what the client sends and closes once the client has closed,
+  or after 2 seconds (`LINGER`), or once more than 8 KiB (`MAX_REQUEST`) has been read, whichever
+  comes first. At most 256 connections (`MAX_LINGERING`) wait, served by one thread; beyond that, or
+  if the thread can't start, a connection is closed at once as before. Waiting connections hold no
+  connection slot and are never authenticated; what they send is never parsed. Closing the relay
+  closes them all. Every rejection path uses it (refused at once, throttled, throttle full or
+  closed). Unchanged: the 32-connection limit, the identical rejection reply, the throttle.
+- **Regression tests (2 new):** `a_refused_connection_ends_normally_whenever_its_request_arrives`
+  (all slots full; the request sent at once and only after the reply; requires the full reply, a
+  normal end of stream and no reset) and `rejected_connections_wait_to_close_within_bounds` (at most
+  256 waiting, all closed after 2 seconds even if the client stays open, a client that keeps sending
+  closed after 8 KiB, nothing kept after the relay closes). With the old close put back, both fail
+  on Linux ("the relay reset the connection").
+- **Linux results** (Linux container; not CI evidence): Step 7 tests 22/22, and 22/22 in each of
+  20 consecutive runs (440/440); `cargo test` 416 passed, 0 failed, 2 ignored; Clippy 16 existing
+  warnings; the Windows target compiled (compile only).
+- **Windows results** (run by hand and reported; not CI evidence): see the Windows results above
+  (Step 7 tests 440/440 over 20 runs; full suite 380 passed, 0 failed, 2 ignored).
+
+**Review of `235c79c` and the Step 7 relay fix** (read-only, by the same assistant that wrote
+both changes, so not an independent audit)
+
+No Critical, High or Medium findings. Checked:
+- **Signing key:** the token goes only to `https://api.github.com` (the address is fixed in Rust).
+  The key-list check sends no token. `ureq` drops the `Authorization` header on redirects (its
+  default, `RedirectAuthHeaders::Never`). The login is checked (letters, digits, hyphens, at most 39)
+  before it is put in the address. The three signing commands are limited to the main window.
+  Answers are read with limits (64 KiB, 1 MiB) and a 15-second limit. Only fixed result words reach
+  the page, never GitHub's text. Only a public key line is ever returned, uploaded or shown.
+- **Relay fix:** the drain is limited in time, bytes, count and threads, as above. Draining reads
+  only from connections that already got the rejection reply, and never parses what it reads.
+- Low, accepted:
+  - The key-list check reads only the first 100 keys, so an account with more could show the key as
+    missing.
+  - The login sent by the page is used for the check when it is valid, so a page that names another
+    account changes only what Settings shows. Nothing is sent with a credential, and a compromised
+    page is outside this step (M1).
+  - The `Bearer` header string is an ordinary copy of the token, as in the earlier GitHub requests.
+  - A client that keeps the connection open past 2 seconds and keeps sending can still get a reset.
+    It already has the reply and the end of the stream by then.
+  - The new reset check relies on how Linux reports a reset (a pending socket error). On macOS it
+    has not run.
 
 **Unverified** (manual checks still needed; no CI run)
 
-- **Windows:** GitHub sign-in through Git Credential Manager (a signed-in account is read, no
-  console window flashes); a hanging credential helper is stopped in about 10 s with no `git.exe`
-  left running; the signing-key setup feedback above, with and without a signed-in account and
-  with a token lacking "SSH signing keys: write".
-- **GitHub:** device-flow sign-in (including a wrong Client ID); pasted-token sign-in; the
+- **Windows:** the signed-in account read through Git Credential Manager for pull requests
+  (private repository list, files and a comment, with no console window flashing); the
+  signing-key setup feedback above, with and without a signed-in account and with a token lacking
+  "SSH signing keys: write". (The hanging-helper check passed, and the signing key was confirmed on
+  GitHub with a Verified commit; see the Windows results above.)
+- **GitHub:** pasted-token sign-in (including a revoked token rejected by GitHub); the
   pull-request view listing, showing files and commenting, signed in (private repository) and
-  signed out (public repository, no credential sent).
-- **Providers other than DeepSeek:** GitHub Models requests; model lists; inline suggestions; a
-  wrong key shows Still's own "rejected the key" message.
+  signed out (public repository, no credential sent). (Device-flow sign-in passed; see above. On
+  Windows the comment input was enabled, but no comment was submitted, so submitting a comment is
+  unverified.)
+- **Providers other than DeepSeek:** model lists and inline suggestions with a real provider; a
+  wrong key shows Still's own "rejected the key" message. GitHub Models can no longer be tested
+  (retired upstream, see above).
 - **macOS:** no build or test has run.
 - **CI:** no run for any Step 9 commit.
