@@ -13,11 +13,20 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-http = "2"
 tauri-plugin-clipboard-manager = "2"
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+# Linux: the Secret Service (sync, pure-Rust crypto) is used directly for run environment variables,
+# because the kernel keyring behind "linux-native" keeps nothing across a reboot.
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native", "sync-secret-service", "crypto-rust"] }
+# Zeroes run variables, ticket nonces and digests in memory when dropped (already locked as 1.9.2).
+zeroize = "1.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portable-pty = "0.9"
 ureq = { version = "3", features = ["json"] }
+# Step 9: provider requests go through Rust (ai_http.rs). The same reqwest version and features the
+# HTTP plugin already uses (no new package), plus tokio and url, already in the build.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "system-proxy"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+url = "2"
 regex = "1"
 trash = "5"
 shell-words = "1"
@@ -27,3 +36,28 @@ postgres = "0.19"
 tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
+
+# Hashes and random ids for the assistant's approved file operations (the ring version rustls already uses).
+ring = "0.17"
+# Constant-time comparison of the SSH prompt relay's token (ssh.rs; already in Cargo.lock through rustls).
+subtle = "2.6"
+
+# Opening files without following links, and asking where an open file really is (safe_fs.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The same windows-sys version keyring already uses: open-file checks and handle-based renames for the
+# assistant's file operations (safe_fs.rs); access lists for the commit-signing key (key_protect.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp"] }
+
+# Already locked through keyring (no new package): asks whether the default collection is locked
+# without prompting (background maintenance is skipped then); tests also create duplicate items
+# and lock the collection for the real Secret Service edge-case tests.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
+
+# Windows-only test additions: reading a test credential's persistence from Credential Manager.
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }

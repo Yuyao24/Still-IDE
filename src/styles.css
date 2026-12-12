@@ -181,6 +181,7 @@ button.chrome-branch:hover { color: var(--ink); }
 .tree-row:hover, .outline-symbol:hover { background: var(--hover); color: var(--ink); }
 .tree-row.is-active { background: var(--selection); color: var(--ink); font-weight: 500; }
 .tree-row .tree-name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.tree-row .tree-tag { flex: none; margin-left: 6px; color: var(--muted); font-size: 10.5px; }
 .tree-row .tree-mark { font: 11px var(--font-mono); min-width: 14px; text-align: center; color: var(--amber); }
 .tree-row .tree-mark.untracked { color: var(--green); }
 .tree-chev { width: 12px; flex: 0 0 12px; color: var(--faint); }
@@ -855,6 +856,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .chat-approval { border: 1px solid var(--ink); background: var(--editor); display: flex; flex-direction: column; animation: rise var(--base) var(--ease); }
 .chat-approval-title { padding: 9px 12px; font-weight: 500; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .chat-approval-title small { color: var(--muted); font: 11px var(--font-mono); margin-left: 6px; }
+.chat-approval-warning { margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; line-height: 1.5; }
 .chat-diff, .chat-command { margin: 0; padding: 8px 0; max-height: 260px; overflow: auto; font: 11.5px/1.6 var(--font-mono); white-space: pre; }
 .chat-command { padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-diff span { display: block; padding: 0 12px; }
@@ -1286,6 +1288,11 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .run-config .run-env { font: 12.5px/1.6 var(--font-mono); resize: vertical; min-height: 96px; }
 .run-config .field-error { color: var(--red); font-size: 12px; margin: -8px 0 10px; }
 .run-config .sheet-note, .sheet-note { color: var(--muted); font-size: 12px; line-height: 1.5; margin-bottom: 12px; }
+.run-config .run-env-warning { color: var(--ink); border-left: 2px solid var(--amber); padding-left: 8px; }
+.run-config .run-env-conflict { margin-bottom: 12px; }
+.run-config .run-env-conflict .field-error { margin: 0 0 8px; }
+.run-config .run-env-choice { display: block; font-size: 12.5px; margin-bottom: 8px; cursor: pointer; }
+.run-config .run-env-version { font: 12px/1.5 var(--font-mono); margin: 4px 0 0 22px; padding: 6px 8px; max-height: 96px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap; }
 .tests-filter.is-next { margin-left: 12px; }
 .cm-inlay-hint { display: inline-block; padding: 0 3px; margin: 0 1px; color: var(--muted); background: color-mix(in srgb, var(--ink) 5%, transparent); font-family: var(--font-sans); font-size: 0.8em; line-height: 1.35; vertical-align: 1px; user-select: none; }
 .cm-inlay-hint.pad-left { margin-left: 4px; }

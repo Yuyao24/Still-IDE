@@ -4,7 +4,7 @@
 //! Dev Containers CLI (`devcontainer`) is installed, Still lets it bring the container up, so
 //! features and Docker Compose setups work as well.
 use crate::{
-    process::{command, parse_args, project_env, Jobs},
+    process::{command, parse_args, Jobs},
     tests::{emit_report, jacoco_reports, java_sources, parse_coverage, parse_jacoco, parse_junit, TestResult, GRADLE_JACOCO, JACOCO},
     tools::find,
     workspace::{relative, root, Result},
@@ -286,6 +286,122 @@ pub async fn container_stop(app: AppHandle, root_path: String, remove: Option<bo
     }).await.map_err(err)?
 }
 
+/// A Docker command addressed only by `pin` (`--host …` or `--context …`): `DOCKER_HOST` and
+/// `DOCKER_CONTEXT` are removed from its environment, so the flags alone choose the daemon.
+fn pinned_command(docker: &Path, cwd: &Path, pin: &[String]) -> std::process::Command {
+    let mut cmd = command(docker, cwd);
+    cmd.env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .args(pin);
+    cmd
+}
+
+fn docker_text(mut cmd: std::process::Command) -> Option<String> {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn context_meta_digest() -> String {
+    let base = std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| crate::projects::dirs_home().map(|home| home.join(".docker")));
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(meta) = base.map(|base| base.join("contexts").join("meta")) {
+        let mut stack = vec![meta];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    parts.push(format!(
+                        "{}={}",
+                        path.to_string_lossy(),
+                        crate::run_env::hex(&crate::run_env::sha256(&bytes))
+                    ));
+                }
+            }
+        }
+    }
+    parts.sort();
+    crate::run_env::digest(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The daemon and container a dev-container launch reaches. The daemon the person's environment
+/// selects (Docker's own precedence) must be the one the explicit pin reaches, by engine id; Still
+/// never relies on its own reading of Docker's precedence rules.
+pub fn daemon_identity(
+    cwd: &Path,
+) -> std::result::Result<crate::run_env::dest::DockerIdentity, crate::run_env::Block> {
+    use crate::run_env::Block;
+    let fail = || Block::new("container-unknown");
+    let config = load(cwd).ok_or_else(fail)?;
+    let docker = docker().ok_or_else(fail)?;
+    let mut user = command(&docker, cwd);
+    user.args(["info", "--format", "{{.ID}}"]);
+    let user_engine = docker_text(user)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(fail)?;
+    let pin: Vec<String> = match std::env::var("DOCKER_HOST") {
+        Ok(host) if !host.trim().is_empty() => vec!["--host".into(), host],
+        _ => {
+            let mut show = command(&docker, cwd);
+            show.args(["context", "show"]);
+            let name = docker_text(show)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(fail)?;
+            vec!["--context".into(), name]
+        }
+    };
+    let mut pinned = pinned_command(&docker, cwd, &pin);
+    pinned.args(["info", "--format", "{{.ID}}"]);
+    let pinned_engine = docker_text(pinned)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(fail)?;
+    if pinned_engine != user_engine {
+        return Err(fail());
+    }
+    let mut ps = pinned_command(&docker, cwd, &pin);
+    ps.args([
+        "ps",
+        "-a",
+        "--filter",
+        &format!("label={}", label(cwd)),
+        "--format",
+        "{{.ID}} {{.State}}",
+    ]);
+    let listing = docker_text(ps).ok_or_else(fail)?;
+    let (id, state) = listing
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(' '))
+        .ok_or_else(fail)?;
+    if state.trim() != "running" {
+        return Err(fail());
+    }
+    let mut inspect = pinned_command(&docker, cwd, &pin);
+    inspect.args(["inspect", "--format", "{{.Id}}", id]);
+    let container = docker_text(inspect)
+        .filter(|full| full.len() >= 12)
+        .ok_or_else(fail)?;
+    Ok(crate::run_env::dest::DockerIdentity {
+        binary: docker.to_string_lossy().into_owned(),
+        pin,
+        user_engine,
+        pinned_engine,
+        meta_digest: context_meta_digest(),
+        container,
+        exec_user: config.value["remoteUser"].as_str().map(String::from),
+        workspace: workspace_folder(&config, cwd),
+    })
+}
+
 /// The running container for a project, or why there isn't one.
 fn running(cwd: &Path) -> Result<(PathBuf, String, String, Option<String>)> {
     let config = load(cwd).ok_or("This project has no dev container.")?;
@@ -301,12 +417,38 @@ fn quote(value: &str) -> String { format!("'{}'", value.replace('\'', "'\\''")) 
 /// Runs a file inside the dev container, with input, output and Stop like a local run.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn container_run(app: AppHandle, jobs: State<Jobs>, id: String, root_path: String, path: String, args: Option<String>, env: Option<String>, dotenv: Option<bool>) -> Result<()> {
+pub fn container_run(
+    app: AppHandle,
+    jobs: State<Jobs>,
+    id: String,
+    root_path: String,
+    path: String,
+    args: Option<String>,
+    env_token: String,
+    legacy_proof: Option<String>,
+) -> Result<()> {
     let cwd = root(&root_path)?;
-    let (docker, container, workspace, user) = running(&cwd)?;
     let rel = relative(&path)?.to_string_lossy().replace('\\', "/");
     let args = parse_args(args)?;
-    let vars = project_env(&cwd, dotenv.unwrap_or(true), env.as_deref());
+    let target = crate::run_env::FileRef {
+        root: root_path.clone(),
+        host_id: None,
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Run,
+        "container",
+    )?;
+    // The daemon and container used are exactly the ones the ticket was redeemed for.
+    let identity =
+        daemon_identity(&cwd).map_err(|block| format!("Not started: RUNENV:{}", block.code))?;
+    if identity.digest() != permit.target_digest() {
+        return Err("Not started: RUNENV:binding-mismatch".into());
+    }
     let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
     let runner = match extension.as_str() {
         "py" => "python3 -u",
@@ -321,10 +463,28 @@ pub fn container_run(app: AppHandle, jobs: State<Jobs>, id: String, root_path: S
     };
     let line = format!("{runner} {}{}", quote(&rel), args.iter().map(|arg| format!(" {}", quote(arg))).collect::<String>());
     jobs.start(app, id, true, move |job| {
+        job.use_permit(permit, None);
         job.emit("command", format!("$ (dev container) {line}\n"));
-        let mut cmd = exec_base(&docker, &cwd, &container, &workspace, user.as_deref(), true, &vars);
-        cmd.args(["sh", "-c", &line]);
-        let (code, _) = job.run(&mut cmd, false)?;
+        let mut cmd = pinned_command(Path::new(&identity.binary), &cwd, &identity.pin);
+        cmd.arg("exec").arg("-i").args(["-w", &identity.workspace]);
+        if let Some(user) = &identity.exec_user {
+            cmd.args(["-u", user]);
+        }
+        // The variables go on Docker's command line as `-e` (documented); the permit checks the spawn.
+        job.with_permit(|text, dotenv| {
+            for (key, value) in crate::run_env::launch::project_env(&cwd, dotenv, text) {
+                // Built at its final size and zeroed when dropped (`Command` keeps its own copy).
+                let mut pair = zeroize::Zeroizing::new(String::with_capacity(
+                    key.len() + 1 + value.as_bytes().len(),
+                ));
+                pair.push_str(&key);
+                pair.push('=');
+                pair.push_str(value.as_str());
+                cmd.arg("-e").arg(pair.as_str());
+            }
+        });
+        cmd.arg(&identity.container).args(["sh", "-c", &line]);
+        let (code, _) = job.run_last(&mut cmd, false)?;
         Ok((code, Vec::new()))
     })
 }

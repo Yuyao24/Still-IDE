@@ -1,0 +1,11 @@
+{
+  "about": "Shared by Rust (tests_r9.rs: the keys judged against a record) and the page (scripts/check-run-env.mjs: the revisions remembered give exactly these keys). Each case: the revisions one window remembered, in order; the key it then holds; a record found at start-up; the status Rust gives it.",
+  "cases": [
+    { "name": "same lineage, record ahead of the key", "remember": [{ "lineage": "L1", "seq": 5, "sum": "s5", "predecessors": [] }], "key": { "lineage": "L1", "seq": 5, "sum": "s5", "retired": [] }, "index": { "lineage": "L1", "seq": 7, "predecessors": [] }, "status": "ok" },
+    { "name": "same lineage, record behind the key", "remember": [{ "lineage": "L1", "seq": 9, "sum": "s9", "predecessors": [] }], "key": { "lineage": "L1", "seq": 9, "sum": "s9", "retired": [] }, "index": { "lineage": "L1", "seq": 7, "predecessors": [] }, "status": "index-regressed" },
+    { "name": "a key is never lowered", "remember": [{ "lineage": "L1", "seq": 5, "sum": "s5", "predecessors": [] }, { "lineage": "L1", "seq": 3, "sum": "s3", "predecessors": [] }], "key": { "lineage": "L1", "seq": 5, "sum": "s5", "retired": [] }, "index": { "lineage": "L1", "seq": 5, "predecessors": [] }, "status": "ok" },
+    { "name": "a followed successor retires its predecessor", "remember": [{ "lineage": "L1", "seq": 5, "sum": "s5", "predecessors": [] }, { "lineage": "L2", "seq": 6, "sum": "t6", "predecessors": ["L1"] }], "key": { "lineage": "L2", "seq": 6, "sum": "t6", "retired": ["L1"] }, "index": { "lineage": "L1", "seq": 8, "predecessors": [] }, "status": "index-regressed" },
+    { "name": "a record that lists the key's lineage as a predecessor", "remember": [{ "lineage": "L1", "seq": 5, "sum": "s5", "predecessors": [] }], "key": { "lineage": "L1", "seq": 5, "sum": "s5", "retired": [] }, "index": { "lineage": "L2", "seq": 3, "predecessors": ["L1"] }, "status": "ok" },
+    { "name": "an unrelated record", "remember": [{ "lineage": "L1", "seq": 5, "sum": "s5", "predecessors": [] }], "key": { "lineage": "L1", "seq": 5, "sum": "s5", "retired": [] }, "index": { "lineage": "L3", "seq": 9, "predecessors": [] }, "status": "index-lineage-conflict" }
+  ]
+}

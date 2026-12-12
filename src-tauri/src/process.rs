@@ -275,7 +275,15 @@ impl Jobs {
         *active = Some((id.clone(), cancelled.clone(), input.clone()));
         let state = self.clone();
         thread::spawn(move || {
-            let job = Job { app, id, cancelled, interactive, input, env: Mutex::new(Vec::new()) };
+            let job = Job {
+                app,
+                id,
+                cancelled,
+                interactive,
+                input,
+                permit: Mutex::new(None),
+                dotenv: Mutex::new(Vec::new()),
+            };
             let started = std::time::Instant::now();
             let (code, diagnostics) = match operation(&job) {
                 Ok(result) => result,
@@ -307,13 +315,18 @@ pub struct Job {
     cancelled: Arc<AtomicBool>,
     interactive: bool,
     input: Input,
-    /// Environment variables for every program this job starts (the project's .env and the run's own).
-    env: Mutex<Vec<(String, String)>>,
+    /// A launch's run variables: the permit redeemed from the page's ticket, and (for programs
+    /// started on this computer) the folder whose `.env` file is loaded with them. Every process
+    /// this job starts goes through the permit's state check while it holds one.
+    permit: Mutex<Option<(crate::run_env::launch::LaunchPermit, Option<PathBuf>)>>,
+    /// The project's `.env` variables for jobs without run variables (the test runner).
+    dotenv: Mutex<Vec<(String, String)>>,
 }
 
-/// Variables from a .env file (KEY=VALUE lines; `export`, comments and quotes allowed) and from
-/// the run configuration (same format), the run configuration winning.
-pub fn project_env(cwd: &Path, dotenv: bool, extra: Option<&str>) -> Vec<(String, String)> {
+/// Variables from the project's .env file only (KEY=VALUE lines; `export`, comments and quotes
+/// allowed), for the test runner. Run variables never come through here: they only reach a process
+/// through a launch permit (`run_env::launch`).
+pub fn project_env(cwd: &Path, dotenv: bool) -> Vec<(String, String)> {
     let parse = |text: &str| -> Vec<(String, String)> {
         text.lines().filter_map(|line| {
             let line = line.trim();
@@ -327,9 +340,13 @@ pub fn project_env(cwd: &Path, dotenv: bool, extra: Option<&str>) -> Vec<(String
             Some((key.to_owned(), value.replace("\\n", "\n")))
         }).collect()
     };
-    let mut vars = if dotenv { std::fs::read_to_string(cwd.join(".env")).map(|text| parse(&text)).unwrap_or_default() } else { Vec::new() };
-    if let Some(extra) = extra { vars.extend(parse(extra)); }
-    vars
+    if dotenv {
+        std::fs::read_to_string(cwd.join(".env"))
+            .map(|text| parse(&text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn stream(mut reader: impl Read, job: &Job, kind: &'static str, capture: bool) -> String {
@@ -367,12 +384,86 @@ impl Job {
         self.input.clone()
     }
 
-    pub fn use_env(&self, vars: Vec<(String, String)>) {
-        if let Ok(mut env) = self.env.lock() { *env = vars; }
+    /// Hands the job a launch permit. `env_dir` is the project folder for programs started on this
+    /// computer (the variables go into their environment); None for SSH and container launches,
+    /// which put them on their own command line (see `with_permit`).
+    pub fn use_permit(
+        &self,
+        permit: crate::run_env::launch::LaunchPermit,
+        env_dir: Option<PathBuf>,
+    ) {
+        if let Ok(mut slot) = self.permit.lock() {
+            *slot = Some((permit, env_dir));
+        }
     }
 
-    pub fn env_vars(&self) -> Vec<(String, String)> {
-        self.env.lock().map(|env| env.clone()).unwrap_or_default()
+    /// `.env` variables for a job that has no run variables (the test runner).
+    pub fn use_dotenv(&self, vars: Vec<(String, String)>) {
+        if let Ok(mut slot) = self.dotenv.lock() {
+            *slot = vars;
+        }
+    }
+
+    /// Reads the permit's variables and `.env` setting (to build an SSH or container command line).
+    pub fn with_permit<T>(&self, read: impl FnOnce(&str, bool) -> T) -> Option<T> {
+        let slot = self.permit.lock().ok()?;
+        slot.as_ref()
+            .map(|(permit, _)| read(permit.text(), permit.dotenv()))
+    }
+
+    /// Starts a process. With a permit, the variables are applied and the permit's state check runs
+    /// under the shared index lock, spawning while it holds; a refusal drops (zeroes) the permit.
+    /// `last` drops it after a successful spawn: no later process of this job needs the variables.
+    pub fn spawn_child(&self, cmd: &mut Command, last: bool) -> Result<std::process::Child> {
+        let not_found = |cmd: &Command, error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!(
+                "{} was not found. Install it or add it to PATH.",
+                cmd.get_program().to_string_lossy()
+            ),
+            _ => err(error),
+        };
+        let mut slot = self.permit.lock().map_err(err)?;
+        let Some((permit, env_dir)) = slot.as_ref() else {
+            drop(slot);
+            if let Ok(vars) = self.dotenv.lock() {
+                for (key, value) in vars.iter() {
+                    cmd.env(key, value);
+                }
+            }
+            return cmd.spawn().map_err(|error| not_found(cmd, error));
+        };
+        let vars = env_dir
+            .as_ref()
+            .map(|dir| crate::run_env::launch::project_env(dir, permit.dotenv(), permit.text()))
+            .unwrap_or_default();
+        for (key, value) in &vars {
+            cmd.env(key, value.as_str());
+        }
+        let mut failure = None;
+        let result = permit.spawn(|| {
+            cmd.spawn()
+                .inspect_err(|error| failure = Some(error.kind()))
+        });
+        drop(vars);
+        match result {
+            Ok(child) => {
+                if last {
+                    slot.take();
+                }
+                Ok(child)
+            }
+            Err(block) => {
+                slot.take();
+                if block.code == "spawn-failed" {
+                    let error = std::io::Error::from(failure.unwrap_or(std::io::ErrorKind::Other));
+                    return Err(not_found(cmd, error));
+                }
+                Err(format!(
+                    "Not started: {}",
+                    crate::run_env::launch::launch_message(&block)
+                ))
+            }
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -384,23 +475,28 @@ impl Job {
     }
 
     pub fn run(&self, cmd: &mut Command, capture_stderr: bool) -> Result<(i32, String)> {
+        self.run_spawned(cmd, capture_stderr, false)
+    }
+
+    /// Like `run`, for the last process of a launch that needs its variables.
+    pub fn run_last(&self, cmd: &mut Command, capture_stderr: bool) -> Result<(i32, String)> {
+        self.run_spawned(cmd, capture_stderr, true)
+    }
+
+    fn run_spawned(
+        &self,
+        cmd: &mut Command,
+        capture_stderr: bool,
+        last: bool,
+    ) -> Result<(i32, String)> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok((130, String::new()));
         }
         if self.interactive {
             cmd.stdin(Stdio::piped());
         }
-        for (key, value) in self.env_vars() {
-            cmd.env(key, value);
-        }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => format!("{} was not found. Install it or add it to PATH.", cmd.get_program().to_string_lossy()),
-                _ => err(error),
-            })?;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = self.spawn_child(cmd, last)?;
         if let (Some(stdin), Ok(mut slot)) = (child.stdin.take(), self.input.lock()) {
             *slot = Some(stdin);
         }
@@ -547,7 +643,7 @@ fn run_java(
     }
     let class = compiled.class;
     job.emit("command", format!("$ java -cp bin {class}{}\n", display_args(args)));
-    let (code, _) = job.run(
+    let (code, _) = job.run_last(
         command(compiled.runtime, cwd).args(["-Dfile.encoding=UTF-8", "-cp", "bin", &class]).args(args),
         false,
     )?;
@@ -578,8 +674,8 @@ pub fn run_file(
     id: String,
     build_only: bool,
     args: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
     let file = resolve(&cwd, &path)?;
@@ -587,9 +683,27 @@ pub fn run_file(
         return Err("Select a source file to run.".into());
     }
     let args = parse_args(args)?;
-    let vars = project_env(&cwd, dotenv.unwrap_or(true), env.as_deref());
+    let op = if build_only {
+        crate::run_env::launch::Op::Build
+    } else {
+        crate::run_env::launch::Op::Run
+    };
+    let target = crate::run_env::FileRef {
+        root: root_path.clone(),
+        host_id: None,
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        op,
+        "local",
+    )?;
+    let env_dir = cwd.clone();
     jobs.start(app, id, true, move |job| {
-        job.use_env(vars);
+        job.use_permit(permit, Some(env_dir));
         let input = Path::new(".").join(relative(&path)?);
         let extension = file.extension().and_then(|part| part.to_str()).unwrap_or_default().to_lowercase();
         match extension.as_str() {
@@ -609,7 +723,7 @@ pub fn run_file(
                 if !build_only {
                     cmd.args(&args);
                 }
-                let (code, _) = job.run(&mut cmd, false)?;
+                let (code, _) = job.run_last(&mut cmd, false)?;
                 Ok((code, Vec::new()))
             }
             "java" => run_java(job, &cwd, &file, &path, build_only, &args),
@@ -623,7 +737,7 @@ pub fn run_file(
                     job.emit("command", format!("$ node {path}{}\n", display_args(&args)));
                     cmd.arg(input).args(&args);
                 }
-                let (code, _) = job.run(&mut cmd, false)?;
+                let (code, _) = job.run_last(&mut cmd, false)?;
                 Ok((code, Vec::new()))
             }
             "sh" | "bash" if !cfg!(windows) => {
@@ -635,7 +749,7 @@ pub fn run_file(
                     job.emit("command", format!("$ bash {path}{}\n", display_args(&args)));
                     cmd.arg(input).args(&args);
                 }
-                let (code, _) = job.run(&mut cmd, false)?;
+                let (code, _) = job.run_last(&mut cmd, false)?;
                 Ok((code, Vec::new()))
             }
             "go" => {
@@ -647,7 +761,7 @@ pub fn run_file(
                     job.emit("command", format!("$ go run {path}{}\n", display_args(&args)));
                     cmd.arg("run").arg(input).args(&args);
                 }
-                let (code, _) = job.run(&mut cmd, false)?;
+                let (code, _) = job.run_last(&mut cmd, false)?;
                 Ok((code, Vec::new()))
             }
             _ => Err("Run supports Python, Java, JavaScript, Go, and shell files.".into()),

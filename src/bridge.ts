@@ -6,6 +6,8 @@ import readme from '../src-tauri/sample/README.md?raw'
 import orbitTest from '../src-tauri/sample/test_orbit.py?raw'
 import requirements from '../src-tauri/sample/requirements.txt?raw'
 import gitignore from '../src-tauri/sample/gitignore.txt?raw'
+import { sensitiveHint } from './sensitive'
+import { argsKey, forgetProject as forgetRunEnv, legacyKey } from './runEnv'
 
 export interface Workspace { root: string; name: string; sample?: boolean; remote?: string; hostName?: string; /** A single file opened on its own (relative to root). */ file?: string }
 export interface Entry { name: string; path: string; directory: boolean }
@@ -56,9 +58,18 @@ export function textHash(text: string) {
 }
 
 /** Unsaved edits kept outside the project, so closing Still or a crash loses nothing. */
-export interface BackupEntry { path: string; contents: string; base: string; time: number }
+/** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in backups from
+ *  released versions). `unverified` (only on read): Rust couldn't check it, so it's restored only after
+ *  Rust's own check of the file succeeds. */
+export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean }
+/** What a backup write did: entries not kept (`protected`: may hold secrets; `unreadable`) and paths kept
+ *  without a check (project folder unavailable, or a check that couldn't run). */
+export interface BackupReport { dropped: { path: string; reason: 'protected' | 'unreadable' }[]; unverified: string[] }
 export const backups = {
-  write: (key: string, entries: BackupEntry[]) => desktop ? invoke<void>('backup_write', { key, entries: JSON.stringify(entries) }) : Promise.resolve(),
+  /** `settled`: unverified entries the editor has dealt with after Rust checked them, no longer carried. */
+  write: (key: string, entries: BackupEntry[], settled: string[] = []): Promise<BackupReport> => desktop ? invoke<BackupReport>('backup_write', { key, entries: JSON.stringify(entries), settled }) : Promise.resolve({ dropped: [], unverified: [] }),
+  /** Removes a project's backup completely, unverified entries included (the project is forgotten). */
+  forget: (key: string) => desktop ? invoke<void>('backup_forget', { key }) : Promise.resolve(),
   read: async (key: string): Promise<BackupEntry[]> => {
     if (!desktop) return []
     try { const list = JSON.parse(await invoke<string>('backup_read', { key })); return Array.isArray(list) ? list.filter(item => item && typeof item.path === 'string' && typeof item.contents === 'string') : [] } catch { return [] }
@@ -76,16 +87,29 @@ export const launcher = {
 }
 export const demo: Workspace = { root: 'orbit-lab', name: 'Orbit Lab', sample: true }
 
-/** Forgets what Still remembered for a project folder (breakpoints, watches, run settings, open
- *  files, canvas layout), so a new project created in the same place starts clean. */
-export async function forgetProject(root: string): Promise<void> {
-  const prefixes = ['still.breakpoints.', 'still.breakpointOptions.', 'still.watches.', 'still.runconfig.', 'still.session.', 'still.canvas.', 'still.container.use.', 'still.container.seen.', 'still.db.']
+/** Forgets what Still remembered for a project folder on this computer (breakpoints, watches, run
+ *  settings, its run variables in the credential store, open files, canvas layout), so a new project
+ *  created in the same place starts clean. The run variables go through Rust's forget handshake:
+ *  Rust records the request first (from then on no launch of this project can start, in any Still
+ *  window), then `between` runs (moving the folder to the trash; if it fails the request is
+ *  cancelled and nothing is lost), then the project is isolated and cleaned up. Throws when that
+ *  can't be completed. Returns a message for deletions the credential store still owes.
+ *  `deleteLegacy`: the person also chose to delete the folder's old shared settings (W2). */
+export async function forgetProject(root: string, options: { kind?: 'delete' | 'remove'; between?: () => Promise<void>; deleteLegacy?: boolean; retry?: boolean; explicit?: boolean } = {}): Promise<string | null> {
+  let warning: string | null = null
+  if (desktop) warning = await forgetRunEnv(invoke, localStorage, { root }, options.kind ?? 'remove', options.between, options.deleteLegacy ?? false, options.retry ?? false, root, options.explicit ?? true)
+  else {
+    if (options.between) await options.between()
+    try { localStorage.removeItem(argsKey({ root })); if (options.deleteLegacy) localStorage.removeItem(legacyKey(root)) } catch { /* storage unavailable */ }
+  }
+  const prefixes = ['still.breakpoints.', 'still.breakpointOptions.', 'still.watches.', 'still.session.', 'still.canvas.', 'still.container.use.', 'still.container.seen.', 'still.db.']
   try {
     for (const prefix of prefixes) localStorage.removeItem(prefix + root)
     for (const key of Object.keys(localStorage)) if (key.startsWith('still.db.sql.' + root + '.')) localStorage.removeItem(key)
   } catch { /* storage unavailable */ }
   // Unsaved edits kept for an old project in the same place mustn't come back into the new one.
-  await backups.write('|' + root, []).catch(() => {})
+  await backups.forget('|' + root).catch(() => {})
+  return warning
 }
 const demoContents: Record<string, string> = {
   'src/app.py': appSource, 'src/Main.java': javaSource, 'tests/test_orbit.py': orbitTest,
@@ -243,6 +267,9 @@ export interface FileSystem {
   list: (path?: string) => Promise<Entry[]>
   files: () => Promise<Entry[]>
   read: (path: string) => Promise<string>
+  /** A file for an editor tab, with Rust's verdict on whether it may hold secrets, taken from the same
+   *  open file (by name for remote files until Step 3a). */
+  readChecked: (path: string) => Promise<{ contents: string; sensitive: boolean }>
   /** A binary file (PDF, image) as base64. */
   readBinary: (path: string) => Promise<string>
   save: (path: string, contents: string, previous: string) => Promise<void>
@@ -251,6 +278,24 @@ export interface FileSystem {
   rename: (from: string, to: string) => Promise<void>
   remove: (path: string) => Promise<void>
   search: (query: string, options: SearchOptions) => Promise<SearchResult>
+}
+
+/** The assistant's file access, all decided in Rust (agent.rs). Not available in the browser preview. */
+export function agentFiles(workspace: Workspace) {
+  const target = { root: workspace.root, remote: workspace.remote ?? null }
+  const call = <T>(command: string, args: object) => workspace.remote ? withPassword(workspace.remote, () => invoke<T>(command, { target, ...args })) : invoke<T>(command, { target, ...args })
+  return {
+    check: (path: string) => call<{ sensitive: boolean; matched: string }>('agent_check', { path }),
+    read: (path: string) => call<string>('agent_read', { path }),
+    write: (path: string, contents: string, previous: string | null) => call<void>('agent_write', { path, contents, previous }),
+    search: (query: string) => call<{ matches: { path: string; line: number; preview: string }[]; truncated: boolean }>('agent_search', { query }),
+    prepare: (op: string, path: string, payload: object | null) => call<{ id: string | null; status: 'ready' | 'not_found' | 'ambiguous'; before: string | null; after: string | null; sensitive: boolean }>('agent_prepare', { op, path, payload }),
+    commit: (id: string) => call<{ contents: string | null }>('agent_commit', { id }),
+    drop: (id: string) => invoke<void>('agent_ops_drop', { id }),
+    clear: () => invoke<void>('agent_ops_clear'),
+    /** The project's files for the assistant, without Still's own temporary and backup copies. */
+    list: () => call<string[]>('agent_list', {}),
+  }
 }
 
 export function fileSystem(workspace: Workspace): FileSystem {
@@ -264,6 +309,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
       list: (path = '') => call('ssh_list', { path }),
       files: () => call('ssh_files', {}),
       read: async path => normalize(await call<string>('ssh_read', { path })),
+      readChecked: async path => { const result = await call<{ contents: string; sensitive: boolean }>('ssh_read_checked', { path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
       readBinary: path => call<string>('ssh_read_binary', { path }),
       save: (path, contents) => call('ssh_write', { path, contents }),
       create: path => call('ssh_fs', { op: 'touch', path, target: null }),
@@ -277,6 +323,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
     list: (path = '') => invoke('list_directory', { rootPath, path }),
     files: () => invoke('list_files', { rootPath }),
     read: async path => normalize(await invoke<string>('read_file', { rootPath, path })),
+    readChecked: async path => { const result = await invoke<{ contents: string; sensitive: boolean }>('read_file_checked', { rootPath, path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
     readBinary: path => invoke<string>('read_binary', { rootPath, path }),
     save: (path, contents, previous) => invoke('save_file', { rootPath, path, contents, previous }),
     create: path => invoke('create_file', { rootPath, path }),
@@ -290,6 +337,8 @@ export function fileSystem(workspace: Workspace): FileSystem {
     list: async (path = '') => demoTree(path),
     files: async () => Object.keys(disk()).map(path => ({ path, name: fileName(path), directory: false })),
     read: async path => normalize(disk()[path] ?? ''),
+    // The browser preview has no Rust and no real files: the display hint stands in.
+    readChecked: async path => ({ contents: normalize(disk()[path] ?? ''), sensitive: sensitiveHint(path) }),
     readBinary: async () => { throw new Error('PDFs and images open in the Still desktop app.') },
     save: async (path, contents) => write({ ...disk(), [path]: contents }),
     create: async path => api.create(rootPath, path),
@@ -433,8 +482,21 @@ export const tex = {
   compile: (rootPath: string, path: string) => invoke<TexResult>('tex_compile', { rootPath, path }),
 }
 
+/** A history folder or backup file that may hold copies of protected files (quarantine.rs). */
+export interface ProtectedCopy { id: string; project: string | null; paths: string[]; reason: string; versions: number }
+export interface ProtectedSummary { time: number; done: boolean; error: string | null; moved: ProtectedCopy[]; others: ProtectedCopy[]; unverified: ProtectedCopy[]; unlisted: number; conflicts: string[] }
+export interface ProtectedStatus { last: ProtectedSummary | null; quarantined: number; others: ProtectedCopy[]; unverified: ProtectedCopy[]; unlisted: number }
+/** Old copies of protected files in Still's data folder: status, clean-up, review and deletion. */
+export const protectedCopies = {
+  status: () => invoke<ProtectedStatus>('quarantine_status'),
+  run: () => invoke<ProtectedSummary>('quarantine_run'),
+  more: (ids: string[]) => invoke<ProtectedCopy[]>('quarantine_more', { ids }),
+  remove: (confirm: string) => invoke<number>('quarantine_delete', { confirm }),
+}
+
 export const history = {
-  save: (rootPath: string, path: string, contents: string) => desktop ? invoke<void>('history_save', { rootPath, path, contents }) : Promise.resolve(),
+  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
+  save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
   blame: async (rootPath: string, path: string, contents?: string): Promise<BlameLine[]> => desktop ? invoke('git_blame', { rootPath, path, contents: contents ?? null }) : [],

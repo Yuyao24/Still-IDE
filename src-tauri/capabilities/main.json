@@ -30,30 +30,6 @@
       "identifier": "http:default",
       "allow": [
         {
-          "url": "https://api.anthropic.com/*"
-        },
-        {
-          "url": "https://api.github.com/*"
-        },
-        {
-          "url": "https://github.com/login/*"
-        },
-        {
-          "url": "https://models.github.ai/*"
-        },
-        {
-          "url": "https://api.openai.com/*"
-        },
-        {
-          "url": "https://generativelanguage.googleapis.com/*"
-        },
-        {
-          "url": "https://api.deepseek.com/*"
-        },
-        {
-          "url": "https://api.moonshot.ai/*"
-        },
-        {
           "url": "http://localhost:*/*"
         },
         {

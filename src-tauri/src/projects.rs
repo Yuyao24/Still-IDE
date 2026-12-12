@@ -325,7 +325,7 @@ pub fn delete_project(store: State<Store>, path: String) -> Result<()> {
     })
 }
 
-fn dirs_home() -> Option<std::path::PathBuf> {
+pub(crate) fn dirs_home() -> Option<std::path::PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from).and_then(|home| home.canonicalize().ok())
 }
 

@@ -11,7 +11,7 @@ import {
   Camera, Eye, PenLine, LayoutGrid, Maximize2, Minimize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
 } from 'lucide-react'
 import {
-  api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
+  agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
   type Branches, type Change, type Commit, type Diagnostic, type Diff, type Entry, type GitStatus, type JobEvent, type Packages, type Runtimes,
   type SshHost, type SshOverview, type Workspace,
   tex, type TexResult,
@@ -22,6 +22,7 @@ import { Preview, docKind, type DocKind } from './Preview'
 import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
 import { Minimap } from './Minimap'
 import { RunConfigDialog } from './RunConfig'
+import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
 import { Notebook } from './Notebook'
 import { PullRequests } from './PullRequests'
 import { GitGraph } from './GitGraph'
@@ -30,6 +31,7 @@ import { spellHook } from './spell'
 import { ProfilePanel, type MemoryData, type ProfileData } from './Profile'
 import { importUpdatesForMove, type ImportUpdate } from './imports'
 import { containers, type ContainerInfo } from './bridge'
+import { sensitiveHint, stillFileHint } from './sensitive'
 import { DatabasePanel } from './Database'
 import { bindings, comboOf } from './keymap'
 import { Chunk } from '@codemirror/merge'
@@ -46,7 +48,7 @@ import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
 import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as LanguageServer } from './lsp'
-import { compatible, type AgentHost, explain, keys, suggestCode } from './ai'
+import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
@@ -62,7 +64,10 @@ import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, use
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
 type DocView = 'edit' | 'split' | 'preview'
-type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind }
+/** `everSensitive`: Rust judged this tab's file as possibly holding secrets at some point. It never
+ *  goes back to false for the tab's lifetime (rename and move included), so the assistant never gets its
+ *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
+type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean }
 type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
@@ -89,7 +94,10 @@ const initialOutput: OutputEntry[] = [
 ]
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 const dirty = (tab: Tab) => !tab.diff && tab.contents !== tab.saved
-const fileTab = (path: string, contents: string, line?: number): Tab => ({ id: path, path, contents, saved: contents, memory: {}, line })
+const fileTab = (path: string, contents: string, line: number | undefined, everSensitive: boolean): Tab => ({ id: path, path, contents, saved: contents, memory: {}, line, everSensitive })
+/** Replaces a tab with new contents while keeping what belongs to the tab itself, including the flag:
+ *  once sensitive, always sensitive for this tab. */
+const nextTab = (previous: Tab, changes: Partial<Tab>): Tab => ({ ...previous, ...changes, everSensitive: Boolean(previous.everSensitive || changes.everSensitive) })
 const localRunnable = ['Python', 'Java', 'JavaScript', 'Go', ...(navigator.userAgent.includes('Windows') ? [] : ['Shell'])]
 const remoteRunnable = ['Python', 'Java', 'JavaScript', 'Go', 'Shell', 'Ruby']
 
@@ -115,6 +123,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // Add to dictionary (from a misspelled word's tooltip) keeps the word in Settings.
   spellHook.add = word => { if (!settingsRef.current.spellWords.includes(word.toLowerCase())) update({ spellWords: [...settingsRef.current.spellWords, word.toLowerCase()] }) }
   const fs = useMemo(() => fileSystem(workspace), [workspace])
+  // The assistant's file access, decided in Rust (none in the browser preview, which has no real files).
+  const agent = useMemo(() => desktop ? agentFiles(workspace) : null, [workspace])
   const remote = Boolean(workspace.remote)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [selected, setSelected] = useState('')
@@ -204,11 +214,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [jobReady, setJobReady] = useState(!desktop)
   const [gitBusy, setGitBusy] = useState(false)
   const [commit, setCommit] = useState('')
-  // Run configurations, per file: program arguments and environment variables (kept for the project).
-  const runKey = 'still.runconfig.' + workspace.root
-  const [runArgs, setRunArgs] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem(runKey) ?? '{}').args ?? {} } catch { return {} } })
-  const [runEnv, setRunEnv] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem(runKey) ?? '{}').env ?? {} } catch { return {} } })
-  const [runConfig, setRunConfig] = useState<string | null>(null)
+  // Run configurations, per file: program arguments (kept for the project) and environment
+  // variables (in the system credential store; see runEnv.ts). Local and remote projects at the
+  // same path have separate settings.
+  const runProject = useMemo(() => ({ root: workspace.root, hostId: workspace.remote ?? null }), [workspace.root, workspace.remote])
+  const [runArgs, setRunArgs] = useState<Record<string, string>>(() => readArgs(localStorage, { root: workspace.root, hostId: workspace.remote ?? null }))
+  // The browser preview has no credential store: variables stay in this tab's memory only.
+  const previewEnv = useRef<Record<string, string>>({})
+  const envWarned = useRef(new Set<string>())
+  const [runConfig, setRunConfig] = useState<{ path: string } | null>(null)
   const [palette, setPalette] = useState<string | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
@@ -496,18 +510,18 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   async function refreshCleanTabs(id = generation.current) {
     const originals = latest.current.tabs.filter(tab => !tab.diff && !dirty(tab))
-    const reads = await Promise.allSettled(originals.map(tab => fs.read(tab.path)))
+    const reads = await Promise.allSettled(originals.map(tab => fs.readChecked(tab.path)))
     if (generation.current !== id) return
-    const replacements = new Map<string, { original: Tab; contents: string }>()
+    const replacements = new Map<string, { original: Tab; contents: string; sensitive: boolean }>()
     reads.forEach((result, index) => {
       const original = originals[index]
-      if (result.status === 'fulfilled' && result.value !== original.saved) replacements.set(original.id, { original, contents: result.value })
+      if (result.status === 'fulfilled' && result.value.contents !== original.saved) replacements.set(original.id, { original, contents: result.value.contents, sensitive: result.value.sensitive })
     })
     if (!replacements.size) return
     setTabs(previous => previous.map(tab => {
       const replacement = replacements.get(tab.id)
       return replacement && tab.memory === replacement.original.memory && !dirty(tab) && tab.saved === replacement.original.saved
-        ? fileTab(tab.path, replacement.contents) : tab
+        ? nextTab(tab, { contents: replacement.contents, saved: replacement.contents, memory: {}, everSensitive: replacement.sensitive }) : tab
     }))
   }
 
@@ -536,7 +550,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         : [...starters.filter(path => entries.some(entry => entry.path === path)), 'src/Main.java'].slice(0, 1)
       const paths = resume && !found.includes(resume) ? [...found, resume] : found
       const lineFor = (path: string) => path === initial?.file ? initial?.line : session?.lines[path] ?? (workspace.sample && path === 'src/app.py' ? 11 : undefined)
-      const opened = await Promise.all(paths.map(path => fs.read(path).then(contents => fileTab(path, contents, lineFor(path))).catch(() => null)))
+      const opened = await Promise.all(paths.map(path => fs.readChecked(path).then(file => fileTab(path, file.contents, lineFor(path), file.sensitive)).catch(() => null)))
       if (generation.current !== id) return
       const available = opened.filter(tab => tab !== null)
       setTabs(previous => [...available.filter(tab => !previous.some(existing => existing.id === tab.id)), ...previous])
@@ -551,22 +565,43 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // ---- Hot exit: unsaved edits are kept outside the project and come back next time ----
   const backupKey = (workspace.remote ?? '') + '|' + workspace.root
   const backupEntries = () => latest.current.tabs.filter(tab => !tab.diff && !tab.binary && dirty(tab))
-    .map(tab => ({ path: tab.path, contents: tab.contents, base: textHash(normalize(tab.saved)), time: Date.now() }))
+    .map(tab => ({ path: tab.path, contents: tab.contents, base: textHash(normalize(tab.saved)), time: Date.now(), everSensitive: tab.everSensitive !== false }))
   const backupsReady = useRef(false)
+  /** Unverified backup entries Rust has now checked (restored, or found protected): the next write stops
+   *  carrying them. */
+  const settledBackups = useRef<string[]>([])
+  async function writeBackup(entries: ReturnType<typeof backupEntries>) {
+    const settled = settledBackups.current
+    const report = await backups.write(backupKey, entries, settled)
+    settledBackups.current = settledBackups.current.filter(path => !settled.includes(path))
+    return report
+  }
   async function restoreBackups(id: number) {
     const entries = workspace.sample ? [] : await backups.read(backupKey)
     if (generation.current !== id) return
-    backupsReady.current = true
-    if (!entries.length) return
+    if (!entries.length) { backupsReady.current = true; return }
     const restored: Tab[] = []
     let changed = 0
+    let held = 0
     for (const entry of entries) {
-      const disk = await fs.read(entry.path).catch(() => '')
+      const file = await fs.readChecked(entry.path).catch(() => null)
+      if (entry.unverified) {
+        // Never restored without a successful check by Rust; until then it stays in the backup.
+        if (!file) { held++; continue }
+        settledBackups.current.push(entry.path)
+        if (file.sensitive) continue
+      }
+      const checked = file ?? { contents: '', sensitive: true }
+      const disk = checked.contents
       if (normalize(disk) === normalize(entry.contents)) continue
       if (textHash(normalize(disk)) !== entry.base) changed++
-      restored.push({ ...fileTab(entry.path, disk), contents: entry.contents })
+      // Released versions don't write the flag: Rust's check of the file decides (a failed check counts).
+      restored.push({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || checked.sensitive), contents: entry.contents })
     }
-    if (generation.current !== id || !restored.length) return
+    if (generation.current !== id) return
+    backupsReady.current = true
+    if (held) notify('Kept unsaved changes in ' + (held === 1 ? 'one file' : held + ' files') + ' that Still couldn\u2019t check yet; they come back once they can be checked.')
+    if (!restored.length) return
     // Restored files keep their place among the open tabs; the others are added at the end.
     setTabs(previous => [...previous.map(tab => restored.find(item => item.id === tab.id) ?? tab), ...restored.filter(item => !previous.some(tab => tab.id === item.id))])
     setSelected(previous => previous && !restored.some(item => item.id === previous) ? previous : restored[0].id)
@@ -575,7 +610,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   useEffect(() => {
     if (!desktop || workspace.sample || !backupsReady.current) return
-    const timer = setTimeout(() => { void backups.write(backupKey, backupEntries()).catch(() => {}) }, 700)
+    const timer = setTimeout(() => { void writeBackup(backupEntries()).catch(() => {}) }, 700)
     return () => clearTimeout(timer)
   }, [tabs])
 
@@ -629,6 +664,25 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // A single file opens in the editor straight away.
   useEffect(() => { if (workspace.file) void openFile(workspace.file) }, [workspace.root, workspace.file])
 
+  /** Hot exit with unsaved edits Still won't keep (files that may hold secrets): Save, Discard or Cancel.
+   *  Edits kept without a check (project folder unavailable) are listed separately: they aren't lost. */
+  function askProtectedClose(paths: string[], unchecked: string[] = []) {
+    setDialog({
+      title: 'Close Still?',
+      description: "Still doesn't keep unsaved changes to files that may hold secrets, so changes to these would be lost."
+        + (unchecked.length ? ' Changes to the files marked \u201ckept\u201d are kept for next time, but Still couldn\u2019t check them (the project folder isn\u2019t available); they come back only after a check.' : ''),
+      list: [...paths.map(path => path + ' \u2014 may hold secrets, not kept'), ...unchecked.map(path => path + ' \u2014 kept, checked before it comes back')], label: 'Save and close',
+      action: () => {
+        void (async () => {
+          for (const tab of latest.current.tabs.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab).catch(notify)
+          if (latest.current.tabs.some(item => paths.includes(item.path) && dirty(item))) { notify('Some files weren’t saved, so Still stayed open.'); return }
+          approvalAndClose()
+        })()
+      },
+      secondary: { label: 'Discard and close', action: approvalAndClose },
+    })
+  }
+
   function approvalAndClose() {
     windowCloseApproved.current = true
     void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; notify(error) })
@@ -642,9 +696,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (!windowCloseApproved.current && latest.current.tabs.some(dirty)) {
         event.preventDefault()
         if (settingsRef.current.hotExit && !workspace.sample) {
-          // Keep the unsaved edits for next time, then close without asking.
-          await backups.write(backupKey, backupEntries()).catch(() => {})
-          approvalAndClose()
+          // Keep the unsaved edits for next time, then close without asking. Edits to files that may
+          // hold secrets aren't kept (Rust drops them and says which): ask what to do with those.
+          const report = await writeBackup(backupEntries()).catch(() => null)
+          if (report === null) askDiscard('Close Still?', "Still couldn't keep your unsaved changes for next time.", approvalAndClose)
+          else if (report.dropped.length) askProtectedClose(report.dropped.map(item => item.path), report.unverified)
+          else approvalAndClose()
         } else askDiscard('Close Still?', 'Open files have unsaved changes.', () => { void backups.write(backupKey, []).catch(() => {}); approvalAndClose() })
       }
     }).then(stop => { if (closed) stop(); else unlisten = stop }).catch(notify)
@@ -733,9 +790,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (!latest.current.tabs.some(tab => tab.id === path) || !(latest.current.selected || panes.length > 1)) {
       if (!latest.current.selected && panes.length <= 1) { await openFile(path); return }
       const binary = binaryKind(path)
-      const contents = binary ? '' : await fs.read(path).catch(error => { notify(error); return null })
-      if (contents === null) return
-      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, ''), binary } : fileTab(path, contents)])
+      const file = binary ? { contents: '', sensitive: false } : await fs.readChecked(path).catch(error => { notify(error); return null })
+      if (file === null) return
+      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, '', undefined, false), binary } : fileTab(path, file.contents, undefined, file.sensitive)])
       expandParents(path)
     }
     placeTab(path, pane, zone)
@@ -879,9 +936,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     }
     if (opening.current.has(path)) return opening.current.get(path)
     const binary = binaryKind(path)
-    const task = (binary ? Promise.resolve('') : fs.read(path)).then(contents => {
+    const task = (binary ? Promise.resolve({ contents: '', sensitive: false }) : fs.readChecked(path)).then(file => {
       if (generation.current !== id) return
-      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, ''), binary } : fileTab(path, contents)])
+      setTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, '', undefined, false), binary } : fileTab(path, file.contents, undefined, file.sensitive)])
       activate(path)
       expandParents(path)
     }).catch(error => {
@@ -973,7 +1030,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: current.path, text: 'Edited ' + fileName(current.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      if (!remote && !workspace.sample) void history.save(workspace.root, current.path, current.contents).catch(() => {})
+      if (!remote && !workspace.sample) void history.save(workspace.root, current.path, current.contents, current.everSensitive !== false).catch(() => {})
       tellServers([{ path: current.path, type: 'changed' }])
       if (docKind(current.path) === 'tex') compileTex(current.path)
       testsAfterSave(current.path)
@@ -985,6 +1042,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     saving.current.set(key, task)
     try { await task } finally { if (saving.current.get(key) === task) saving.current.delete(key) }
   }
+
+  const storeRef = useRef(store)
+  storeRef.current = store
 
   async function storeAll() {
     for (const tab of latest.current.tabs.filter(dirty)) await store(tab).catch(notify)
@@ -1070,8 +1130,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           const moved = (path: string) => path === entry.path ? to : path.startsWith(entry.path + '/') ? to + path.slice(entry.path.length) : null
           setTabs(previous => previous.map(tab => {
             const next = moved(tab.path)
-            return next && !tab.diff ? { ...tab, id: next, path: next } : tab
+            return next && !tab.diff ? nextTab(tab, { id: next, path: next }) : tab
           }))
+          // The new path is judged too; the flag can only stay or become true.
+          for (const tab of latest.current.tabs) { const next = moved(tab.path); if (next && !tab.diff) void markIfSensitive(next) }
           setSelected(previous => moved(previous) ?? previous)
           setExpanded(previous => new Set([...previous].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           void refreshFiles(new Set([...latest.current.expanded].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
@@ -1146,22 +1208,50 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     })
   }
 
-  // AI inline suggestions: keys are read once from the keychain, and a missing key is said once.
-  const suggestKey = useRef<{ provider: string; key: string | null } | null>(null)
+  /** Asks Rust whether a file may hold secrets; if so (or if it can't tell), the file's tabs are marked
+   *  for good. Returns the answer, counting a failed check as sensitive. */
+  async function markIfSensitive(path: string) {
+    let sensitive: boolean
+    try { sensitive = agent ? (await agent.check(path)).sensitive : sensitiveHint(path) } catch { sensitive = true }
+    if (sensitive) setTabs(previous => previous.map(tab => tab.path === path && !tab.diff && !tab.everSensitive ? nextTab(tab, { everSensitive: true }) : tab))
+    return sensitive
+  }
+
+  // AI inline suggestions: whether a key is saved is checked once (keyCache forgets the answer when that
+  // provider's key is saved or removed), and a missing key is said once. The key itself stays in Rust.
   const suggestWarned = useRef(false)
+  const suggestKeys = useRef<ReturnType<typeof keyCache> | null>(null)
+  useEffect(() => {
+    const cache = keyCache(() => { suggestWarned.current = false })
+    suggestKeys.current = cache
+    return () => { cache.stop(); if (suggestKeys.current === cache) suggestKeys.current = null }
+  }, [])
+  const suggestChecks = useRef(new Map<string, number>())
   async function suggestInline(prefix: string, suffix: string, signal: AbortSignal) {
-    if (!active) return ''
+    // Never for a file that may hold secrets, or that ever did in this tab, or that can't be checked.
+    if (!active || active.everSensitive !== false) return ''
+    const checked = suggestChecks.current.get(active.id)
+    if (checked === undefined || Date.now() - checked > 30000) {
+      const sensitive = await markIfSensitive(active.path)
+      suggestChecks.current.set(active.id, Date.now())
+      if (sensitive || signal.aborted) return ''
+    }
     const provider = settings.aiCompleteProvider
-    if (provider !== 'ollama' && suggestKey.current?.provider !== provider) suggestKey.current = { provider, key: await keys.get(provider).catch(() => null) }
-    const key = provider === 'ollama' ? null : suggestKey.current?.key ?? null
-    if (provider !== 'ollama' && !key) {
+    let hasKey = false
+    if (provider !== 'ollama') {
+      const read = await suggestKeys.current?.get(provider)
+      // Undefined: the key changed during the check, so its answer isn't used; the next pause asks again.
+      if (read === undefined || signal.aborted) return ''
+      hasKey = read
+    }
+    if (provider !== 'ollama' && !hasKey) {
       if (!suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions need ' + (provider === 'anthropic' ? 'an Anthropic API key' : 'a ' + compatible[provider].keyName) + ' in Settings → AI.') }
       return ''
     }
     try {
       return await suggestCode({
         settings: { provider, model: settings.aiCompleteModel, ollamaUrl: settings.ollamaUrl, githubModel: provider === 'github' ? settings.aiCompleteModel : settings.githubModel },
-        key, path: active.path, language: mode ?? 'text', prefix, suffix, signal,
+        hasKey, path: active.path, language: mode ?? 'text', prefix, suffix, signal,
       })
     } catch (error) {
       if (!signal.aborted && !suggestWarned.current) { suggestWarned.current = true; notify('Inline suggestions: ' + explain(error)) }
@@ -1616,7 +1706,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   useEffect(() => { try { localStorage.setItem('still.breakpoints.' + workspace.root, JSON.stringify(breakpoints)) } catch { /* ignore */ } }, [breakpoints])
   useEffect(() => { try { localStorage.setItem('still.breakpointOptions.' + workspace.root, JSON.stringify(breakpointOptions)) } catch { /* ignore */ } }, [breakpointOptions])
-  useEffect(() => { try { localStorage.setItem(runKey, JSON.stringify({ args: runArgs, env: runEnv })) } catch { /* ignore */ } }, [runArgs, runEnv])
+  useEffect(() => { writeArgs(localStorage, runProject, runArgs) }, [runArgs, runProject])
+  // Closing the project drops this process's launch tickets for it (zeroed in Rust).
+  useEffect(() => () => { if (desktop) invoke('run_env_release', { root: workspace.root, hostId: workspace.remote ?? null }).catch(() => {}) }, [])
   const breakpointItems = (lines: Record<string, number[]> = breakpoints, options = breakpointOptions) =>
     Object.entries(lines).flatMap(([file, list]) => list.map(line => ({ file, line, ...options[file + ':' + line] })))
   function breakpointMenu(path: string, line: number, event: MouseEvent) {
@@ -1768,7 +1860,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     await store(active)
     setProfiling(true)
     setDrawer('profile'); setDrawerOpen(true)
-    await launch('run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, env: runEnv[active.path] || null, dotenv: settings.loadDotEnv, memory }, { path: active.path })
+    const started = await launchWithEnv(active.path, { kind: 'profile', target: 'local', memory }, 'run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, memory }, { path: active.path })
+    if (!started) setProfiling(false)
   }
   // Language servers: one per language in use, started when a file of that language is open.
   const [langServers, setLangServers] = useState<Record<string, LanguageServer | 'starting' | 'none' | 'stopped'>>({})
@@ -1905,14 +1998,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     await store(active)
     const items = breakpointItems()
     putDebug({ id: '', state: 'starting', stop: null, evals: [] })
-    const options = { path: active.path, breakpoints: items, watches, stopOnEntry: false, args: runArgs[active.path] || null, env: runEnv[active.path] || null, dotenv: settings.loadDotEnv, pauseOn: settings.pauseOnExceptions }
-    const started = remote
-      ? launch('run', 'debug', 'ssh_debug_start', { ...options, hostId: workspace.remote, root: workspace.root }, { path: active.path })
-      : launch('run', 'debug', 'debug_start', { ...options, rootPath: workspace.root }, { path: active.path })
-    const id = (activeJob.current as Job | null)?.id ?? ''
-    putDebug({ id, state: 'starting', stop: null, evals: [] })
-    setDrawer('debug'); setDrawerOpen(true)
-    await started
+    const options = { path: active.path, breakpoints: items, watches, stopOnEntry: false, args: runArgs[active.path] || null, pauseOn: settings.pauseOnExceptions }
+    const onJob = (id: string) => { putDebug({ id, state: 'starting', stop: null, evals: [] }); setDrawer('debug'); setDrawerOpen(true) }
+    await (remote
+      ? launchWithEnv(active.path, { kind: 'debug', target: 'ssh' }, 'run', 'debug', 'ssh_debug_start', { ...options, hostId: workspace.remote, root: workspace.root }, { path: active.path }, onJob)
+      : launchWithEnv(active.path, { kind: 'debug', target: 'local' }, 'run', 'debug', 'debug_start', { ...options, rootPath: workspace.root }, { path: active.path }, onJob))
     if (!activeJob.current) putDebug(null)
   }
   function debugSend(command: Record<string, unknown>) {
@@ -1965,28 +2055,84 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return () => removeEventListener('keydown', keys, true)
   })
 
-  async function launch(kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'> = {}) {
-    if (activeJob.current || !jobReady) { notify('The process runner is busy or still starting.'); return }
+  /** Starts a job. `prepare` runs immediately before the invoke and adds arguments computed then
+   *  (a launch ticket's proof read fresh from local storage). Resolves to the error, or null. */
+  async function launch(kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'> = {}, prepare?: () => Promise<object>, onJob?: (id: string) => void): Promise<string | null> {
+    if (activeJob.current || !jobReady) { notify('The process runner is busy or still starting.'); return 'busy' }
     const current: Job = { id: crypto.randomUUID(), kind, action, ...extra }
     activeJob.current = current
     setJob(current)
     setOutput([])
     setSampleRun(false)
+    onJob?.(current.id)
     if (focusMode) { setFocusOutput(true); setDrawer('output') }
     else showDrawer(action === 'debug' ? 'debug' : 'output')
-    try { await invoke(command, { ...args, id: current.id }) }
-    catch (error) {
+    try {
+      const fresh = prepare ? await prepare() : {}
+      await invoke(command, { ...args, ...fresh, id: current.id })
+      return null
+    } catch (error) {
       if (activeJob.current?.id === current.id) {
         activeJob.current = null
         setJob(null)
-        setOutput([{ kind: 'stderr', text: errorText(error) }])
+        setOutput([{ kind: 'stderr', text: refusalCode(error) ? blockMessage({ code: refusalCode(error)! }, fileName(extra.path ?? '')) : errorText(error) }])
       }
+      return errorText(error)
     }
   }
 
-  // `config` carries arguments and environment just saved in the run configuration, before the
-  // state holding them has re-rendered.
-  async function run(buildOnly = false, config?: { args: string; env: string }) {
+  /** Asks Rust for a launch ticket for a file. Null means don't start: the reason has been shown,
+   *  and where the person has to decide something, the run configuration is open. */
+  async function prepareEnv(path: string, request: LaunchRequest): Promise<{ token: string; proofSalt: string | null } | null> {
+    const file = fileName(path)
+    for (let pass = 0; pass < 2; pass++) {
+      let resolved
+      try { resolved = await resolveLaunch(invoke, localStorage, runProject, path, request) } catch (error) { notify(error); return null }
+      // This project's own unfinished steps on old shared settings come first (they change Rust's
+      // record, so the ticket is resolved again afterwards).
+      const legacy = resolved.legacy
+      if (pass === 0 && legacy?.action === 'finish-claim' && legacy.op) { await finishClaim(invoke, localStorage, runProject, path, legacy.op).catch(() => false); continue }
+      if (pass === 0 && legacy?.action === 'remove' && (legacy.state === 'claimed' || legacy.state === 'deleted')) { removeLegacyPath(localStorage, runProject.root, path); continue }
+      if (resolved.token && RUN_ALLOWED.includes(resolved.state)) {
+        const warning = envWarning(resolved.state, file)
+        const seen = path + '|' + resolved.state
+        if (warning && !envWarned.current.has(seen)) { envWarned.current.add(seen); notify(warning) }
+        return { token: resolved.token, proofSalt: resolved.proofSalt ?? null }
+      }
+      const block = resolved.block ?? { code: resolved.state }
+      notify(blockMessage(block, file))
+      if (block.code.startsWith('legacy-') || ['missing', 'session-ended', 'stale', 'unreadable', 'destination-changed'].includes(block.code)) setRunConfig({ path })
+      return null
+    }
+    return null
+  }
+
+  /** The one way run, debug and profile (local, container and SSH) start with run variables: a
+   *  ticket resolved just now, redeemed by the launch command itself. Refusals that only need a
+   *  fresh ticket are retried once, visibly; nothing ever starts without its ticket. */
+  async function launchWithEnv(path: string, request: LaunchRequest, kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'>, onJob?: (id: string) => void): Promise<boolean> {
+    if (!desktop) return false
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // Defence in depth only (Rust decides): a pending or unreadable forget record stops here.
+      const pending = forgetPendingState(localStorage, runProject)
+      if (pending !== 'none') { notify(pending === 'pending' ? blockMessage({ code: 'forget-pending' }, fileName(path)) : 'Couldn’t confirm that this project isn’t being forgotten. Retry.'); return false }
+      const env = await prepareEnv(path, request)
+      if (!env) return false
+      const error = await launch(kind, action, command, args, extra, async () => ({
+        envToken: env.token,
+        // Read from local storage now, immediately before the invoke (plain-text launches only).
+        legacyProof: env.proofSalt ? await legacyProof(localStorage, runProject.root, path, env.proofSalt) : null,
+      }), onJob)
+      const code = error ? refusalCode(error) : null
+      if (code && RETRY_ONCE.includes(code) && attempt === 0) { notify('The run settings had to be prepared again.'); continue }
+      return error === null
+    }
+    return false
+  }
+
+  // `config` carries arguments just saved in the run configuration, before the state holding them
+  // has re-rendered. Environment variables always come through launchWithEnv (a Rust ticket).
+  async function run(buildOnly = false, config?: { args: string }) {
     if (!active || !runnable || runningRequest || activeJob.current) return
     if (!desktop) {
       if (focusMode) setFocusOutput(true); else showDrawer('output')
@@ -1999,20 +2145,20 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       await store(active)
       setDiagnostics([])
       const args = (config ? config.args : runArgs[active.path]) || null
-      const env = (config ? config.env : runEnv[active.path]) || null
-      if (remote) await launch('run', 'run', 'ssh_run', { hostId: workspace.remote, root: workspace.root, path: active.path, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+      // The ticket is resolved right before each launch (after any container start).
+      if (remote) await launchWithEnv(active.path, { kind: 'run', target: 'ssh' }, 'run', 'run', 'ssh_run', { hostId: workspace.remote, root: workspace.root, path: active.path, args }, { path: active.path })
       else if (containerOn && !buildOnly) {
         if (container?.state !== 'running') { afterContainer.current = () => { void run(false, config) }; await startContainer(false); return }
-        await launch('run', 'run', 'container_run', { rootPath: workspace.root, path: active.path, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+        await launchWithEnv(active.path, { kind: 'run', target: 'container' }, 'run', 'run', 'container_run', { rootPath: workspace.root, path: active.path, args }, { path: active.path })
       }
-      else await launch('run', buildOnly ? 'build' : 'run', 'run_file', { rootPath: workspace.root, path: active.path, buildOnly, args, env, dotenv: settings.loadDotEnv }, { path: active.path })
+      else await launchWithEnv(active.path, { kind: buildOnly ? 'build' : 'run', target: 'local' }, 'run', buildOnly ? 'build' : 'run', 'run_file', { rootPath: workspace.root, path: active.path, buildOnly, args }, { path: active.path })
     } catch (error) { notify(error) }
     finally { setRunningRequest(false) }
   }
 
-  function askArguments() {
+  async function askArguments() {
     if (!active || !runnable) return
-    setRunConfig(active.path)
+    setRunConfig({ path: active.path })
   }
 
   async function updateStage(change: Change, index: boolean) {
@@ -2671,28 +2817,77 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     { key: 'terminal', kind: 'tool', title: 'Terminal', hidden: !drawerOpen, body: excerpt(output.map(entry => entry.text).join('\n').split('\n').filter(Boolean).slice(-5).join('\n') || (sessions.length ? sessions.length + (sessions.length === 1 ? ' session open' : ' sessions open') : 'No output yet'), 5) },
     { key: 'journal', kind: 'tool', title: 'Journal', full: false, body: <span className="ov-list">{projectEntries.length ? projectEntries.map(entry => <span key={entry.id}>{clock(entry.time)} {entry.text}</span>) : <span>Nothing noted yet</span>}</span> },
   ]
+  /** After the assistant saved a file: the journal, open tabs, the file tree and Git. */
+  function agentWrote(path: string, previous: string, contents: string, sensitive: boolean) {
+    const { added, removed } = lineChanges(previous, contents)
+    if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path, text: 'Agent edited ' + fileName(path), detail: '+' + added + ' −' + removed, added, removed })
+    setTabs(previous => previous.map(tab => tab.path === path && !tab.diff ? nextTab(tab, { contents, saved: contents, memory: {}, everSensitive: sensitive }) : tab))
+    void refreshFiles(); void refreshGit()
+  }
+  // The browser preview has no Rust: approved operations are kept here (its files are only samples).
+  const previewOps = useRef(new Map<string, () => Promise<{ contents?: string | null }>>())
   const agentHost: Omit<AgentHost, 'approve'> = {
     root: workspace.root,
     remote,
-    activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined } : undefined,
-    listFiles: async () => (await fs.files()).map(entry => entry.path),
-    read: async path => latest.current.tabs.find(tab => tab.path === path && !tab.diff)?.contents ?? fs.read(path),
+    activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined, everSensitive: active.everSensitive !== false } : undefined,
+    listFiles: async () => agent ? agent.list() : (await fs.files()).map(entry => entry.path).filter(path => !stillFileHint(path)),
+    check: async path => ({ sensitive: await markIfSensitive(path) }),
+    read: async path => {
+      // An open tab's unsaved text is used only if the tab has never been judged sensitive.
+      const open = latest.current.tabs.find(tab => tab.path === path && !tab.diff)
+      if (open && open.everSensitive === false) return open.contents
+      return agent ? agent.read(path) : fs.read(path)
+    },
     search: async query => {
-      const result = await fs.search(query, { regex: false, caseSensitive: false, wholeWord: false })
+      if (!agent) {
+        const result = await fs.search(query, { regex: false, caseSensitive: false, wholeWord: false })
+        const matches = result.matches.filter(match => !sensitiveHint(match.path))
+        return matches.length ? matches.slice(0, 200).map(match => `${match.path}:${match.line}: ${match.preview.trim()}`).join('\n') : 'No matches.'
+      }
+      const result = await agent.search(query)
       if (!result.matches.length) return 'No matches.'
       return result.matches.slice(0, 200).map(match => `${match.path}:${match.line}: ${match.preview.trim()}`).join('\n') + (result.truncated || result.matches.length > 200 ? '\n… more matches not shown' : '')
     },
-    write: async (path, contents) => {
+    write: async (path, contents, before) => {
       const open = latest.current.tabs.find(tab => tab.path === path && !tab.diff)
-      const exists = open ? true : await fs.read(path).then(() => true, () => false)
-      if (!exists) await fs.create(path)
-      const previous = open?.saved ?? (exists ? await fs.read(path) : '')
-      await fs.save(path, contents, previous)
-      const { added, removed } = lineChanges(previous, contents)
-      if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path, text: 'Agent edited ' + fileName(path), detail: '+' + added + ' −' + removed, added, removed })
-      setTabs(previous => previous.map(tab => tab.path === path && !tab.diff ? { ...fileTab(path, contents), id: tab.id } : tab))
-      void refreshFiles(); void refreshGit()
+      const previous = open ? open.saved : before ?? ''
+      if (agent) await agent.write(path, contents, open ? open.saved : before ?? null)
+      else {
+        const exists = await fs.read(path).then(() => true, () => false)
+        if (!exists) await fs.create(path)
+        await fs.save(path, contents, previous)
+      }
+      agentWrote(path, previous, contents, false)
     },
+    prepare: async (op, path, payload) => {
+      if (agent) return agent.prepare(op, path, payload ?? null)
+      const before = await fs.read(path).catch(() => null)
+      let after: string | null = op === 'write' ? payload?.contents ?? '' : null
+      let status: 'ready' | 'not_found' | 'ambiguous' = 'ready'
+      if (op === 'edit') {
+        const count = before && payload?.oldText ? before.split(payload.oldText).length - 1 : 0
+        status = count === 1 ? 'ready' : count > 1 ? 'ambiguous' : 'not_found'
+        if (status === 'ready' && before !== null) after = before.replace(payload!.oldText!, () => payload!.newText ?? '')
+      }
+      if (op !== 'read' && status !== 'ready') return { id: null, status, before, after: null, sensitive: true }
+      const id = crypto.randomUUID()
+      previewOps.current.set(id, async () => {
+        if (op === 'read') return { contents: before ?? '' }
+        if (before === null) await fs.create(path)
+        await fs.save(path, after ?? '', before ?? '')
+        return {}
+      })
+      return { id, status, before: op === 'read' ? null : before ?? '', after: op === 'read' ? null : after, sensitive: true }
+    },
+    commit: async id => {
+      if (agent) return agent.commit(id)
+      const run = previewOps.current.get(id)
+      previewOps.current.delete(id)
+      if (!run) throw new Error('This approval is no longer valid.')
+      return run()
+    },
+    drop: async id => { if (agent) await agent.drop(id); else previewOps.current.delete(id) },
+    wrote: (path, before, after) => agentWrote(path, before, after, true),
     run: async command => {
       if (!desktop) return 'Commands run in the Still desktop app.'
       if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
@@ -2701,6 +2896,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     },
     open: (path, line) => jumpTo({ path, line: line ?? 1 }),
   }
+  const clearAgentOps = () => { if (agent) void agent.clear().catch(() => {}); else previewOps.current.clear() }
 
   const debugButton = runnable && active && mode === 'Python' && !remote && desktop && <IconButton glyph={Bug} className={'debug-btn' + (debug ? ' is-on' : '')} label={debug ? 'Debugging · Shift+F5 stops' : 'Debug (F5)'} disabled={Boolean(job) && !debug} onClick={() => { if (debug) debugCommand('stop'); else void startDebug() }} />
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
@@ -2890,7 +3086,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
             <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
-              host={agentHost} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
+              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
           </div>}
         </div>
       </aside>}
@@ -3086,13 +3282,15 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
     {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}
-    {runConfig && <RunConfigDialog file={fileName(runConfig)} args={runArgs[runConfig] ?? ''} env={runEnv[runConfig] ?? ''} dotenv={settings.loadDotEnv} onClose={() => setRunConfig(null)}
+    {runConfig && <RunConfigDialog file={fileName(runConfig.path)} path={runConfig.path} project={runProject} args={runArgs[runConfig.path] ?? ''} preview={!desktop} previewEnv={previewEnv.current[runConfig.path] ?? ''} onClose={() => setRunConfig(null)}
       onSave={(args, env, andRun) => {
-        const path = runConfig
+        const path = runConfig.path
+        // Only the browser preview keeps variables here (in this tab's memory); the desktop app's
+        // are saved by Rust from the dialog.
+        if (env !== null && !desktop) previewEnv.current[path] = env
         setRunArgs(previous => ({ ...previous, [path]: args }))
-        setRunEnv(previous => ({ ...previous, [path]: env }))
         setRunConfig(null)
-        if (andRun && active?.path === path) void run(false, { args, env })
+        if (andRun && active?.path === path) void run(false, { args })
       }} />}
     {menu && <Menu {...menu} onClose={() => setMenu(null)} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}

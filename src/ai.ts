@@ -8,6 +8,7 @@ import type Anthropic from '@anthropic-ai/sdk'
 import { invoke } from '@tauri-apps/api/core'
 import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { desktop } from './bridge'
+import { sensitiveHint } from './sensitive'
 
 export type Provider = 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
 /** Providers that need a saved key or token. */
@@ -33,20 +34,40 @@ export interface AiSettings { provider: Provider; model: string; effort: 'low' |
   /** The chosen model for OpenAI, Gemini, DeepSeek and Kimi. */
   compatModels?: Partial<Record<CompatibleProvider, string>> }
 
-/** What the assistant can do in the open project. The Chat island supplies it. */
+/** What the assistant can do in the open project. The Chat island supplies it.
+ *  Every file the assistant touches goes through Rust (agent.rs): Rust says whether a file may hold
+ *  secrets, and a sensitive file is only read or changed through an operation the person approved. */
 export interface AgentHost {
   root: string
   remote: boolean
-  activeFile?: { path: string; text: string; selection?: string }
+  activeFile?: { path: string; text: string; selection?: string; everSensitive: boolean }
   listFiles: () => Promise<string[]>
+  /** Whether a file may hold secrets (Rust). A failed check counts as sensitive. */
+  check: (path: string) => Promise<{ sensitive: boolean }>
+  /** A file that isn't sensitive. Rust refuses a sensitive one. */
   read: (path: string) => Promise<string>
+  /** Searches files that aren't sensitive. */
   search: (query: string) => Promise<string>
-  write: (path: string, contents: string) => Promise<void>
+  /** Saves a file that isn't sensitive. Rust refuses a sensitive one. */
+  write: (path: string, contents: string, previous?: string) => Promise<void>
+  /** Records an operation on a sensitive file for the person to approve (nothing happens yet). */
+  prepare: (op: 'read' | 'edit' | 'write', path: string, payload?: { oldText?: string; newText?: string; contents?: string }) => Promise<Prepared>
+  /** Carries out an approved operation, once. */
+  commit: (id: string) => Promise<{ contents?: string | null }>
+  /** Forgets an operation that wasn't approved. */
+  drop: (id: string) => Promise<void>
+  /** After an approved edit or write: update open tabs and the journal. */
+  wrote: (path: string, before: string, after: string) => void
   run: (command: string) => Promise<string>
   open: (path: string, line?: number) => void
   approve: (request: Approval) => Promise<boolean>
 }
-export type Approval = { kind: 'edit'; path: string; before: string; after: string } | { kind: 'command'; command: string }
+/** What Rust returns for a prepared operation. `before`/`after` are for the person's card only. */
+export interface Prepared { id: string | null; status: 'ready' | 'not_found' | 'ambiguous'; before: string | null; after: string | null; sensitive: boolean }
+export type Approval =
+  | { kind: 'read'; path: string }
+  | { kind: 'edit'; path: string; before: string; after: string; sensitive?: boolean; status?: Prepared['status'] }
+  | { kind: 'command'; command: string; mentionsSensitive?: boolean }
 
 /** Everything the chat shows while a reply is being written. */
 export interface Events {
@@ -59,7 +80,110 @@ export interface Events {
 let sdk: typeof import('@anthropic-ai/sdk') | null = null
 async function anthropicClient() { sdk ??= await import('@anthropic-ai/sdk'); return sdk.default }
 
+/** The page's own fetch (the HTTP plugin on desktop), now only for Ollama on this computer: it never
+ *  carries a provider key. Provider requests use `providerFetch`. */
 export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : fetch.bind(window)
+
+// ---- Provider requests (Step 9) ------------------------------------------------------
+// On desktop every request to an AI provider (and GitHub's pull-request API) goes through Rust:
+// Rust checks the address, method and headers, follows only allowed redirects, adds the saved key
+// itself and streams the answer back. The page never holds a key. What it gets is an ordinary
+// `Response`, so the SDK, the stream parsers and every error message work as before.
+
+/** Where a request goes. Rust has a fixed list of hosts (and, for github-api, operations) for each. */
+export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-models' | 'github-api'
+/** The saved key each remote uses in the browser preview. Pull requests ('github-api') use only the
+ *  GitHub account git is signed in to (desktop, read by Rust), never the GitHub Models token. */
+const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': null }
+/** The remote a chat provider talks to (GitHub Models for the "github" provider). */
+export const remoteFor = (provider: KeyedProvider): RemoteId => provider === 'github' ? 'github-models' : provider
+/** What the Anthropic SDK is given instead of a key: Rust replaces whatever the page sends. */
+const KEY_ADDED_BY_STILL = 'key-added-by-still'
+/** Rust's answer for a cancelled request; it becomes an AbortError, as fetch does. */
+const CANCELLED = 'STILL_REQUEST_CANCELLED'
+const abortError = () => new DOMException('The request was cancelled.', 'AbortError')
+
+function requestUrl(input: RequestInfo | URL) { return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url }
+/** Request bodies are text (JSON); bytes must be valid UTF-8. */
+function requestBody(body: BodyInit | null | undefined): string | null {
+  if (body == null) return null
+  if (typeof body === 'string') return body
+  if (body instanceof URLSearchParams) return body.toString()
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return new TextDecoder('utf-8', { fatal: true }).decode(body)
+  throw new Error('This kind of request body isn\'t supported.')
+}
+
+/** The most of a provider's error response (any status outside 200–299) that Still reads: 32 KiB.
+ *  Real error bodies are well under this (a few hundred bytes to a few KB); at most 2 KB of the
+ *  message is shown anyway (see safeDetail). Past this, reading stops and the request is cancelled. */
+export const MAX_ERROR_BODY = 32 * 1024
+const TOO_LARGE = 'ErrorBodyTooLarge'
+/** The fixed error for an oversized error body. Its message is safe to show: it quotes nothing. */
+function tooLargeError() {
+  const error = new Error('The provider\'s error response was too large to show.')
+  error.name = TOO_LARGE
+  return error
+}
+
+/** A `fetch` for one remote. Desktop: through Rust (see above), with the body pulled one chunk at a
+ *  time, so the page only gets what it reads; aborting cancels the request in Rust at any stage.
+ *  Browser preview: the page's own fetch with the key from session storage, which has none of the
+ *  desktop app's protection (it is for trying the interface, not for real keys). */
+export function providerFetch(remote: RemoteId): typeof fetch {
+  if (!desktop) {
+    return (input, init = {}) => {
+      const saved = savedKeyOf[remote]
+      const key = saved ? sessionStorage.getItem('still.' + saved + '-key') : null
+      const headers = new Headers(init.headers)
+      headers.delete('authorization'); headers.delete('x-api-key')
+      if (key) headers.set('authorization', 'Bearer ' + key)
+      return fetch(input, { ...init, headers })
+    }
+  }
+  return async (input, init = {}) => {
+    const request = input instanceof Request ? input : null
+    const signal = init.signal ?? request?.signal ?? undefined
+    if (signal?.aborted) throw abortError()
+    const id = crypto.randomUUID()
+    let open = true
+    const cancel = () => { if (open) { open = false; void invoke('ai_fetch_cancel', { id }).catch(() => {}) } }
+    const settled = () => { open = false; signal?.removeEventListener('abort', cancel) }
+    signal?.addEventListener('abort', cancel, { once: true })
+    const failure = (error: unknown) => signal?.aborted || String(error) === CANCELLED ? abortError() : error instanceof Error ? error : new Error(String(error))
+    let head: { status: number; statusText: string; headers: [string, string][] }
+    try {
+      head = await invoke('ai_fetch_start', {
+        id, provider: remote, method: init.method ?? request?.method ?? 'GET', url: requestUrl(input),
+        headers: [...new Headers(init.headers ?? request?.headers).entries()], body: requestBody(init.body),
+      })
+    } catch (error) { settled(); throw failure(error) }
+    // Aborted while the start was finishing: the answer arrived anyway, so cancel it in Rust. Sent
+    // even if the abort already sent a cancel, which may have reached Rust before the request did.
+    if (signal?.aborted) { open = false; void invoke('ai_fetch_cancel', { id }).catch(() => {}); settled(); throw abortError() }
+    if ([101, 204, 205, 304].includes(head.status)) {
+      cancel(); settled()
+      return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers })
+    }
+    // An error response (any status outside 200–299) is read only up to MAX_ERROR_BODY bytes, whatever
+    // Content-Length says: past it, the request is cancelled in Rust, the chunk that crossed the limit
+    // is dropped, and the body fails with a fixed error instead of ending (so nothing parses a cut-off
+    // fragment as a whole answer). Successful responses stream as before.
+    const limited = head.status < 200 || head.status > 299
+    let received = 0
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const chunk = new Uint8Array(await invoke<ArrayBuffer>('ai_fetch_read', { id }))
+          if (chunk.byteLength === 0) { settled(); controller.close(); return }
+          if (limited && (received += chunk.byteLength) > MAX_ERROR_BODY) { cancel(); settled(); controller.error(tooLargeError()); return }
+          controller.enqueue(chunk)
+        } catch (error) { settled(); controller.error(failure(error)) }
+      },
+      cancel() { cancel(); settled() },
+    })
+    return new Response(body, { status: head.status, statusText: head.statusText, headers: head.headers })
+  }
+}
 
 // ---- Tools ---------------------------------------------------------------------------
 
@@ -78,7 +202,48 @@ const lines = (body: string, from?: unknown, to?: unknown) => {
   return all.slice(start - 1, end).map((line, index) => `${start + index}\t${line}`).join('\n') + (end < all.length ? `\n… (${all.length - end} more lines; ask for a later range)` : '')
 }
 
-interface ToolSpec { name: string; description: string; schema: { type: 'object'; properties: Record<string, object>; required?: string[] }; changes: boolean; run: (input: Record<string, unknown>, host: AgentHost, events: Events, id: string) => Promise<string> }
+/** Whether Rust says a file may hold secrets. If it can't be asked, the answer is yes. */
+async function isSensitive(host: AgentHost, path: string) {
+  try { return (await host.check(path)).sensitive } catch { return true }
+}
+
+/** The one answer the model gets for a sensitive edit or write that didn't happen, whatever the reason
+ *  (the person rejected it, the text didn't match, the file changed): no hint about the contents. */
+export const NOT_APPLIED = 'DECLINED: The change was not applied.'
+/** A save that may have changed the file but didn't finish cleanly (details go to the person only). */
+export const NOT_CLEAN = 'DECLINED: The save didn’t finish cleanly; the person has been told what happened.'
+/** Always added to search results: never a count, so a search can't reveal what a protected file holds. */
+export const PROTECTED_NOTE = '(Protected files, like .env and private keys, are never searched.)'
+
+/** What a tool run knows about its call, and what it reports back to the provider loop. */
+export interface ToolContext {
+  id: string
+  /** Whether the result can be found again later (for removing it from the history). */
+  traceable: boolean
+  /** Set by an approved sensitive read: the provider loop registers it with the Redactor. */
+  approved?: { path: string; contents: string }
+  /** A note for the person only (never sent to the model). */
+  detail?: string
+  /** Set when a save may have changed the file without finishing cleanly. */
+  notClean?: boolean
+}
+
+interface ToolSpec { name: string; description: string; schema: { type: 'object'; properties: Record<string, object>; required?: string[] }; changes: boolean; run: (input: Record<string, unknown>, host: AgentHost, context: ToolContext) => Promise<string> }
+
+/** An approved operation on a sensitive file: prepare, ask, then carry out once. */
+async function approved(host: AgentHost, prepared: Prepared, request: Approval, context: ToolContext) {
+  const ok = await host.approve(request)
+  if (!ok || !prepared.id || prepared.status !== 'ready') {
+    if (prepared.id) await host.drop(prepared.id).catch(() => {})
+    return null
+  }
+  try { return await host.commit(prepared.id) } catch (error) {
+    context.detail = error instanceof Error ? error.message : String(error)
+    // The contents may already have changed (a save that didn't finish cleanly): don't say "not applied".
+    context.notClean = /^The save (didn't finish cleanly|may not have finished)/.test(context.detail)
+    return null
+  }
+}
 
 const toolSpecs: ToolSpec[] = [
   {
@@ -89,15 +254,25 @@ const toolSpecs: ToolSpec[] = [
   },
   {
     name: 'read_file', changes: false,
-    description: 'Read a file from the project, with line numbers. Call this before changing a file, and whenever the answer depends on code you have not seen. Optionally pass a line range for long files.',
+    description: 'Read a file from the project, with line numbers. Call this before changing a file, and whenever the answer depends on code you have not seen. Optionally pass a line range for long files. Files that may hold secrets (like .env) need the person\'s approval each time.',
     schema: { type: 'object', properties: { path: { type: 'string', description: 'Path relative to the project root' }, start_line: { type: 'integer' }, end_line: { type: 'integer' } }, required: ['path'] },
-    run: async (input, host) => lines(await host.read(safePath(input.path)), input.start_line, input.end_line),
+    run: async (input, host, context) => {
+      const path = safePath(input.path)
+      if (!await isSensitive(host, path)) return lines(await host.read(path), input.start_line, input.end_line)
+      // Approved contents must be removable from the history afterwards, so an untraceable call is refused.
+      if (!context.traceable) throw new Error('This file may hold secrets and can’t be read in this step.')
+      const prepared = await host.prepare('read', path)
+      const done = await approved(host, prepared, { kind: 'read', path }, context)
+      if (!done || typeof done.contents !== 'string') return 'DECLINED: The person did not allow reading ' + path + '.'
+      context.approved = { path, contents: done.contents }
+      return lines(done.contents, input.start_line, input.end_line)
+    },
   },
   {
     name: 'search_project', changes: false,
-    description: 'Search all project files for text (case-insensitive). Call this to find where a function, class or string is used.',
+    description: 'Search all project files for text (case-insensitive). Call this to find where a function, class or string is used. Files that may hold secrets are never searched.',
     schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
-    run: async (input, host) => host.search(text(input.query, 'query')),
+    run: async (input, host) => (await host.search(text(input.query, 'query'))) + '\n' + PROTECTED_NOTE,
   },
   {
     name: 'open_in_editor', changes: false,
@@ -109,15 +284,25 @@ const toolSpecs: ToolSpec[] = [
     name: 'edit_file', changes: true,
     description: 'Change part of an existing file by replacing one exact piece of text with new text. old_text must match the file exactly once (read the file first). The person sees the change and approves it before it is saved.',
     schema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string', description: 'Exact text to replace, unique in the file' }, new_text: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] },
-    run: async (input, host) => {
+    run: async (input, host, context) => {
       const path = safePath(input.path), oldText = text(input.old_text, 'old_text'), newText = text(input.new_text, 'new_text')
+      if (await isSensitive(host, path)) {
+        // Rust reads the file and works out the change for the person's card; the model only ever
+        // learns "Saved" or NOT_APPLIED, never whether its text matched.
+        const prepared = await host.prepare('edit', path, { oldText, newText })
+        const before = prepared.before ?? ''
+        const done = await approved(host, prepared, { kind: 'edit', path, before, after: prepared.after ?? before, sensitive: true, status: prepared.status }, context)
+        if (!done) return context.notClean ? NOT_CLEAN : NOT_APPLIED
+        host.wrote(path, before, prepared.after ?? before)
+        return 'Saved ' + path + '.'
+      }
       const before = await host.read(path)
       const count = before.split(oldText).length - 1
       if (!oldText || count === 0) throw new Error('old_text was not found in ' + path + '. Read the file again and copy the text exactly.')
       if (count > 1) throw new Error('old_text appears ' + count + ' times in ' + path + '. Include more surrounding lines so it is unique.')
       const after = before.replace(oldText, () => newText)
       if (!await host.approve({ kind: 'edit', path, before, after })) return 'DECLINED: The person did not apply this change.'
-      await host.write(path, after)
+      await host.write(path, after, before)
       return 'Saved ' + path + '.'
     },
   },
@@ -125,11 +310,19 @@ const toolSpecs: ToolSpec[] = [
     name: 'write_file', changes: true,
     description: 'Create a new file, or replace a whole file, with the given contents. Prefer edit_file for small changes to existing files. The person approves it before it is saved.',
     schema: { type: 'object', properties: { path: { type: 'string' }, contents: { type: 'string' } }, required: ['path', 'contents'] },
-    run: async (input, host) => {
+    run: async (input, host, context) => {
       const path = safePath(input.path), contents = text(input.contents, 'contents')
+      if (await isSensitive(host, path)) {
+        const prepared = await host.prepare('write', path, { contents })
+        const before = prepared.before ?? ''
+        const done = await approved(host, prepared, { kind: 'edit', path, before, after: prepared.after ?? contents, sensitive: true, status: prepared.status }, context)
+        if (!done) return context.notClean ? NOT_CLEAN : NOT_APPLIED
+        host.wrote(path, before, prepared.after ?? contents)
+        return 'Saved ' + path + '.'
+      }
       const before = await host.read(path).catch(() => '')
       if (!await host.approve({ kind: 'edit', path, before, after: contents })) return 'DECLINED: The person did not save this file.'
-      await host.write(path, contents)
+      await host.write(path, contents, before)
       return 'Saved ' + path + '.'
     },
   },
@@ -140,7 +333,9 @@ const toolSpecs: ToolSpec[] = [
     run: async (input, host) => {
       const command = text(input.command, 'command').trim()
       if (!command) throw new Error('The command is empty.')
-      if (!await host.approve({ kind: 'command', command })) return 'DECLINED: The person chose not to run this command.'
+      // Only a warning on the card (the approval is the gate): does the command name a protected file?
+      const mentionsSensitive = command.split(/[\s'"`;|&<>()=]+/).some(word => word && sensitiveHint(word))
+      if (!await host.approve({ kind: 'command', command, mentionsSensitive })) return 'DECLINED: The person chose not to run this command.'
       return host.run(command)
     },
   },
@@ -167,16 +362,181 @@ function systemPrompt(host: AgentHost, mode: Mode) {
     mode === 'agent'
       ? 'You can read, search, edit files and run commands with your tools. Read files before changing them, make focused changes, and say briefly what you changed and why. Every edit and command is shown to the person for approval; if they decline, accept it and suggest another way.'
       : 'You can read and search the project but not change it. When a change would help, show it as a short code block and say which file it belongs in.',
+    'Files that may hold secrets (like .env and private keys) are protected: reading or changing one needs the person\'s approval each time, and they are never searched. Don\'t repeat secret values back.',
     'Keep answers short and concrete. Use Markdown code blocks with a language for code.',
   ].join('\n')
 }
 
-function contextNote(host: AgentHost) {
+/** The open file, for the next message. Checked through Rust every time it's prepared: anything
+ *  sensitive, ever sensitive in this tab, or not verifiable is withheld (name only). */
+async function contextNote(host: AgentHost) {
   const file = host.activeFile
   if (!file) return ''
+  // Rust is asked every time, even for a tab already known to be sensitive (which stays withheld).
+  const sensitiveNow = await isSensitive(host, file.path)
+  const withheld = file.everSensitive || sensitiveNow
+  if (withheld) return `\n\n(Open file in the editor: ${file.path}. Its contents are withheld because it may hold secrets.)`
   const selected = file.selection ? `\nThe person has selected this part of it:\n\`\`\`\n${file.selection.slice(0, 8000)}\n\`\`\`` : ''
   const body = file.text.length < 24000 ? `\nCurrent contents:\n\`\`\`\n${file.text}\n\`\`\`` : ''
   return `\n\n(Open file in the editor: ${file.path}.${selected}${body})`
+}
+
+/** Runs one tool call for any provider, reporting it to the chat. */
+async function runTool(spec: ToolSpec, input: Record<string, unknown>, host: AgentHost, events: Events, context: ToolContext) {
+  events.tool({ id: context.id, name: spec.name, summary: summary(spec.name, input), state: 'running' })
+  try {
+    const result = await spec.run(input, host, context)
+    events.tool({ id: context.id, name: spec.name, summary: summary(spec.name, input), state: result.startsWith('DECLINED') ? 'declined' : 'done', detail: context.detail })
+    return result
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    events.tool({ id: context.id, name: spec.name, summary: summary(spec.name, input), state: 'failed', detail: message })
+    return 'Error: ' + message
+  }
+}
+
+// ---- Keeping approved secrets out of later requests ---------------------------------------
+//
+// An approved sensitive read is sent to the provider once: in the request right after that tool call
+// (a retry of that same request counts as the same delivery). After the provider has answered it,
+// every later request has the result replaced by a placeholder, and every text field has exact copies
+// of the file's lines (and of values after "=" or ":") of 8 or more characters replaced, raw and
+// JSON-escaped. Stored history gets the same treatment. This is a partial mitigation: paraphrases,
+// short values, partial quotes and encoded copies can remain, and the provider already received the
+// contents once. One exception: while Claude is still in a tool loop, Anthropic requires that loop's
+// signed thinking blocks back unchanged, so those go back to Anthropic as Anthropic wrote them, and
+// are dropped as soon as the loop ends.
+
+type ResultKey = string | object
+
+export class Redactor {
+  private secrets: string[] = []
+  private results = new Map<ResultKey, string>()
+  private delivered = new Set<ResultKey>()
+
+  /** Remembers an approved sensitive read, identified by its tool call id (or its message, for Ollama). */
+  approve(key: ResultKey, path: string, contents: string) {
+    this.results.set(key, path)
+    const found = new Set(this.secrets)
+    for (const raw of contents.split('\n')) {
+      const line = raw.trim()
+      const candidates = [line]
+      const at = line.search(/[=:]/)
+      if (at >= 0) candidates.push(line.slice(at + 1).trim().replace(/^(['"])(.*)\1,?$/, '$2'))
+      for (const value of candidates) {
+        if (value.length < 8) continue
+        found.add(value)
+        const escaped = JSON.stringify(value).slice(1, -1)
+        if (escaped !== value) found.add(escaped)
+      }
+    }
+    this.secrets = [...found].sort((a, b) => b.length - a.length)
+  }
+
+  get active() { return this.results.size > 0 }
+  has(key: ResultKey) { return this.results.has(key) }
+  pending(key: ResultKey) { return this.results.has(key) && !this.delivered.has(key) }
+  placeholder(key: ResultKey) { return `[contents of ${this.results.get(key) ?? 'a protected file'} removed after use]` }
+  markDelivered(keys: ResultKey[]) { for (const key of keys) this.delivered.add(key) }
+  clear() { this.secrets = []; this.results.clear(); this.delivered.clear() }
+
+  scrubText(value: string) {
+    let out = value
+    for (const secret of this.secrets) if (out.includes(secret)) out = out.split(secret).join('[removed]')
+    return out
+  }
+
+  /** A copy of `value` with exact copies replaced in every string inside it. */
+  scrub<T>(value: T): T {
+    if (typeof value === 'string') return this.scrubText(value) as T
+    if (Array.isArray(value)) return value.map(item => this.scrub(item)) as T
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, this.scrub(item)])) as T
+    return value
+  }
+}
+
+type ClaudeBlock = { type: string; tool_use_id?: string; [key: string]: unknown }
+
+/** Claude history for a request ('request': results not yet delivered pass through once; the tool loop
+ *  in progress keeps its signed thinking unchanged) or for storing ('store': everything removed). */
+export function redactClaude(redactor: Redactor, messages: ClaudeHistory, mode: 'request' | 'store') {
+  const carried: string[] = []
+  if (!redactor.active) return { messages, carried }
+  // The tool loop in progress: assistant messages after the last message the person wrote.
+  let loopStart = messages.length
+  if (mode === 'request') {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index]
+      const content = message.content as string | ClaudeBlock[]
+      if (message.role === 'user' && (typeof content === 'string' || content.some(block => block.type !== 'tool_result'))) { loopStart = index + 1; break }
+    }
+  }
+  const out = messages.map((message, index) => {
+    const content = message.content as string | ClaudeBlock[]
+    if (typeof content === 'string') return { ...message, content: redactor.scrubText(content) }
+    const blocks: ClaudeBlock[] = []
+    for (const block of content) {
+      if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+        if (message.role === 'assistant' && index >= loopStart) blocks.push(block)
+        continue
+      }
+      if (block.type === 'tool_result' && block.tool_use_id && redactor.has(block.tool_use_id)) {
+        if (mode === 'request' && redactor.pending(block.tool_use_id)) { blocks.push(block); carried.push(block.tool_use_id) }
+        else blocks.push({ ...block, content: redactor.placeholder(block.tool_use_id) })
+        continue
+      }
+      blocks.push(redactor.scrub(block))
+    }
+    if (!blocks.length) blocks.push({ type: 'text', text: '(removed)' })
+    return { ...message, content: blocks }
+  }) as ClaudeHistory
+  return { messages: out, carried }
+}
+
+/** OpenAI-compatible history, the same way (tool results are found by tool_call_id). */
+export function redactCompat(redactor: Redactor, messages: ChatMessage[], mode: 'request' | 'store') {
+  const carried: string[] = []
+  if (!redactor.active) return { messages, carried }
+  const out = messages.map(message => {
+    const key = message.role === 'tool' ? message.tool_call_id : undefined
+    if (key && redactor.has(key)) {
+      if (mode === 'request' && redactor.pending(key)) { carried.push(key); return message }
+      return { ...message, content: redactor.placeholder(key) }
+    }
+    return redactor.scrub(message)
+  })
+  return { messages: out, carried }
+}
+
+/** Ollama history, the same way (tool results are found by their message object). */
+export function redactOllama(redactor: Redactor, messages: OllamaMessage[], mode: 'request' | 'store') {
+  const carried: object[] = []
+  if (!redactor.active) return { messages, carried }
+  const out = messages.map(message => {
+    if (redactor.has(message)) {
+      if (mode === 'request' && redactor.pending(message)) { carried.push(message); return message }
+      return { ...message, content: redactor.placeholder(message) }
+    }
+    return redactor.scrub(message)
+  })
+  return { messages: out, carried }
+}
+
+/** The fetch Claude's SDK uses: every request (tool-loop steps and retries included) is redacted first. */
+function redactingFetch(redactor: Redactor, send: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    if (init && typeof init.body === 'string' && redactor.active) {
+      const body = JSON.parse(init.body) as { messages?: ClaudeHistory }
+      let carried: string[] = []
+      if (Array.isArray(body.messages)) ({ messages: body.messages, carried } = redactClaude(redactor, body.messages, 'request'))
+      const headers = new Headers(init.headers)
+      headers.delete('content-length')
+      const response = await send(input, { ...init, headers, body: JSON.stringify(body) })
+      if (response.ok) redactor.markDelivered(carried)
+      return response
+    }
+    return send(input, init)
+  }
 }
 
 // ---- Claude --------------------------------------------------------------------------
@@ -184,11 +544,11 @@ function contextNote(host: AgentHost) {
 export type ClaudeHistory = Anthropic.Beta.BetaMessageParam[]
 
 /** One reply from Claude, with tools. Returns the updated conversation. */
-export async function askClaude(options: { apiKey: string; settings: AiSettings; mode: Mode; history: ClaudeHistory; prompt: string; host: AgentHost; events: Events; signal: AbortSignal }): Promise<ClaudeHistory> {
-  const { settings, host, events } = options
+export async function askClaude(options: { settings: AiSettings; mode: Mode; history: ClaudeHistory; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; redactor: Redactor }): Promise<ClaudeHistory> {
+  const { settings, host, events, redactor } = options
   const Client = await anthropicClient()
   const { betaTool } = await import('@anthropic-ai/sdk/helpers/beta/json-schema')
-  const client = new Client({ apiKey: options.apiKey, dangerouslyAllowBrowser: true, fetch: fetchForAi })
+  const client = new Client({ apiKey: KEY_ADDED_BY_STILL, dangerouslyAllowBrowser: true, fetch: redactingFetch(redactor, providerFetch('anthropic')) })
   const specs = toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes)
   const tools = specs.map(spec => betaTool({
     name: spec.name,
@@ -196,25 +556,20 @@ export async function askClaude(options: { apiKey: string; settings: AiSettings;
     inputSchema: spec.schema,
     eager_input_streaming: true,
     run: async (raw: unknown, context) => {
-      const id = context?.toolUseBlock?.id ?? crypto.randomUUID()
+      const toolUseId = context?.toolUseBlock?.id
       // Inputs stream in eagerly, so they are checked here before anything runs.
       const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null
       if (!input || (spec.schema.required ?? []).some(key => !(key in input))) {
         return JSON.stringify({ INVALID_JSON: JSON.stringify(raw) })
       }
-      events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'running' })
-      try {
-        const result = await spec.run(input, host, events, id)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: result.startsWith('DECLINED') ? 'declined' : 'done' })
-        return result
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'failed', detail: message })
-        return 'Error: ' + message
-      }
+      const toolContext: ToolContext = { id: toolUseId ?? crypto.randomUUID(), traceable: Boolean(toolUseId) }
+      const result = await runTool(spec, input, host, events, toolContext)
+      // Before the SDK sends this result: delivered once, then removed from every later request.
+      if (toolContext.approved && toolUseId) redactor.approve(toolUseId, toolContext.approved.path, toolContext.approved.contents)
+      return result
     },
   }))
-  const messages: ClaudeHistory = [...options.history, { role: 'user', content: options.prompt + contextNote(host) }]
+  const messages: ClaudeHistory = [...options.history, { role: 'user', content: options.prompt + await contextNote(host) }]
   const fallback = settings.model === 'claude-haiku-5-5' ? {} : { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
   const runner = client.beta.messages.toolRunner({
     model: settings.model,
@@ -248,7 +603,51 @@ export async function askClaude(options: { apiKey: string; settings: AiSettings;
   }
   const history = [...runner.params.messages] as ClaudeHistory
   if (last && history.at(-1)?.role !== 'assistant') history.push({ role: 'assistant', content: last.content })
-  return history
+  // Stored without approved contents, exact copies or this chat's thinking (see Redactor).
+  return redactClaude(redactor, history, 'store').messages
+}
+
+/** A provider's own error text, made safe to show: some providers echo part of the key (DeepSeek:
+ *  "Your api key: ****abcd is invalid"; OpenAI-style: "Incorrect API key provided: sk-…"), or the
+ *  request's address, which can carry a key. Anything that looks like a credential, an address, an
+ *  email or an opaque id is replaced, and the text is kept short.
+ *
+ *  The input is cut to MAX_DETAIL_INPUT characters before any pattern runs, and every pattern that
+ *  could scan ahead from many starting points is anchored to the start of a run (a boundary
+ *  character, captured and put back; no lookbehind, which older WebViews lack), so a huge or
+ *  hostile error text can't freeze the page. */
+export const MAX_DETAIL_INPUT = 2048
+export function safeDetail(text: unknown): string {
+  if (typeof text !== 'string') return ''
+  let out = text.slice(0, MAX_DETAIL_INPUT).replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  const hide = '[hidden]'
+  out = out
+    .replace(/\bhttps?:\/\/\S+/gi, '[address]')
+    .replace(/(^|[^\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, (_, before: string) => before + '[address]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer ' + hide)
+    .replace(/(^|[^\w-])eyJ[\w-]{5,}\.[\w-]{5,}(?:\.[\w-]+)?/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])(?:sk|pk|rk)-[\w-]{4,}/gi, (_, before: string) => before + hide)
+    .replace(/(^|\W)(?:ghp|gho|ghu|ghs|ghr|github_pat)_\w{4,}/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])AIza[\w-]{6,}/g, (_, before: string) => before + hide)
+    .replace(/(^|[^\w-])xox[abprs]-[\w-]+/gi, (_, before: string) => before + hide)
+    // Masked fragments such as ****abcd or sk-****abcd.
+    .replace(/(^|[^\w*-])[\w-]*\*{2,}[\w*-]*/g, (_, before: string) => before + hide)
+    // A value after an ellipsis, as in "key ...abcd" or "…abcd" (prose like "wait... then" is kept).
+    .replace(/(?:\.{3}|…)[\w-]{2,}/g, '…' + hide)
+    // A value after "ending in" / "ends with": "Your API key ending in abcd".
+    .replace(/\b(end(?:s|ing)?\s+(?:in|with))\s+["'`]?[^\s"'`,;)]+["'`]?/gi, (_, words: string) => words + ' ' + hide)
+    // A quoted value after a word that names a credential: API key "abcd", token 'abcd'.
+    .replace(/\b(keys?|tokens?|secrets?|passwords?|credentials?)\s*(["'`])[^"'`]{1,200}\2/gi, (_, word: string, quote: string) => word + ' ' + quote + hide + quote)
+    // A value right after a word that names a credential: "api key: X", "token=X", "key provided: X".
+    .replace(/\b(api[\s_-]?keys?|keys?|access[\s_-]?tokens?|tokens?|secrets?|passwords?|authorization|credentials?)((?:\s*(?:is|was|provided|given|used|:|=))+)\s*["'`]?(?!\[hidden\]|…\[hidden\])[^\s"'`,;)]+/gi, (_, word: string, joint: string) => word + joint + ' ' + hide)
+    // Opaque ids and secrets: UUIDs, long runs without separators (keys, tokens, request ids) and
+    // long base64-like strings with a digit. Model names (letters and digits split by - or /) stay readable.
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, hide)
+    .replace(/[A-Za-z0-9_+=]{24,}/g, hide)
+    .replace(/(^|[^A-Za-z0-9+/=])([A-Za-z0-9+/=]{40,})/g, (_, before: string, run: string) => before + (/\d/.test(run) ? hide : run))
+    .replace(/\s+/g, ' ')
+    .trim()
+  return out.length > 200 ? out.slice(0, 199) + '…' : out
 }
 
 /** A short, readable reason for a failed request. */
@@ -259,9 +658,9 @@ export function explain(error: unknown) {
     if (error instanceof A.PermissionDeniedError) return 'This API key is not allowed to use that model.'
     if (error instanceof A.NotFoundError) return 'That model is not available to this API key.'
     if (error instanceof A.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
-    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + error.message
+    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + safeDetail(error.message)
     if (error instanceof A.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
-    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + error.message
+    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + safeDetail(error.message)
   }
   if (error instanceof Error && error.name === 'AbortError') return 'Stopped.'
   return error instanceof Error ? error.message : String(error)
@@ -279,19 +678,21 @@ export async function ollamaModels(url: string): Promise<string[]> {
 }
 
 /** One reply from a local Ollama model, with the same tools. Returns the updated conversation. */
-export async function askOllama(options: { settings: AiSettings; mode: Mode; history: OllamaMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal }): Promise<OllamaMessage[]> {
-  const { settings, host, events } = options
+export async function askOllama(options: { settings: AiSettings; mode: Mode; history: OllamaMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; redactor: Redactor }): Promise<OllamaMessage[]> {
+  const { settings, host, events, redactor } = options
   if (!settings.ollamaModel) throw new Error('Choose an Ollama model in Settings → AI.')
   const specs = toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes)
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: OllamaMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
-  messages.push({ role: 'user', content: options.prompt + contextNote(host) })
+  messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
   for (let round = 0; round < 16; round++) {
+    const outgoing = redactOllama(redactor, messages, 'request')
     const response = await fetchForAi(settings.ollamaUrl.replace(/\/$/, '') + '/api/chat', {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: options.signal,
-      body: JSON.stringify({ model: settings.ollamaModel, messages, tools, stream: true }),
+      body: JSON.stringify({ model: settings.ollamaModel, messages: outgoing.messages, tools, stream: true }),
     })
     if (!response.ok || !response.body) throw new Error('Ollama answered ' + response.status + '. Is the model pulled and does it support tools?')
+    redactor.markDelivered(outgoing.carried)
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = '', content = ''
@@ -313,25 +714,19 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
       }
     }
     messages.push({ role: 'assistant', content, tool_calls: calls.length ? calls : undefined })
-    if (!calls.length) return messages
+    if (!calls.length) return redactOllama(redactor, messages, 'store').messages
     for (const call of calls) {
       const spec = specs.find(item => item.name === call.function.name)
-      const id = crypto.randomUUID()
       const input = call.function.arguments ?? {}
       if (!spec) { messages.push({ role: 'tool', tool_name: call.function.name, content: 'Error: no such tool.' }); continue }
-      events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'running' })
-      try {
-        const result = await spec.run(input, host, events, id)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: result.startsWith('DECLINED') ? 'declined' : 'done' })
-        messages.push({ role: 'tool', tool_name: spec.name, content: result })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'failed', detail: message })
-        messages.push({ role: 'tool', tool_name: spec.name, content: 'Error: ' + message })
-      }
+      const toolContext: ToolContext = { id: crypto.randomUUID(), traceable: true }
+      const result = await runTool(spec, input, host, events, toolContext)
+      const message: OllamaMessage = { role: 'tool', tool_name: spec.name, content: result }
+      messages.push(message)
+      if (toolContext.approved) redactor.approve(message, toolContext.approved.path, toolContext.approved.contents)
     }
   }
-  return messages
+  return redactOllama(redactor, messages, 'store').messages
 }
 
 // ---- GitHub Models -------------------------------------------------------------------
@@ -339,7 +734,7 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
 // inference API. A GitHub token with the "Models: read" permission is all it needs.
 
 const githubApi = 'https://models.github.ai'
-const githubHeaders = (token: string) => ({ authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
+const githubHeaders = () => ({ accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
 
 export interface GithubModel { id: string; name: string; publisher: string; tools: boolean }
 export const githubFallbackModels: GithubModel[] = [
@@ -352,8 +747,63 @@ export const githubFallbackModels: GithubModel[] = [
   { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
 ]
 
-export async function githubModels(token: string): Promise<GithubModel[]> {
-  const response = await fetchForAi(githubApi + '/catalog/models', { headers: githubHeaders(token) })
+/** What reading an error response's body gave: its text, or that it was too large or couldn't be read. */
+export type ErrorBody = { text: string } | { tooLarge: true } | { failed: true }
+
+/** Reads an error response's body, at most `limit` bytes, counting bytes as they arrive (never trusting
+ *  Content-Length, and the same for chunked bodies). Past the limit it stops at once, cancels the rest
+ *  and returns `tooLarge` (no partial text). Invalid UTF-8 becomes U+FFFD; an empty or missing body is
+ *  ''. A read failure is `failed`; an abort is rethrown, so the caller stops as for any abort. */
+export async function readErrorBody(response: Response, limit = MAX_ERROR_BODY): Promise<ErrorBody> {
+  if (!response.body) return { text: '' }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (size + value.byteLength > limit) {
+        void reader.cancel().catch(() => {})
+        return { tooLarge: true }
+      }
+      chunks.push(value)
+      size += value.byteLength
+    }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    if (error instanceof Error && error.name === TOO_LARGE) return { tooLarge: true }
+    return { failed: true }
+  }
+  const bytes = new Uint8Array(size)
+  let at = 0
+  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
+  return { text: new TextDecoder('utf-8').decode(bytes) }
+}
+
+/** The safe detail of a provider's JSON error ({ error: { message } }, or an array of them). */
+function errorDetail(body: ErrorBody): string {
+  if (!('text' in body)) return ''
+  try {
+    const parsed = JSON.parse(body.text) as { error?: { message?: string } } | { error?: { message?: string } }[]
+    return safeDetail((Array.isArray(parsed) ? parsed[0] : parsed)?.error?.message)
+  } catch { return '' /* not JSON */ }
+}
+
+/** What to add to an error message: the provider's safe detail, or a note that its answer was too large. */
+function errorSuffix(body: ErrorBody, detail: string, around: (text: string) => string) {
+  if (detail) return around(detail)
+  return 'tooLarge' in body ? ' (its error response was too large to show)' : ''
+}
+
+/** Drops a response body nobody will read, so Rust cancels the request at once. */
+export async function discard(response: Response) {
+  await response.body?.cancel().catch(() => {})
+}
+
+export async function githubModels(): Promise<GithubModel[]> {
+  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() })
+  if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
   if (!response.ok) throw new Error('GitHub answered ' + response.status)
   const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
@@ -361,53 +811,67 @@ export async function githubModels(token: string): Promise<GithubModel[]> {
     .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
 }
 
-/** The models an OpenAI-compatible provider offers this key (GET /models). */
-export async function compatModels(provider: CompatibleProvider, key: string): Promise<string[]> {
-  if (provider === 'github') return (await githubModels(key)).map(model => model.id)
-  const response = await fetchForAi(compatible[provider].base + '/models', { headers: compatHeaders(provider, key) })
+/** The models an OpenAI-compatible provider offers the saved key (GET /models). */
+export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
+  if (provider === 'github') return (await githubModels()).map(model => model.id)
+  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) })
+  if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
   if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
   const body = await response.json() as { data?: { id: string }[] }
   return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
 }
-const compatHeaders = (provider: CompatibleProvider, key: string) => provider === 'github' ? githubHeaders(key) : { authorization: 'Bearer ' + key, 'content-type': 'application/json' }
+/** No key here: Rust adds it. */
+const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? githubHeaders() : { 'content-type': 'application/json' }
 async function compatError(provider: CompatibleProvider, response: Response) {
   if (provider === 'github') return githubError(response)
-  let detail = ''
-  try { const body = await response.json() as { error?: { message?: string } } | { error?: { message?: string } }[]; detail = (Array.isArray(body) ? body[0] : body)?.error?.message ?? '' } catch { /* not JSON */ }
   const name = compatible[provider].label
-  if (response.status === 401 || response.status === 403) return new Error(name + ' rejected the key. Check it in Settings → AI.' + (detail ? ' (' + detail + ')' : ''))
-  if (response.status === 402) return new Error(name + ': the account has no credit left.' + (detail ? ' (' + detail + ')' : ''))
-  if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + (detail ? ' (' + detail + ')' : ''))
-  return new Error(name + ' answered ' + response.status + (detail ? ': ' + detail : ''))
+  // A rejected key: only our own words (providers' texts for this often quote part of the key), and
+  // the body isn't read at all.
+  if (response.status === 401 || response.status === 403) {
+    await discard(response)
+    return new Error(name + ' rejected the key. Check it in Settings → AI.')
+  }
+  const body = await readErrorBody(response)
+  const detail = errorDetail(body)
+  const inBrackets = (text: string) => ' (' + text + ')'
+  if (response.status === 402) return new Error(name + ': the account has no credit left.' + errorSuffix(body, detail, inBrackets))
+  if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + errorSuffix(body, detail, inBrackets))
+  return new Error(name + ' answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
 }
 
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
 
 async function githubError(response: Response) {
-  let detail = ''
-  try { const body = await response.json() as { error?: { message?: string; code?: string } }; detail = body.error?.message ?? '' } catch { /* not JSON */ }
-  if (response.status === 401) return new Error('GitHub rejected the token. Check it in Settings → AI.')
-  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + (detail ? ' (' + detail + ')' : ''))
-  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + (detail ? ' (' + detail + ')' : ''))
-  return new Error('GitHub Models answered ' + response.status + (detail ? ': ' + detail : ''))
+  if (response.status === 401) {
+    await discard(response)
+    return new Error('GitHub rejected the token. Check it in Settings → AI.')
+  }
+  const body = await readErrorBody(response)
+  const detail = errorDetail(body)
+  const inBrackets = (text: string) => ' (' + text + ')'
+  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + errorSuffix(body, detail, inBrackets))
+  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + errorSuffix(body, detail, inBrackets))
+  return new Error('GitHub Models answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
 }
 
 /** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
  *  when the model supports them. Returns the updated conversation. */
-export async function askCompatible(options: { provider: CompatibleProvider; key: string; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean }): Promise<ChatMessage[]> {
-  const { host, events, provider, model } = options
+export async function askCompatible(options: { provider: CompatibleProvider; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }): Promise<ChatMessage[]> {
+  const { host, events, provider, model, redactor } = options
   if (!model) throw new Error('Choose a ' + compatible[provider].label + ' model in Settings → AI.')
   const specs = options.tools ? toolSpecs.filter(spec => options.mode === 'agent' || !spec.changes) : []
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: ChatMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
-  messages.push({ role: 'user', content: options.prompt + contextNote(host) })
+  messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
   for (let round = 0; round < 16; round++) {
-    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
-      body: JSON.stringify({ model, messages, stream: true, ...(tools.length ? { tools } : {}) }),
+    const outgoing = redactCompat(redactor, messages, 'request')
+    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
+      body: JSON.stringify({ model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
     })
     if (!response.ok || !response.body) throw await compatError(provider, response)
+    redactor.markDelivered(outgoing.carried)
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = '', content = ''
@@ -425,7 +889,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; key
         if (data === '[DONE]') { finished = true; break }
         let chunk: { choices?: { delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
         try { chunk = JSON.parse(data) } catch { continue }
-        if (chunk.error) throw new Error(chunk.error.message ?? compatible[provider].label + ' returned an error.')
+        if (chunk.error) throw new Error(safeDetail(chunk.error.message) || compatible[provider].label + ' returned an error.')
         const delta = chunk.choices?.[0]?.delta
         if (!delta) continue
         if (delta.reasoning_content) events.thinking(delta.reasoning_content)
@@ -440,31 +904,24 @@ export async function askCompatible(options: { provider: CompatibleProvider; key
     }
     const made = calls.filter(Boolean)
     messages.push({ role: 'assistant', content: content || null, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
-    if (!made.length) return messages
+    if (!made.length) return redactCompat(redactor, messages, 'store').messages
     for (const call of made) {
       const spec = specs.find(item => item.name === call.name)
       let input: Record<string, unknown> = {}
       try { input = JSON.parse(call.arguments || '{}') } catch { messages.push({ role: 'tool', tool_call_id: call.id, content: 'Error: the arguments were not valid JSON.' }); continue }
       if (!spec) { messages.push({ role: 'tool', tool_call_id: call.id, content: 'Error: no such tool.' }); continue }
-      const id = call.id
-      events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'running' })
-      try {
-        const result = await spec.run(input, host, events, id)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: result.startsWith('DECLINED') ? 'declined' : 'done' })
-        messages.push({ role: 'tool', tool_call_id: call.id, content: result })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        events.tool({ id, name: spec.name, summary: summary(spec.name, input), state: 'failed', detail: message })
-        messages.push({ role: 'tool', tool_call_id: call.id, content: 'Error: ' + message })
-      }
+      const toolContext: ToolContext = { id: call.id, traceable: true }
+      const result = await runTool(spec, input, host, events, toolContext)
+      messages.push({ role: 'tool', tool_call_id: call.id, content: result })
+      if (toolContext.approved) redactor.approve(call.id, toolContext.approved.path, toolContext.approved.contents)
     }
   }
-  return messages
+  return redactCompat(redactor, messages, 'store').messages
 }
 
 /** GitHub Models (kept for callers that still use the older name). */
-export const askGithub = (options: { token: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean }) =>
-  askCompatible({ ...options, provider: 'github', key: options.token, model: options.settings.githubModel })
+export const askGithub = (options: { settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }) =>
+  askCompatible({ ...options, provider: 'github', model: options.settings.githubModel })
 
 // ---- Inline suggestions (ghost text) -----------------------------------------------------
 
@@ -488,7 +945,7 @@ function tidySuggestion(raw: string, prefix: string, suffix: string) {
 }
 
 /** Asks the chosen provider what to insert at the cursor. Returns '' when there's nothing to suggest. */
-export async function suggestCode(options: { settings: CompleteSettings; key: string | null; path: string; language: string; prefix: string; suffix: string; signal: AbortSignal }): Promise<string> {
+export async function suggestCode(options: { settings: CompleteSettings; hasKey: boolean; path: string; language: string; prefix: string; suffix: string; signal: AbortSignal }): Promise<string> {
   const { settings, prefix, suffix } = options
   const prompt = `File: ${options.path} (${options.language})\n<file>\n${prefix}<CURSOR>${suffix}\n</file>`
   if (settings.provider === 'ollama') {
@@ -502,11 +959,11 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     const body = await response.json() as { response?: string }
     return tidySuggestion(body.response ?? '', prefix, suffix)
   }
-  if (!options.key) return ''
+  if (!options.hasKey) return ''
   // DeepSeek can fill in the middle: the code after the caret goes along as `suffix`.
   if (settings.provider === 'deepseek') {
-    const response = await fetchForAi('https://api.deepseek.com/beta/completions', {
-      method: 'POST', headers: compatHeaders('deepseek', options.key), signal: options.signal,
+    const response = await providerFetch('deepseek')('https://api.deepseek.com/beta/completions', {
+      method: 'POST', headers: compatHeaders('deepseek'), signal: options.signal,
       body: JSON.stringify({ model: settings.model || 'deepseek-chat', prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
     })
     if (!response.ok) throw await compatError('deepseek', response)
@@ -515,8 +972,8 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
   }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
-    const response = await fetchForAi(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider, options.key), signal: options.signal,
+    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
       body: JSON.stringify({ model: (provider === 'github' ? settings.githubModel : '') || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
     if (!response.ok) throw await compatError(provider, response)
@@ -524,7 +981,7 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
     return tidySuggestion(body.choices?.[0]?.message?.content ?? '', prefix, suffix)
   }
   const Client = await anthropicClient()
-  const client = new Client({ apiKey: options.key, dangerouslyAllowBrowser: true, fetch: fetchForAi, maxRetries: 0 })
+  const client = new Client({ apiKey: KEY_ADDED_BY_STILL, dangerouslyAllowBrowser: true, fetch: providerFetch('anthropic'), maxRetries: 0 })
   const haiku = settings.model.startsWith('claude-haiku')
   const message = await client.beta.messages.create({
     model: settings.model,
@@ -542,12 +999,52 @@ export async function suggestCode(options: { settings: CompleteSettings; key: st
 
 // ---- Keys ----------------------------------------------------------------------------
 
-/** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. */
+/** Told after every attempt to save or remove a provider's key (successful or not), so anything that
+ *  remembers whether a key is saved (inline suggestions) asks again. */
+const keyListeners = new Set<(provider: KeyedProvider) => void>()
+export function onKeyChange(listener: (provider: KeyedProvider) => void) {
+  keyListeners.add(listener)
+  return () => { keyListeners.delete(listener) }
+}
+
+/** Saved keys (Anthropic, GitHub, OpenAI, Gemini, DeepSeek, Kimi), in the system keychain. The page can
+ *  save, remove and ask whether one is saved, but never read one back: Rust adds keys to requests. */
 export const keys = {
   status: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<boolean>('ai_key_status', { provider }) : Boolean(sessionStorage.getItem('still.' + provider + '-key')),
-  get: async (provider: KeyedProvider = 'anthropic') => desktop ? invoke<string | null>('ai_key_get', { provider }) : sessionStorage.getItem('still.' + provider + '-key'),
   set: async (key: string | null, provider: KeyedProvider = 'anthropic') => {
-    if (desktop) await invoke('ai_key_set', { provider, key })
-    else if (key) sessionStorage.setItem('still.' + provider + '-key', key); else sessionStorage.removeItem('still.' + provider + '-key')
+    try {
+      if (desktop) await invoke('ai_key_set', { provider, key })
+      else if (key) sessionStorage.setItem('still.' + provider + '-key', key); else sessionStorage.removeItem('still.' + provider + '-key')
+    } finally {
+      // Also after a failed write: what's stored may have changed, so copies must be read again.
+      for (const listener of keyListeners) { try { listener(provider) } catch { /* a listener's own problem */ } }
+    }
   },
+}
+
+/** Whether one provider has a saved key, remembered (inline suggestions ask on every keystroke pause).
+ *  Never the key itself: the page can't read keys. Saving or removing that provider's key drops the
+ *  answer and calls `changed`. A key change while a check is under way (for any provider) makes that
+ *  check count for nothing: `get` returns undefined and the next call asks again, so an old answer is
+ *  never put back. Call `stop` when done. */
+export function keyCache(changed: () => void = () => {}, read: (provider: KeyedProvider) => Promise<boolean> = provider => keys.status(provider)) {
+  let cached: { provider: KeyedProvider; saved: boolean } | null = null
+  let generation = 0
+  const stop = onKeyChange(provider => {
+    generation++
+    if (cached && cached.provider !== provider) return
+    cached = null
+    changed()
+  })
+  return {
+    async get(provider: KeyedProvider): Promise<boolean | undefined> {
+      if (cached?.provider === provider) return cached.saved
+      const started = generation
+      const saved = await read(provider).catch(() => false)
+      if (started !== generation) return undefined
+      cached = { provider, saved }
+      return saved
+    },
+    stop,
+  }
 }

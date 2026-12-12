@@ -1,0 +1,45 @@
+{
+  "description": "Shared vectors for the old-settings tag: SHA-256(salt || enc(args) || enc(env)); enc(x) = UTF-8 length as little-endian u64 then the bytes; absent = u64::MAX with no bytes. Checked by Rust (run_env::tests_launch) and by scripts/check-run-env.mjs.",
+  "vectors": [
+    {
+      "salt": "0000000000000000000000000000000000000000000000000000000000000000",
+      "args": null,
+      "env": "API_TOKEN=abc",
+      "tag": "0a6d960cc912a9b626ddb2f5bca9c4ce44f5f97a9a3be7b07a4427bdbc0dc943"
+    },
+    {
+      "salt": "1111111111111111111111111111111111111111111111111111111111111111",
+      "args": "--verbose input.txt",
+      "env": "A=1\nB=two words",
+      "tag": "318080fc14300ef68a85e7528c2077cbab7e882534eaf3a91a63104509de2778"
+    },
+    {
+      "salt": "abababababababababababababababababababababababababababababababab",
+      "args": "",
+      "env": "",
+      "tag": "000497185e961eeb15fb72097e92e883404b753ad1ffde233ec86926c2ce2e3a"
+    },
+    {
+      "salt": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "args": null,
+      "env": null,
+      "tag": "360d18432c14a176e9dca3a97a40632b1143b87a2e89dfa74c82b102847af6b9"
+    },
+    {
+      "salt": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "args": "--naïve",
+      "env": "GRÜSSE=héllo ✓ 😀",
+      "tag": "270593aabc169f827b383a7b182e43d9a7aec0324f76c3ba6fb63c0771ec2bc5"
+    },
+    {
+      "salt": "0101010101010101010101010101010101010101010101010101010101010101",
+      "args": "x",
+      "env": "=\n==\nexport K='v'",
+      "tag": "75e52da2cabfe9c35fcb48000d478d9aef7d3d0adc6acc9ae940b1879084d673"
+    }
+  ],
+  "loneSurrogate": {
+    "json": "\"\\ud800\"",
+    "note": "Rust's IPC (serde_json) refuses a lone surrogate, so such data never reaches the tag; the page's TextEncoder would turn it into U+FFFD."
+  }
+}

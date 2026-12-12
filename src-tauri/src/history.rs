@@ -3,6 +3,7 @@
 //! the project. Also the Git history pieces the editor shows: blame and a file's commits.
 use crate::{
     process::command,
+    quarantine, sensitive,
     workspace::{err, relative, root, Result},
 };
 use serde::Serialize;
@@ -10,20 +11,43 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
 const KEEP_DAYS: u64 = 7;
 const KEEP_PER_FILE: usize = 100;
+/// In each file's history folder: the project folder and the file paths saved into it (several paths
+/// can share a folder, since some characters all become `~`).
+pub(crate) const META: &str = "meta.json";
 
-fn folder(app: &AppHandle, root_path: &str, path: &str) -> Result<PathBuf> {
-    relative(path)?;
+/// The name of a project's history folder: a hash of the project folder as the editor wrote it.
+pub(crate) fn hash_root(root_path: &str) -> String {
     let mut hasher = DefaultHasher::new();
     root_path.hash(&mut hasher);
-    let file: String = path.chars().map(|char| if char.is_ascii_alphanumeric() || char == '.' || char == '-' || char == '_' { char } else { '~' }).collect();
-    Ok(app.path().app_data_dir().map_err(err)?.join("history").join(format!("{:016x}", hasher.finish())).join(file))
+    format!("{:016x}", hasher.finish())
+}
+
+/// The name of a file's history folder: its project-relative path with characters other than ASCII
+/// letters, digits, `.`, `-` and `_` turned into `~` (so `a/b.env` and `a~b.env` share a folder).
+pub(crate) fn mangle(path: &str) -> String {
+    path.chars().map(|char| if char.is_ascii_alphanumeric() || char == '.' || char == '-' || char == '_' { char } else { '~' }).collect()
+}
+
+fn base(app: &AppHandle) -> Result<PathBuf> {
+    Ok(app.path().app_data_dir().map_err(err)?.join("history"))
+}
+
+fn folder(base: &Path, root_path: &str, path: &str) -> Result<PathBuf> {
+    relative(path)?;
+    Ok(base.join(hash_root(root_path)).join(mangle(path)))
+}
+
+/// Whether Still keeps no history for a file: protected by name, or by where it really leads (a link
+/// to `.env`). A check that fails (the project folder is gone, a link leads nowhere) counts as protected.
+pub(crate) fn protected(root_path: &str, path: &str) -> bool {
+    sensitive::is_sensitive(path) || root(root_path).and_then(|base| sensitive::check(&base, path)).map(|check| check.sensitive).unwrap_or(true)
 }
 
 fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis()).unwrap_or_default() }
@@ -37,50 +61,86 @@ pub struct Version {
 
 fn versions(dir: &PathBuf) -> Vec<(u128, PathBuf)> {
     let mut list: Vec<(u128, PathBuf)> = fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txt"))
         .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u128>().ok().map(|stamp| (stamp, entry.path())))
         .collect();
     list.sort_by(|a, b| b.0.cmp(&a.0));
     list
 }
 
-/// Keeps a copy of what was just saved (skipped when it equals the newest copy).
-#[tauri::command]
-pub fn history_save(app: AppHandle, root_path: String, path: String, contents: String) -> Result<()> {
-    if contents.len() > 2 * 1024 * 1024 {
-        return Ok(());
+/// Keeps a copy of what was just saved, in owner-only folders and files. Nothing is kept for protected
+/// files or for a tab that was ever judged protected (`ever_sensitive`), for files over 2 MB, or when
+/// it equals the newest copy. Returns whether a copy was kept.
+pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, ever_sensitive: bool) -> Result<bool> {
+    relative(path)?;
+    if ever_sensitive || protected(root_path, path) || contents.len() > 2 * 1024 * 1024 {
+        return Ok(false);
     }
-    let dir = folder(&app, &root_path, &path)?;
-    fs::create_dir_all(&dir).map_err(err)?;
+    let dir = folder(base, root_path, path)?;
+    quarantine::private_dir(base)?;
+    quarantine::private_dir(dir.parent().ok_or("Unexpected history folder.")?)?;
+    quarantine::private_dir(&dir)?;
+    // Record which file this folder holds, so a later clean-up can tell files that share it apart.
+    let (_, mut paths) = quarantine::read_meta(&dir).unwrap_or_default();
+    if !paths.iter().any(|known| known == path) {
+        paths.push(path.to_owned());
+        let meta = serde_json::json!({ "root": root_path, "paths": paths });
+        quarantine::write_atomic(&dir.join(META), &dir.join(format!("{META}.partial")), meta.to_string().as_bytes())?;
+    }
     let existing = versions(&dir);
     if let Some((_, newest)) = existing.first() {
         if fs::read_to_string(newest).is_ok_and(|text| text == contents) {
-            return Ok(());
+            return Ok(false);
         }
     }
-    fs::write(dir.join(format!("{}.txt", now_ms())), contents).map_err(err)?;
+    quarantine::write_private(&dir.join(format!("{}.txt", now_ms())), contents.as_bytes(), false)?;
     let cutoff = now_ms().saturating_sub(Duration::from_secs(KEEP_DAYS * 86_400).as_millis());
     for (index, (stamp, file)) in versions(&dir).into_iter().enumerate() {
         if index >= KEEP_PER_FILE || stamp < cutoff {
             let _ = fs::remove_file(file);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-#[tauri::command]
-pub fn history_list(app: AppHandle, root_path: String, path: String) -> Result<Vec<Version>> {
-    let dir = folder(&app, &root_path, &path)?;
+/// The saved copies of a file, newest first; none for protected files.
+pub(crate) fn list_in(base: &Path, root_path: &str, path: &str) -> Result<Vec<Version>> {
+    if protected(root_path, path) { return Ok(Vec::new()) }
+    let dir = folder(base, root_path, path)?;
     Ok(versions(&dir).into_iter().map(|(stamp, file)| Version {
         id: stamp.to_string(), time: stamp as u64, size: fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0),
     }).collect())
 }
 
-#[tauri::command]
-pub fn history_read(app: AppHandle, root_path: String, path: String, id: String) -> Result<String> {
-    if !id.chars().all(|char| char.is_ascii_digit()) {
+pub(crate) fn read_in(base: &Path, root_path: &str, path: &str, id: &str) -> Result<String> {
+    if id.is_empty() || !id.chars().all(|char| char.is_ascii_digit()) {
         return Err("Unknown version.".into());
     }
-    fs::read_to_string(folder(&app, &root_path, &path)?.join(format!("{id}.txt"))).map_err(err)
+    if protected(root_path, path) { return Err("This file may hold secrets, so Still keeps no local history for it.".into()) }
+    fs::read_to_string(folder(base, root_path, path)?.join(format!("{id}.txt"))).map_err(err)
+}
+
+/// Keeps a copy of what was just saved (see `save_in`). Waits while old copies are being cleaned up.
+#[tauri::command]
+pub async fn history_save(app: AppHandle, root_path: String, path: String, contents: String, ever_sensitive: Option<bool>) -> Result<bool> {
+    let (base, gate) = (base(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = gate.shared()?;
+        // Unknown counts as protected.
+        save_in(&base, &root_path, &path, &contents, ever_sensitive != Some(false))
+    }).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn history_list(app: AppHandle, root_path: String, path: String) -> Result<Vec<Version>> {
+    let (base, gate) = (base(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; list_in(&base, &root_path, &path) }).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn history_read(app: AppHandle, root_path: String, path: String, id: String) -> Result<String> {
+    let (base, gate) = (base(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; read_in(&base, &root_path, &path, &id) }).await.map_err(err)?
 }
 
 // ---- Git: blame and a file's commits ----

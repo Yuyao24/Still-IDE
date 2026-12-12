@@ -294,11 +294,30 @@ pub fn run(job: &Job, app: AppHandle, id: String, cwd: &Path, file: &Path, path:
     let jdb = compiled.compiler.with_file_name(if cfg!(windows) { "jdb.exe" } else { "jdb" });
     let jdb = if jdb.is_file() { jdb } else { "jdb".into() };
     job.emit("command", format!("$ jdb {}{}\n", compiled.class, if args.is_empty() { String::new() } else { format!(" {}", shell_words::join(args)) }));
-    let child = crate::process::command(&jdb, cwd)
-        .args(["-J-Dfile.encoding=UTF-8", "-J-Duser.language=en", "-classpath", "bin", "-sourcepath"]).arg(&compiled.source_paths)
-        .arg(&compiled.class).args(args).envs(job.env_vars())
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { "jdb was not found. It comes with the JDK; check that JAVA_HOME points at a JDK.".to_owned() } else { err(error) })?;
+    let mut jdb_command = crate::process::command(&jdb, cwd);
+    jdb_command
+        .args([
+            "-J-Dfile.encoding=UTF-8",
+            "-J-Duser.language=en",
+            "-classpath",
+            "bin",
+            "-sourcepath",
+        ])
+        .arg(&compiled.source_paths)
+        .arg(&compiled.class)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The second spawn of a Java launch: through the permit's state check, like the compile.
+    let child = job.spawn_child(&mut jdb_command, true).map_err(|error| {
+        if error.contains("was not found") {
+            "jdb was not found. It comes with the JDK; check that JAVA_HOME points at a JDK."
+                .to_owned()
+        } else {
+            error
+        }
+    })?;
     let root = cwd.to_path_buf();
     follow(job, app, id, Launch { child, class: compiled.class, sources: java_sources(cwd), read: Box::new(move |path| std::fs::read_to_string(root.join(path)).unwrap_or_default()), diagnostics: compiled.diagnostics }, setup, commands)
 }

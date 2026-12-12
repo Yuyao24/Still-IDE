@@ -44,6 +44,25 @@ const TOKEN_ENV: &str = "STILL_ASKPASS_TOKEN";
 const ATTEMPT_ENV: &str = "STILL_ASKPASS_ATTEMPT";
 const HOST_ENV: &str = "STILL_ASKPASS_HOST";
 const LABEL_ENV: &str = "STILL_ASKPASS_LABEL";
+/// Set instead of the port and token when the prompt relay couldn't be started: the helper then
+/// refuses every prompt, so a login that needs one fails instead of asking some other way.
+const REFUSE_ENV: &str = "STILL_ASKPASS_REFUSE";
+
+/// The listener's limits (Step 7). A request is one JSON line, read with these bounds.
+const MAX_REQUEST: usize = 8 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 32;
+/// Rejected connections wait here for their (throttled) reply; beyond this many the reply goes at once.
+const MAX_THROTTLED: usize = 256;
+/// After this long without a failure the throttle starts again from its shortest delay.
+const THROTTLE_RESET: Duration = Duration::from_secs(30);
+/// The one reply every rejection gets, byte for byte the same as a cancelled prompt's.
+const REJECT_REPLY: &[u8] = b"{\"answer\":null}\n";
+/// After its reply, a rejected connection stays open this long at most, so that what the other end
+/// sent can be read and discarded before it is closed (see `Closer`).
+const LINGER: Duration = Duration::from_secs(2);
+/// At most this many rejected connections wait to be closed; beyond it they are closed at once.
+const MAX_LINGERING: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct PromptRequest {
@@ -62,6 +81,11 @@ struct PromptReply {
 /// When OpenSSH runs Still as its askpass helper, relay the prompt to the app, print the
 /// answer and exit before any window is created. Returns true if this process was an askpass call.
 pub fn askpass_mode() -> bool {
+    // OpenSSH always passes SSH_ASKPASS_REQUIRE through to the helper; requiring both keeps a
+    // stray variable from making the app itself exit.
+    if std::env::var_os(REFUSE_ENV).is_some() && std::env::var_os("SSH_ASKPASS_REQUIRE").is_some() {
+        std::process::exit(1);
+    }
     let Ok(port) = std::env::var(PORT_ENV) else { return false };
     let prompt = std::env::args().nth(1).unwrap_or_default();
     let request = PromptRequest {
@@ -101,10 +125,33 @@ struct Attempt {
 
 #[derive(Default)]
 pub struct Prompts {
-    bridge: Mutex<Option<(u16, String)>>,
+    bridge: Mutex<Option<Bridge>>,
     waiting: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
     attempts: Mutex<HashMap<String, Attempt>>,
     next: std::sync::atomic::AtomicU64,
+}
+
+/// The prompt relay of this run: its port, its token and the gate that guards it.
+struct Bridge {
+    port: u16,
+    token: String,
+    gate: std::sync::Arc<Gate>,
+}
+
+impl Prompts {
+    /// Closes the relay and cancels any prompt still on screen. A later login starts a new relay
+    /// with a new port and token.
+    fn shut_down(&self) {
+        let bridge = self.bridge.lock().ok().and_then(|mut bridge| bridge.take());
+        if let Some(bridge) = bridge {
+            bridge.gate.close(bridge.port);
+        }
+        if let Ok(mut waiting) = self.waiting.lock() {
+            for (_, sender) in waiting.drain() {
+                let _ = sender.send(None);
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -117,57 +164,361 @@ struct PromptEvent {
     retry: bool,
 }
 
-fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut text = String::new();
-    for salt in 0..2u64 {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(salt ^ std::process::id() as u64);
-        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default());
-        text.push_str(&format!("{:016x}", hasher.finish()));
+/// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
+/// hex characters. None if the system can't provide randomness: callers then fail closed.
+fn random_token() -> Option<String> {
+    use ring::rand::SecureRandom;
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
     }
-    text
+    bytes.fill(0);
+    Some(text)
 }
 
-/// Starts the local prompt relay on first use. Returns its port and the secret token.
+/// Constant-time comparison of a presented token with the expected one. The length is public (a
+/// token is always 64 characters); an empty expected token never matches.
+fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    !expected.is_empty() && given.len() == expected.len() && bool::from(given.ct_eq(expected))
+}
+
+/// Guards the prompt relay: who may talk to it, how much they may send and how fast they may guess.
+struct Gate {
+    token: Vec<u8>,
+    closed: std::sync::atomic::AtomicBool,
+    /// Connections still being read or checked. Authenticated ones stop counting at once.
+    active: std::sync::atomic::AtomicUsize,
+    throttle: std::sync::Arc<Throttle>,
+}
+
+/// Rejected connections get their reply only after a delay that grows while failures keep coming
+/// (250 ms, 500 ms, 1 s, then 2 s), and resets after 30 seconds without one. They wait in a queue
+/// served by one thread, so a throttled connection holds neither a connection slot nor a thread.
+#[derive(Default)]
+struct Throttle {
+    state: Mutex<ThrottleState>,
+    ready: std::sync::Condvar,
+    closer: std::sync::Arc<Closer>,
+}
+
+#[derive(Default)]
+struct ThrottleState {
+    failures: u32,
+    last: Option<Instant>,
+    queue: std::collections::VecDeque<(Instant, std::net::TcpStream)>,
+    serving: bool,
+    closed: bool,
+}
+
+fn throttle_delay(failures: u32) -> Duration {
+    Duration::from_millis(250u64 << failures.saturating_sub(1).min(3))
+}
+
+/// Sends rejection replies and closes the connections cleanly.
+///
+/// Closing a socket while data the other end sent is still unread (or arrives afterwards) makes
+/// the system reset the connection instead of ending it normally. On Windows a reset throws away
+/// data the other end has received but not yet read, so the rejection reply could be lost: a
+/// connection refused at once for having no free slot is closed before its request was read.
+/// So after the reply the sending side is ended (the other end sees the reply, then the end of the
+/// stream, at once) and the connection waits here, without a slot or a thread of its own, until
+/// the other end closes, at most LINGER and MAX_REQUEST bytes later. What it sends meanwhile is
+/// read and discarded. One thread serves all of them; at most MAX_LINGERING wait, and beyond that
+/// (or without a thread) a connection is closed at once, as before.
+#[derive(Default)]
+struct Closer {
+    state: Mutex<CloserState>,
+}
+
+#[derive(Default)]
+struct CloserState {
+    open: Vec<(Instant, std::net::TcpStream, usize)>,
+    serving: bool,
+    closed: bool,
+}
+
+impl Closer {
+    /// Writes the rejection reply and ends the connection. Errors are ignored: the other end may
+    /// already be gone.
+    fn reject_now(self: &std::sync::Arc<Self>, mut stream: std::net::TcpStream) {
+        let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+        let _ = stream.write_all(REJECT_REPLY);
+        if stream.shutdown(std::net::Shutdown::Write).is_err() || stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else { return };
+        if state.closed || state.open.len() >= MAX_LINGERING {
+            return;
+        }
+        if !state.serving {
+            let closer = self.clone();
+            if thread::Builder::new().spawn(move || closer.serve()).is_err() {
+                return;
+            }
+            state.serving = true;
+        }
+        state.open.push((Instant::now() + LINGER, stream, 0));
+    }
+
+    fn serve(&self) {
+        let mut chunk = [0u8; 1024];
+        loop {
+            thread::sleep(Duration::from_millis(10));
+            let Ok(mut state) = self.state.lock() else { return };
+            let (now, closed) = (Instant::now(), state.closed);
+            state.open.retain_mut(|(until, stream, taken)| {
+                if closed || now >= *until {
+                    return false;
+                }
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => return false,
+                        Ok(count) => {
+                            *taken += count;
+                            if *taken > MAX_REQUEST {
+                                return false;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return false,
+                    }
+                }
+            });
+            if state.open.is_empty() {
+                state.serving = false;
+                return;
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn lingering(&self) -> usize {
+        self.state.lock().map(|state| state.open.len()).unwrap_or(0)
+    }
+}
+
+impl Throttle {
+    fn reject(self: &std::sync::Arc<Self>, stream: std::net::TcpStream) {
+        let now = Instant::now();
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return self.closer.reject_now(stream),
+        };
+        if state.last.is_none_or(|last| now.duration_since(last) > THROTTLE_RESET) {
+            state.failures = 0;
+        }
+        state.failures = state.failures.saturating_add(1);
+        state.last = Some(now);
+        if state.closed || state.queue.len() >= MAX_THROTTLED {
+            drop(state);
+            return self.closer.reject_now(stream);
+        }
+        if !state.serving {
+            let throttle = self.clone();
+            if thread::Builder::new().spawn(move || throttle.serve()).is_err() {
+                // No thread to wait on: reply at once rather than hold the connection.
+                drop(state);
+                return self.closer.reject_now(stream);
+            }
+            state.serving = true;
+        }
+        let due = now + throttle_delay(state.failures);
+        state.queue.push_back((due, stream));
+        self.ready.notify_one();
+    }
+
+    fn serve(&self) {
+        let Ok(mut state) = self.state.lock() else { return };
+        loop {
+            let Some(due) = state.queue.front().map(|(due, _)| *due) else {
+                state.serving = false;
+                return;
+            };
+            let now = Instant::now();
+            if due > now && !state.closed {
+                state = match self.ready.wait_timeout(state, due - now) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                };
+                continue;
+            }
+            if let Some((_, stream)) = state.queue.pop_front() {
+                drop(state);
+                self.closer.reject_now(stream);
+                state = match self.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+        self.ready.notify_all();
+        self.closer.close();
+    }
+}
+
+/// Releases a connection slot when the connection is done with the gate (however it ends).
+struct Slot(std::sync::Arc<Gate>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Reads one request line, never more than MAX_REQUEST bytes, within READ_TIMEOUT in total.
+/// None for a timeout, an over-long or unterminated line, or a connection that ends early.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut line = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        let count = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => count,
+        };
+        let part = &chunk[..count];
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let take = end.unwrap_or(count);
+        if line.len() + take > MAX_REQUEST {
+            return None;
+        }
+        line.extend_from_slice(&part[..take]);
+        if end.is_some() {
+            return Some(line);
+        }
+    }
+}
+
+impl Gate {
+    fn new(token: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Gate {
+            token: token.as_bytes().to_vec(),
+            closed: Default::default(),
+            active: Default::default(),
+            throttle: Default::default(),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Reads and checks one request. Only a well-formed request with the right token comes back.
+    fn authenticate(&self, stream: &mut std::net::TcpStream) -> Option<PromptRequest> {
+        let line = read_request(stream)?;
+        let request = serde_json::from_slice::<PromptRequest>(&line).ok()?;
+        tokens_match(request.token.as_bytes(), &self.token).then_some(request)
+    }
+
+    /// Stops accepting: marks the gate closed and wakes the accept loop so the listener is dropped.
+    fn close(&self, port: u16) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.throttle.close();
+        let _ = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500));
+    }
+}
+
+/// Accepts connections until the gate closes. Each is read and checked within the limits above;
+/// a request with the right token goes to `handle`, which owns the reply. Everything else gets
+/// the same rejection reply, after the throttle's delay (or at once when every slot is busy).
+fn serve<H>(listener: std::net::TcpListener, gate: std::sync::Arc<Gate>, handle: std::sync::Arc<H>)
+where
+    H: Fn(PromptRequest, std::net::TcpStream) + Send + Sync + 'static,
+{
+    use std::sync::atomic::Ordering;
+    for stream in listener.incoming() {
+        if gate.is_closed() {
+            break;
+        }
+        let Ok(mut stream) = stream else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if gate.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            gate.active.fetch_sub(1, Ordering::SeqCst);
+            gate.throttle.closer.reject_now(stream);
+            continue;
+        }
+        let slot = Slot(gate.clone());
+        let handle = handle.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let gate = slot.0.clone();
+            let request = gate.authenticate(&mut stream);
+            drop(slot);
+            match request {
+                Some(request) => {
+                    let _ = stream.set_read_timeout(None);
+                    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+                    handle(request, stream);
+                }
+                None => gate.throttle.reject(stream),
+            }
+        });
+        if spawned.is_err() {
+            // No thread for it: the closure (and its slot) was dropped with the error.
+            continue;
+        }
+    }
+}
+
+/// Binds the relay on 127.0.0.1 and starts serving it. None if the listener or the token can't
+/// be created; prompts then fail closed (see `use_prompts`).
+fn start_bridge<H>(bind: impl FnOnce() -> std::io::Result<std::net::TcpListener>, handle: H) -> Option<Bridge>
+where
+    H: Fn(PromptRequest, std::net::TcpStream) + Send + Sync + 'static,
+{
+    let token = random_token()?;
+    let listener = bind().ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let gate = Gate::new(&token);
+    let serving = gate.clone();
+    let handle = std::sync::Arc::new(handle);
+    thread::Builder::new().spawn(move || serve(listener, serving, handle)).ok()?;
+    Some(Bridge { port, token, gate })
+}
+
+/// The relay for this run, started on first use. Returns its port and the secret token.
 fn bridge(app: &AppHandle) -> Option<(u16, String)> {
     let prompts = app.try_state::<Prompts>()?;
     let mut bridge = prompts.bridge.lock().ok()?;
-    if let Some(found) = bridge.clone() {
-        return Some(found);
+    if let Some(found) = bridge.as_ref().filter(|found| !found.gate.is_closed()) {
+        return Some((found.port, found.token.clone()));
     }
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
-    let token = random_token();
     let handle = app.clone();
-    let expected = token.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let handle = handle.clone();
-            let expected = expected.clone();
-            thread::spawn(move || answer_prompt(&handle, stream, &expected));
-        }
-    });
-    *bridge = Some((port, token.clone()));
-    Some((port, token))
+    let started = start_bridge(|| std::net::TcpListener::bind(("127.0.0.1", 0)), move |request, stream| answer_prompt(&handle, request, stream))?;
+    let found = (started.port, started.token.clone());
+    *bridge = Some(started);
+    Some(found)
 }
 
-fn answer_prompt(app: &AppHandle, stream: std::net::TcpStream, token: &str) {
-    use std::io::BufRead;
-    let Ok(mut writer) = stream.try_clone() else { return };
-    let mut line = String::new();
-    if std::io::BufReader::new(stream).read_line(&mut line).is_err() {
-        return;
-    }
+/// Answers one authenticated request: fills in the saved password, or asks the person.
+fn answer_prompt(app: &AppHandle, request: PromptRequest, mut writer: std::net::TcpStream) {
     let reply = |writer: &mut std::net::TcpStream, answer: Option<String>| {
         let text = serde_json::to_string(&PromptReply { answer }).unwrap_or_else(|_| "{}".into());
         let _ = writer.write_all(format!("{text}\n").as_bytes());
     };
-    let Ok(request) = serde_json::from_str::<PromptRequest>(&line) else { return reply(&mut writer, None) };
     let Some(prompts) = app.try_state::<Prompts>() else { return reply(&mut writer, None) };
-    if request.token != token {
-        return reply(&mut writer, None);
-    }
     let text = request.prompt.trim().to_owned();
     let lower = text.to_lowercase();
     // New host keys are accepted by StrictHostKeyChecking=accept-new; a *changed* key must be
@@ -241,22 +592,50 @@ fn password_for(app: &AppHandle, id: &str) -> Option<String> {
 
 /// Route `cmd`'s login prompts through the app. Returns the attempt id, to check afterwards
 /// whether the person cancelled or is still typing.
+///
+/// If the relay, the helper's path or a random attempt id isn't available, the command still
+/// runs but every prompt is refused (no port or token is passed), so key and agent logins work
+/// while a login that needs a password or code fails. It never falls back to asking elsewhere.
 fn use_prompts(app: &AppHandle, cmd: &mut Command, host: &SshHost) -> Option<String> {
-    let (port, token) = bridge(app)?;
-    let exe = std::env::current_exe().ok()?;
-    let attempt = random_token();
-    cmd.env("SSH_ASKPASS", exe)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env(PORT_ENV, port.to_string())
-        .env(TOKEN_ENV, token)
-        .env(ATTEMPT_ENV, &attempt)
-        .env(HOST_ENV, &host.id)
-        .env(LABEL_ENV, &host.name);
+    let relay = bridge(app);
+    let exe = std::env::current_exe().ok();
+    apply_prompt_env(cmd, exe, relay, random_token(), host)
+}
+
+fn apply_prompt_env(cmd: &mut Command, exe: Option<PathBuf>, relay: Option<(u16, String)>, attempt: Option<String>, host: &SshHost) -> Option<String> {
     if std::env::var_os("DISPLAY").is_none() {
         cmd.env("DISPLAY", "still:0");
     }
-    Some(attempt)
+    for name in [PORT_ENV, TOKEN_ENV, ATTEMPT_ENV, HOST_ENV, LABEL_ENV, REFUSE_ENV] {
+        cmd.env_remove(name);
+    }
+    // "force": OpenSSH asks only through SSH_ASKPASS, never on a terminal.
+    cmd.env("SSH_ASKPASS_REQUIRE", "force");
+    match (exe, relay, attempt) {
+        (Some(exe), Some((port, token)), Some(attempt)) => {
+            cmd.env("SSH_ASKPASS", exe)
+                .env(PORT_ENV, port.to_string())
+                .env(TOKEN_ENV, token)
+                .env(ATTEMPT_ENV, &attempt)
+                .env(HOST_ENV, &host.id)
+                .env(LABEL_ENV, &host.name);
+            Some(attempt)
+        }
+        (Some(exe), _, _) => {
+            // Still itself, told to refuse every prompt.
+            cmd.env("SSH_ASKPASS", exe).env(REFUSE_ENV, "1");
+            None
+        }
+        (None, _, _) => {
+            // No helper to run: point at one that can't exist, so each prompt simply fails.
+            cmd.env("SSH_ASKPASS", std::env::temp_dir().join("still-askpass-unavailable"));
+            None
+        }
+    }
 }
+
+/// Shown when a login failed while the prompt relay wasn't available.
+const NO_RELAY: &str = "Still couldn't start its sign-in prompt, so it couldn't send a password or code. Restart Still and try again.";
 
 /// True while someone is answering a prompt for this attempt (or did so in the last few minutes).
 fn prompting(app: &AppHandle, attempt: &Option<String>) -> bool {
@@ -406,6 +785,270 @@ fn control_dir(app: &AppHandle) -> Option<PathBuf> {
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     Some(dir)
+}
+
+/// The effective destination for a saved or configured host: `ssh -G` with the same options a
+/// launch uses (it applies the SSH configuration without connecting).
+pub fn effective_destination(
+    app: &AppHandle,
+    host_id: &str,
+) -> std::result::Result<crate::run_env::dest::Destination, crate::run_env::Block> {
+    use crate::run_env::Block;
+    let store = app.state::<Store>();
+    let host = find_host(&store, host_id).map_err(|_| Block::new("destination-unknown"))?;
+    let all = base_args(app, &host, true).map_err(|_| Block::new("destination-unknown"))?;
+    let args = without_control_options(&all);
+    let mut cmd = command(program(), &std::env::temp_dir());
+    cmd.arg("-G").args(&args).arg("--").arg(destination(&host));
+    let output = cmd
+        .output()
+        .map_err(|_| Block::new("destination-unknown"))?;
+    if !output.status.success() {
+        return Err(Block::new("destination-unknown"));
+    }
+    crate::run_env::dest::parse_ssh_g(&String::from_utf8_lossy(&output.stdout))
+        .ok_or(Block::new("destination-unknown"))
+}
+
+/// SSH options minus the connection-sharing ones (`-o ControlMaster=…` and friends), each removed
+/// together with its `-o`; they don't affect where a connection goes.
+fn without_control_options(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let control = |value: &str| {
+            value.starts_with("ControlMaster")
+                || value.starts_with("ControlPath")
+                || value.starts_with("ControlPersist")
+        };
+        if args[index] == "-o" && args.get(index + 1).is_some_and(|value| control(value)) {
+            index += 2;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod permit_control_tests {
+    use super::permit_control_options;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef";
+
+    #[cfg(unix)]
+    fn private(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("s{}{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    fn own() -> Vec<String> {
+        ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permit_launch_shares_only_a_destination_specific_socket() {
+        let dir = private("d4a");
+        let options = permit_control_options(Some(&dir), DIGEST);
+        assert_eq!(options[1], "ControlMaster=auto");
+        assert_eq!(options[3], format!("ControlPath={}/%C-0123456789ab", dir.display()));
+        assert_eq!(options[5], "ControlPersist=300");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_too_long_for_a_socket_opens_its_own_connection() {
+        let base = private("d4b");
+        let long = base.join("x".repeat(60));
+        std::fs::create_dir_all(&long).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(long.to_string_lossy().len() + 54 > 100);
+        assert_eq!(permit_control_options(Some(&long), DIGEST), own());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_not_private_opens_its_own_connection() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private("d4c");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(permit_control_options(Some(&dir), DIGEST), own(), "group/other access");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.with_extension("lnk");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(permit_control_options(Some(&link), DIGEST), own(), "a symbolic link");
+        assert_eq!(permit_control_options(None, DIGEST), own(), "no folder");
+        assert_eq!(permit_control_options(Some(&dir), "zz"), own(), "a malformed digest");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_connection_sharing() {
+        assert!(permit_control_options(None, DIGEST).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    #[test]
+    fn control_options_are_removed_with_their_flag() {
+        let args: Vec<String> = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPath=/x/%C",
+            "-o",
+            "ControlPersist=300",
+            "-o",
+            "ServerAliveInterval=15",
+            "-p",
+            "22",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(
+            super::without_control_options(&args),
+            vec!["-o", "ServerAliveInterval=15", "-p", "22"]
+        );
+    }
+
+    /// The prefix is built in one zeroed buffer without reallocating (a debug assertion checks the
+    /// capacity), and quotes exactly like `quote`.
+    #[test]
+    fn env_prefix_quotes_like_quote_and_fits_its_buffer() {
+        let text =
+            "A=1\nexport B = 'two words'\n# comment\nC=\"x\"\nbad-name=1\n1X=2\nD=it's\nE=''''\nF=";
+        let expected = format!(
+            "export A={} B={} C={} D={} E={} F={}; ",
+            super::quote("1"),
+            super::quote("two words"),
+            super::quote("x"),
+            super::quote("it's"),
+            super::quote("''"),
+            super::quote("")
+        );
+        assert_eq!(super::env_prefix(Some(text), false).as_str(), expected);
+        assert!(super::env_prefix(Some(text), true).starts_with("if [ -f .env ]"));
+        assert_eq!(super::env_prefix(None, false).as_str(), "");
+        // Worst cases for the buffer size: many tiny lines, and values made only of quotes.
+        for text in [
+            "A=\n".repeat(200),
+            format!("A={}", "'".repeat(500)),
+            "A=''\n".repeat(100),
+            "X=\nY='\n".repeat(50),
+            "A".repeat(10) + "=" + &"'".repeat(3),
+        ] {
+            let _ = super::env_prefix(Some(&text), true);
+        }
+        assert_eq!(super::joined(&["a", "bc", "", "d"]).as_str(), "abcd");
+    }
+}
+
+/// The pinned destination for a launch: recomputed now, and refused unless it is exactly the one
+/// the launch's ticket was resolved and redeemed for.
+fn pinned(app: &AppHandle, host_id: &str, permit_destination: &str) -> Result<Vec<String>> {
+    let destination = effective_destination(app, host_id)
+        .map_err(|block| format!("Not started: RUNENV:{}", block.code))?;
+    if destination.digest() != permit_destination {
+        return Err("Not started: RUNENV:destination-changed".into());
+    }
+    let mut options = destination.pin_options();
+    options.extend(permit_control_options(control_dir(app).as_deref(), &destination.digest()));
+    Ok(options)
+}
+
+/// D4: connection sharing for a launch that carries variables. The socket is specific to the
+/// pinned destination (`%C-<first 12 of its digest>`), so a master opened for another destination
+/// that maps to the same `%C` is never reused. When the expanded path would be too long for a Unix
+/// socket (over 100 bytes; `%C` expands to 40 characters), or the folder isn't private (mode 0700,
+/// owned by this user, not a symbolic link), the launch opens its own connection instead
+/// (`ControlMaster=no`, `ControlPath=none`). Windows has no connection sharing.
+pub(crate) fn permit_control_options(dir: Option<&std::path::Path>, destination_digest: &str) -> Vec<String> {
+    let own = || {
+        vec![
+            "-o".to_string(),
+            "ControlMaster=no".to_string(),
+            "-o".to_string(),
+            "ControlPath=none".to_string(),
+        ]
+    };
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let Some(dir) = dir else {
+        return own();
+    };
+    if !private_dir(dir) {
+        return own();
+    }
+    let short: String = destination_digest.chars().take(12).collect();
+    if short.len() != 12 || !short.chars().all(|c| c.is_ascii_hexdigit()) {
+        return own();
+    }
+    let dir_text = dir.to_string_lossy();
+    // "<dir>/" + 40 (%C) + "-" + 12
+    if dir_text.len() + 1 + 40 + 1 + 12 > 100 || dir_text.contains('%') {
+        return own();
+    }
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={dir_text}/%C-{short}"),
+        "-o".into(),
+        "ControlPersist=300".into(),
+    ]
+}
+
+#[cfg(unix)]
+fn private_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            meta.file_type().is_dir()
+                && meta.permissions().mode() & 0o777 == 0o700
+                && meta.uid() == current_uid()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn private_dir(_dir: &std::path::Path) -> bool {
+    false
+}
+
+/// This process's user id, from a file it just created (no libc call needed).
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let probe = std::env::temp_dir().join(format!("still-uid-{}", std::process::id()));
+        let uid = std::fs::File::create(&probe)
+            .and_then(|file| file.metadata())
+            .map(|meta| meta.uid())
+            .unwrap_or(u32::MAX);
+        let _ = std::fs::remove_file(&probe);
+        uid
+    })
 }
 
 fn base_args(app: &AppHandle, host: &SshHost, batch: bool) -> Result<Vec<String>> {
@@ -616,19 +1259,129 @@ struct Relay {
 }
 
 struct Worker {
-    child: std::process::Child,
+    child: Tracked,
     stdin: std::sync::Arc<Mutex<std::process::ChildStdin>>,
     replies: std::sync::mpsc::Receiver<String>,
     next: u64,
 }
 
+/// A running ssh process, also listed in `Workers::live` so quitting can stop it without waiting
+/// for whoever is using it. Only ever locked briefly (to poll, kill or reap), never across a request.
+struct Tracked {
+    id: u64,
+    child: std::sync::Arc<Mutex<std::process::Child>>,
+}
+
+impl Tracked {
+    fn try_wait(&self) -> Option<std::process::ExitStatus> {
+        self.child.lock().ok().and_then(|mut child| child.try_wait().ok().flatten())
+    }
+
+    /// Stops the process, reaps it and takes it off the list.
+    fn end(self, workers: Option<&Workers>) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(workers) = workers {
+            workers.untrack(self.id);
+        }
+    }
+}
+
+/// One connection per server (`slots`), plus every ssh process started for them, including
+/// one-off commands (`live`). `stopping` is set when the app quits, so nothing new starts.
 #[derive(Default)]
-pub struct Workers(Mutex<HashMap<String, std::sync::Arc<Mutex<Option<Worker>>>>>);
+pub struct Workers {
+    slots: Mutex<HashMap<String, std::sync::Arc<Mutex<Option<Worker>>>>>,
+    live: Mutex<HashMap<u64, std::sync::Arc<Mutex<std::process::Child>>>>,
+    next: std::sync::atomic::AtomicU64,
+    stopping: std::sync::atomic::AtomicBool,
+}
+
+impl Workers {
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lists a freshly started process. If the app started quitting meanwhile, the process is
+    /// stopped at once and None comes back.
+    fn track(&self, child: std::process::Child) -> Option<Tracked> {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let child = std::sync::Arc::new(Mutex::new(child));
+        let tracked = Tracked { id, child: child.clone() };
+        let listed = self.live.lock().map(|mut live| {
+            // Checked under the lock that stop_all drains, so no process slips past it.
+            if self.is_stopping() { false } else { live.insert(id, child); true }
+        });
+        if !matches!(listed, Ok(true)) {
+            tracked.end(None);
+            return None;
+        }
+        Some(tracked)
+    }
+
+    fn untrack(&self, id: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(&id);
+        }
+    }
+
+    /// Kills and reaps every listed ssh process. It never takes a server's slot lock, so it
+    /// returns promptly even while a request (or a login prompt) is holding one; that request
+    /// then just sees its connection close.
+    pub fn stop_all(&self) {
+        let children: Vec<_> = self.live.lock().map(|mut live| live.drain().map(|(_, child)| child).collect()).unwrap_or_default();
+        for child in children {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// For the app quitting: refuse new ssh processes, then stop the running ones.
+    pub fn shut_down(&self) {
+        if let Ok(_live) = self.live.lock() {
+            self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.stop_all();
+    }
+}
 
 fn worker_slot(app: &AppHandle, id: &str) -> Option<std::sync::Arc<Mutex<Option<Worker>>>> {
     let state = app.try_state::<Workers>()?;
-    let mut map = state.0.lock().ok()?;
+    let mut map = state.slots.lock().ok()?;
     Some(map.entry(id.to_owned()).or_default().clone())
+}
+
+/// Stops Still's SSH helpers: the per-server connections and one-off commands, the relays riding
+/// on them, and the prompt relay (cancelling any prompt on screen). With `quitting`, nothing new
+/// may start afterwards. Never waits for a busy connection or a login in progress.
+fn stop_helpers(app: &AppHandle, quitting: bool) {
+    if let Some(workers) = app.try_state::<Workers>() {
+        if quitting { workers.shut_down() } else { workers.stop_all() }
+    }
+    if let Some(relays) = app.try_state::<Relays>() {
+        if let Ok(mut map) = relays.0.lock() { map.clear(); }
+    }
+    if let Some(prompts) = app.try_state::<Prompts>() {
+        prompts.shut_down();
+    }
+}
+
+/// Called when the whole app quits (`RunEvent::Exit`).
+pub fn shut_down(app: &AppHandle) {
+    stop_helpers(app, true);
+}
+
+/// Called by the page just before an update is installed. On Windows the updater closes Still
+/// straight away to run the installer, so `RunEvent::Exit` never comes; the helpers stop here.
+/// Elsewhere Still restarts after installing, which runs the usual clean-up as well. New
+/// connections are still allowed, so if installing fails Still keeps working as before.
+#[tauri::command]
+pub fn ssh_before_update(app: AppHandle) {
+    stop_helpers(&app, false);
 }
 
 fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
@@ -642,6 +1395,10 @@ fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
 }
 
 fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worker> {
+    let workers = app.try_state::<Workers>().ok_or_else(|| "WORKER: unavailable".to_string())?;
+    if workers.is_stopping() {
+        return Err("WORKER: Still is closing".into());
+    }
     let mut cmd: Command = command(program(), &std::env::temp_dir());
     let launch = format!("{}if command -v python3 >/dev/null 2>&1; then exec python3 -u -c {}; else exec sh -c {}; fi", if tty { "stty raw -echo -opost 2>/dev/null; " } else { "" }, quote(RELAY_PY), quote(WORKER_LOOP));
     cmd.args(base_args(app, host, true)?).arg(if tty { "-tt" } else { "-T" }).arg("--").arg(destination(host)).arg(format!("sh -c {}", quote(&launch)));
@@ -653,10 +1410,11 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
     })?;
     let stdin = std::sync::Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let Some(child) = workers.track(child) else { return Err("WORKER: Still is closing".into()) };
     let sessions: std::sync::Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
     let terminal_app = app.clone();
     let open_sessions = sessions.clone();
-    let mut stderr = child.stderr.take().unwrap();
     let (sender, replies) = std::sync::mpsc::channel::<String>();
     thread::spawn(move || {
         use base64::Engine;
@@ -714,7 +1472,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
             Ok(_) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if matches!(child.try_wait(), Ok(Some(_))) || (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330) {
+                if child.try_wait().is_some() || (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330) {
                     break false;
                 }
             }
@@ -728,11 +1486,14 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
         }
         return Ok(Worker { child, stdin, replies, next: 1 });
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    child.end(Some(&workers));
     let stderr = errors.lock().map(|text| text.clone()).unwrap_or_default();
     if cancelled(app, &attempt) {
         Err("LOGIN: Login cancelled.".into())
+    } else if workers.is_stopping() {
+        Err("WORKER: Still is closing".into())
+    } else if attempt.is_none() && stderr.contains("Permission denied") {
+        Err(format!("LOGIN: {NO_RELAY}"))
     } else if stderr.trim().is_empty() {
         Err("WORKER: no reply".into())
     } else {
@@ -773,7 +1534,7 @@ fn ask_worker(worker: &mut Worker, script: &str, input: Option<&[u8]>, timeout: 
 }
 
 /// Run a short script on the server and return its standard output.
-fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
+pub(crate) fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
     if let Some(slot) = worker_slot(app, &host.id) {
         let mut guard = slot.lock().map_err(err)?;
         for attempt in 0..2 {
@@ -792,9 +1553,8 @@ fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, t
                 Ok(result) => return result,
                 Err(reason) => {
                     // The connection broke (or hung): drop it and try once more on a new one.
-                    if let Some(mut dead) = guard.take() {
-                        let _ = dead.child.kill();
-                        let _ = dead.child.wait();
+                    if let Some(dead) = guard.take() {
+                        dead.child.end(app.try_state::<Workers>().as_deref());
                     }
                     if reason == "timeout" {
                         return Err("The server took too long to answer.".into());
@@ -813,9 +1573,8 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
     }
     if let Some(slot) = worker_slot(app, id) {
         if let Ok(mut guard) = slot.lock() {
-            if let Some(mut worker) = guard.take() {
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
+            if let Some(worker) = guard.take() {
+                worker.child.end(app.try_state::<Workers>().as_deref());
             }
         }
     }
@@ -823,6 +1582,10 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
 
 /// Run a short script on the server with a one-off ssh command.
 fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
+    let workers = app.try_state::<Workers>().ok_or_else(|| "Still is closing.".to_string())?;
+    if workers.is_stopping() {
+        return Err("Still is closing.".into());
+    }
     let mut cmd: Command = command(program(), &std::env::temp_dir());
     cmd.args(base_args(app, host, true)?).arg("--").arg(destination(host)).arg(script);
     let attempt = use_prompts(app, &mut cmd, host);
@@ -838,6 +1601,7 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     }
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
+    let Some(child) = workers.track(child) else { return Err("Still is closing.".into()) };
     let out = thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
@@ -850,27 +1614,29 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     });
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(err)? {
+        if let Some(status) = child.try_wait() {
             break status;
         }
-        if Instant::now() > deadline && !prompting(app, &attempt) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("The server took too long to answer.".into());
+        if workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
+            let closing = workers.is_stopping();
+            child.end(Some(&workers));
+            return Err(if closing { "Still is closing." } else { "The server took too long to answer." }.into());
         }
         thread::sleep(Duration::from_millis(15));
     };
+    child.end(Some(&workers));
     let bytes = out.join().unwrap_or_default();
     let stderr = errors.join().unwrap_or_default();
     match status.code() {
         Some(0) => Ok(bytes),
         Some(255) if cancelled(app, &attempt) => Err("Login cancelled.".into()),
+        Some(255) if attempt.is_none() && stderr.contains("Permission denied") => Err(NO_RELAY.into()),
         Some(255) => Err(friendly(&stderr)),
         _ => Err(stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The remote command failed.").trim().to_owned()),
     }
 }
 
-fn remote_path(root: &str, path: &str) -> Result<String> {
+pub(crate) fn remote_path(root: &str, path: &str) -> Result<String> {
     if path.is_empty() {
         return Ok(root.to_owned());
     }
@@ -1022,8 +1788,8 @@ pub struct RemoteEntry {
 pub async fn ssh_list(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<Vec<RemoteEntry>> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let out = exec(&app, &host, &format!("cd -- {} && LC_ALL=C ls -1Ap", quote(&full)), None, 25)?;
+        // The folder is resolved on the server and must be inside the project (remote_fs.rs).
+        let out = crate::remote_fs::list(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &path)?;
         let mut entries: Vec<RemoteEntry> = String::from_utf8_lossy(&out)
             .lines()
             .filter(|line| !line.is_empty() && *line != "./" && *line != "../" && *line != ".git/")
@@ -1043,50 +1809,48 @@ pub async fn ssh_list(app: AppHandle, store: State<'_, Store>, id: String, root:
 #[tauri::command]
 pub async fn ssh_files(app: AppHandle, store: State<'_, Store>, id: String, root: String) -> Result<Vec<RemoteEntry>> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let script = format!(
-            "cd -- {} && find . -maxdepth 8 \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | head -n 4000",
-            quote(&root)
-        );
-        let out = exec(&app, &host, &script, None, 40)?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .filter_map(|line| line.strip_prefix("./"))
-            .map(|path| RemoteEntry { name: path.rsplit('/').next().unwrap_or(path).into(), path: path.into(), directory: false })
-            .collect())
-    })
-    .await
+    blocking(move || Ok(files_remote(&crate::remote_fs::Ssh { app: &app, host: &host }, &root)?.into_iter().map(|path| RemoteEntry { name: path.rsplit('/').next().unwrap_or(&path).into(), path, directory: false }).collect())).await
+}
+
+/// The project's files (names only; `find` doesn't follow links).
+pub(crate) fn files_remote(runner: &dyn crate::remote_fs::Runner, root: &str) -> Result<Vec<String>> {
+    let script = format!(
+        "cd -- {} && find . -maxdepth 8 \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | head -n 4000",
+        quote(root)
+    );
+    let out = runner.run(&script, None, 40)?;
+    Ok(String::from_utf8_lossy(&out).lines().filter_map(|line| line.strip_prefix("./")).map(str::to_owned).collect())
 }
 
 #[tauri::command]
 pub async fn ssh_read(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<String> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let script = format!(
-            "f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 4194304 ]; then echo 'The editor opens text files up to 4 MB.' >&2; exit 3; fi; cat -- \"$f\"",
-            quote(&full)
-        );
-        let out = exec(&app, &host, &script, None, 40)?;
-        if out.contains(&0) {
-            return Err("This file contains binary data.".into());
-        }
-        String::from_utf8(out).map_err(|_| "This file is not UTF-8 text.".into())
-    })
-    .await
+    blocking(move || read_remote(&app, &host, &root, &path)).await
+}
+
+/// Reads a remote text file inside the project, resolved on the server (remote_fs.rs).
+pub(crate) fn read_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str) -> Result<String> {
+    let (bytes, _) = crate::remote_fs::read(&crate::remote_fs::Ssh { app, host }, root, path, false, None)?;
+    text_of(bytes)
+}
+
+/// A remote file's bytes as editor text.
+pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
+    if bytes.contains(&0) {
+        return Err("This file contains binary data.".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".into())
 }
 
 #[tauri::command]
 pub async fn ssh_write(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String, contents: String) -> Result<()> {
     let host = find_host(&store, &id)?;
-    blocking(move || {
-        let full = remote_path(&root, &path)?;
-        // Upload to a temporary file first so a dropped connection never truncates the original.
-        let script = format!("f={}; t=\"$f.still-$$\"; cat > \"$t\" && cat \"$t\" > \"$f\"; s=$?; rm -f \"$t\"; exit $s", quote(&full));
-        exec(&app, &host, &script, Some(contents.into_bytes()), 60)?;
-        Ok(())
-    })
-    .await
+    blocking(move || write_remote(&app, &host, &root, &path, contents)).await
+}
+
+/// Writes a remote text file inside the project: in place, with a protected backup (remote_fs.rs).
+pub(crate) fn write_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str, contents: String) -> Result<()> {
+    crate::remote_fs::write(&crate::remote_fs::Ssh { app, host }, root, path, contents.as_bytes(), None)
 }
 
 #[tauri::command]
@@ -1104,30 +1868,21 @@ pub async fn ssh_fs(
         if path.is_empty() {
             return Err("Expected a path inside the remote folder.".into());
         }
-        let full = quote(&remote_path(&root, &path)?);
-        let exists = "echo 'Something with this name already exists.' >&2; exit 1";
-        let script = match op.as_str() {
-            "mkdir" => format!("[ -e {full} ] && {{ {exists}; }}; mkdir -p -- {full}"),
-            "touch" => format!("[ -e {full} ] && {{ {exists}; }}; : > {full}"),
-            "rename" => {
-                let to = quote(&remote_path(&root, target.as_deref().unwrap_or_default())?);
-                format!("[ -e {to} ] && {{ {exists}; }}; mv -- {full} {to}")
-            }
-            "delete" => format!("rm -rf -- {full}"),
-            _ => return Err("Unknown remote file operation.".into()),
-        };
-        exec(&app, &host, &script, None, 30)?;
-        Ok(())
+        if !matches!(op.as_str(), "mkdir" | "touch" | "rename" | "delete") {
+            return Err("Unknown remote file operation.".into());
+        }
+        // Every parent is resolved on the server and must be inside the project (remote_fs.rs).
+        crate::remote_fs::file_op(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &op, &path, target.as_deref().filter(|_| op == "rename"))
     })
     .await
 }
 
 #[derive(Serialize)]
 pub struct RemoteMatch {
-    path: String,
-    line: usize,
+    pub(crate) path: String,
+    pub(crate) line: usize,
     column: usize,
-    preview: String,
+    pub(crate) preview: String,
 }
 
 #[tauri::command]
@@ -1144,35 +1899,48 @@ pub async fn ssh_search(
 ) -> Result<serde_json::Value> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let mut flags = String::from(if regex { "-E" } else { "-F" });
-        if !case_sensitive {
-            flags.push_str(" -i");
-        }
-        if whole_word {
-            flags.push_str(" -w");
-        }
-        let script = format!(
-            "cd -- {} && grep -rnI {flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ -e {} . 2>/dev/null | head -n 2001; exit 0",
-            quote(&root),
-            quote(&query)
-        );
-        let out = exec(&app, &host, &script, None, 60)?;
-        let text = String::from_utf8_lossy(&out);
-        let mut matches = Vec::new();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("./") else { continue };
-            let mut parts = rest.splitn(3, ':');
-            let (Some(path), Some(number), Some(preview)) = (parts.next(), parts.next(), parts.next()) else { continue };
-            let Ok(number) = number.parse() else { continue };
-            let column = if case_sensitive { preview.find(&query) } else { preview.to_lowercase().find(&query.to_lowercase()) }.map(|at| preview[..at].chars().count() + 1).unwrap_or(1);
-            matches.push(RemoteMatch { path: path.into(), line: number, column, preview: preview.chars().take(240).collect() });
-        }
-        let truncated = matches.len() > 2000;
-        matches.truncate(2000);
+        let runner = crate::remote_fs::Ssh { app: &app, host: &host };
+        let (found, truncated) = search_remote(&runner, &root, &query, regex, case_sensitive, whole_word, &[])?;
+        let matches: Vec<RemoteMatch> = found.into_iter().map(|(item, _)| item).collect();
         let files = matches.iter().map(|item| item.path.as_str()).collect::<std::collections::HashSet<_>>().len();
         Ok(serde_json::json!({ "matches": matches, "files": files, "truncated": truncated }))
     })
     .await
+}
+
+/// Searches a remote folder with grep, then resolves every matching file on the server and keeps
+/// only those inside the project (each with its resolved project-relative path, so agent.rs can
+/// also drop sensitive ones). `excludes` are extra grep excludes (the agent passes the sensitive ones).
+pub(crate) fn search_remote(runner: &dyn crate::remote_fs::Runner, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<(Vec<(RemoteMatch, String)>, bool)> {
+    let out = crate::remote_fs::grep(runner, root, query, regex, case_sensitive, whole_word, excludes)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut matches = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("./") else { continue };
+        let mut parts = rest.splitn(3, ':');
+        let (Some(path), Some(number), Some(preview)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let Ok(number) = number.parse() else { continue };
+        let column = if case_sensitive { preview.find(query) } else { preview.to_lowercase().find(&query.to_lowercase()) }.map(|at| preview[..at].chars().count() + 1).unwrap_or(1);
+        matches.push(RemoteMatch { path: path.into(), line: number, column, preview: preview.chars().take(240).collect() });
+    }
+    let truncated = matches.len() > 2000;
+    matches.truncate(2000);
+    let mut paths: Vec<&str> = matches.iter().map(|item| item.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.is_empty() {
+        return Ok((Vec::new(), truncated));
+    }
+    // One round trip; any path that is outside, unresolved or not a regular file is dropped, and if
+    // the batch fails, every match is dropped.
+    let places = crate::remote_fs::resolve_many(runner, root, &paths).unwrap_or_default();
+    let mut resolved = std::collections::HashMap::new();
+    for (path, place) in paths.iter().zip(places) {
+        if let crate::remote_fs::Place::File(found) = place {
+            resolved.insert(path.to_string(), found.rel);
+        }
+    }
+    Ok((matches.into_iter().filter_map(|item| resolved.get(&item.path).cloned().map(|rel| (item, rel))).collect(), truncated))
 }
 
 #[tauri::command]
@@ -1186,13 +1954,26 @@ pub fn ssh_run(
     root: String,
     path: String,
     args: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
 ) -> Result<()> {
     let host = find_host(&store, &host_id)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
-    let prefix = env_prefix(env.as_deref(), dotenv.unwrap_or(false));
+    let target = crate::run_env::FileRef {
+        root: root.clone(),
+        host_id: Some(host_id.clone()),
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Run,
+        "ssh",
+    )?;
+    let pins = pinned(&app, &host_id, permit.target_digest())?;
     let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
     let runner = match extension.as_str() {
         "py" => "python3 -u",
@@ -1203,19 +1984,36 @@ pub fn ssh_run(
         "rb" => "ruby",
         _ => return Err("Remote run supports Python, JavaScript, shell, Java, Go, and Ruby files.".into()),
     };
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
-    ssh_args.push(format!("cd -- {} && {prefix}{runner} {}{quoted_args}", quote(&root), quote(&full)));
     let label = format!("$ ssh {} {runner} {path}{}\n", host.name, quoted_args);
     let prompts_app = app.clone();
     jobs.start(app, id, true, move |job| {
+        job.use_permit(permit, None);
         job.emit("command", label);
+        // The variables go on the remote command line (documented); the permit checks the spawn.
+        let prefix = job
+            .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+            .unwrap_or_default();
         let mut cmd = command(program(), &std::env::temp_dir());
-        cmd.args(&ssh_args);
+        let remote = joined(&[
+            "cd -- ",
+            &quote(&root),
+            " && ",
+            &prefix,
+            runner,
+            " ",
+            &quote(&full),
+            &quoted_args,
+        ]);
+        drop(prefix);
+        cmd.args(&ssh_args).arg(remote.as_str());
+        drop(remote);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let (code, _) = job.run(&mut cmd, false)?;
+        let (code, _) = job.run_last(&mut cmd, false)?;
         Ok((code, Vec::new()))
     })
 }
@@ -1285,11 +2083,11 @@ pub fn relay_terminal(app: &AppHandle, store: &Store, host_id: &str, id: &str, c
 
 /// Login prompts for an interactive ssh in a terminal go through the app too, so a saved
 /// password is filled in for you.
+/// If the relay isn't available these settings refuse every prompt (see `use_prompts`), as for
+/// every other SSH command.
 pub fn prompt_env(app: &AppHandle, host: &SshHost) -> Vec<(String, String)> {
     let mut probe = Command::new("ssh");
-    if use_prompts(app, &mut probe, host).is_none() {
-        return Vec::new();
-    }
+    use_prompts(app, &mut probe, host);
     probe.get_envs().filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))).collect()
 }
 
@@ -1313,17 +2111,29 @@ pub fn ssh_debug_start(
     stop_on_entry: bool,
     args: Option<String>,
     pause_on: Option<String>,
-    env: Option<String>,
-    dotenv: Option<bool>,
+    env_token: String,
+    legacy_proof: Option<String>,
 ) -> Result<()> {
     use base64::Engine;
-    if !path.ends_with(".py") && !path.ends_with(".java") {
-        return Err("Debugging on a server works with Python and Java files.".into());
-    }
+    let debugger = crate::run_env::launch::debugger_for(&path)
+        .ok_or("Debugging on a server works with Python and Java files.")?;
     let host = find_host(&store, &host_id)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
-    let prefix = env_prefix(env.as_deref(), dotenv.unwrap_or(false));
+    let target = crate::run_env::FileRef {
+        root: root.clone(),
+        host_id: Some(host_id.clone()),
+        path: path.clone(),
+    };
+    let permit = crate::run_env::launch::redeem_for(
+        &app,
+        &env_token,
+        legacy_proof.as_deref(),
+        &target,
+        crate::run_env::launch::Op::Debug(debugger),
+        "ssh",
+    )?;
+    let pins = pinned(&app, &host_id, permit.target_digest())?;
     if path.ends_with(".java") {
         let setup = serde_json::json!({ "breakpoints": breakpoints, "watches": watches, "stopOnEntry": stop_on_entry, "pauseOn": pause_on.unwrap_or_else(|| "uncaught".into()) });
         let (sender, commands) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -1331,22 +2141,37 @@ pub fn ssh_debug_start(
         let events = app.clone();
         let session_id = id.clone();
         return jobs.start(app, id, true, move |job| {
-            let result = java_debug(job, &events, &host, &root, &path, &args, &prefix, setup, commands, session_id.clone());
-            if let Ok(mut map) = events.state::<crate::debug::Debuggers>().0.lock() { map.remove(&session_id); }
+            job.use_permit(permit, None);
+            let result = java_debug(
+                job,
+                &events,
+                &host,
+                &root,
+                &path,
+                &args,
+                &pins,
+                setup,
+                commands,
+                session_id.clone(),
+            );
+            if let Ok(mut map) = events.state::<crate::debug::Debuggers>().0.lock() {
+                map.remove(&session_id);
+            }
             result
         });
     }
     let driver = base64::engine::general_purpose::STANDARD.encode(crate::debug::DRIVER);
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
-    ssh_args.push(format!(
-        "cd -- {root} && {prefix}STILL_DEBUG_STDIO=1 STILL_DEBUG_ROOT={root} PYTHONIOENCODING=utf-8 python3 -u -c {code} {file}{quoted_args}",
+    let remote_tail = format!(
+        "STILL_DEBUG_STDIO=1 STILL_DEBUG_ROOT={root} PYTHONIOENCODING=utf-8 python3 -u -c {code} {file}{quoted_args}",
         root = quote(&root),
         code = quote(&format!("import base64;exec(compile(base64.b64decode('{driver}'),'<still-debug>','exec'))")),
         file = quote(&full),
-    ));
+    );
     let setup = serde_json::json!({ "breakpoints": breakpoints, "watches": watches, "stopOnEntry": stop_on_entry, "pauseOn": pause_on.unwrap_or_else(|| "uncaught".into()) });
     let (sender, commands) = std::sync::mpsc::channel::<serde_json::Value>();
     app.state::<crate::debug::Debuggers>().0.lock().map_err(err)?.insert(id.clone(), sender);
@@ -1355,11 +2180,21 @@ pub fn ssh_debug_start(
     let prompts_app = app.clone();
     let session_id = id.clone();
     jobs.start(app, id, true, move |job| {
+        job.use_permit(permit, None);
         job.emit("command", label);
+        let prefix = job
+            .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+            .unwrap_or_default();
         let mut cmd = command(program(), &std::env::temp_dir());
-        cmd.args(&ssh_args);
+        let remote = joined(&["cd -- ", &quote(&root), " && ", &prefix, &remote_tail]);
+        drop(prefix);
+        cmd.args(&ssh_args).arg(remote.as_str());
+        drop(remote);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = job.spawn_child(&mut cmd, true)?;
         let slot = job.input_slot();
         if let Ok(mut input) = slot.lock() { *input = child.stdin.take(); }
         let send = |slot: &crate::process::Input, line: String| {
@@ -1418,27 +2253,84 @@ pub fn ssh_debug_start(
 
 /// Shell lines that set a run's environment on the server: the project's .env file (optional) and
 /// the run configuration's NAME=value lines.
-fn env_prefix(env: Option<&str>, dotenv: bool) -> String {
-    let mut prefix = String::new();
-    if dotenv { prefix.push_str("if [ -f .env ]; then set -a; . ./.env; set +a; fi; "); }
-    let pairs: Vec<String> = env.unwrap_or("").lines().filter_map(|line| {
+/// Joins parts into one buffer allocated at its final size (no reallocation, so no stray copy of a
+/// part that holds variables); zeroed when dropped.
+fn joined(parts: &[&str]) -> zeroize::Zeroizing<String> {
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(
+        parts.iter().map(|part| part.len()).sum(),
+    ));
+    let capacity = text.capacity();
+    for part in parts {
+        text.push_str(part);
+    }
+    debug_assert_eq!(text.capacity(), capacity, "never reallocates");
+    text
+}
+
+fn env_prefix(env: Option<&str>, dotenv: bool) -> zeroize::Zeroizing<String> {
+    const DOTENV: &str = "if [ -f .env ]; then set -a; . ./.env; set +a; fi; ";
+    let env = env.unwrap_or("");
+    // Built in one buffer sized for the worst case (every byte a quote, which becomes 4 bytes), so
+    // it never reallocates and leaves no unzeroed copy of a value behind; zeroed when dropped.
+    let capacity = DOTENV.len() + 16 + env.len() * 5;
+    let mut prefix = zeroize::Zeroizing::new(String::with_capacity(capacity));
+    if dotenv {
+        prefix.push_str(DOTENV);
+    }
+    let mut first = true;
+    for line in env.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { return None }
-        let (name, value) = line.split_once('=')?;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
         let name = name.trim().trim_start_matches("export ").trim();
-        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+        let valid = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit());
+        if !valid {
+            continue;
+        }
         let value = value.trim();
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
-        valid.then(|| format!("{name}={}", quote(value)))
-    }).collect();
-    if !pairs.is_empty() { prefix.push_str(&format!("export {}; ", pairs.join(" "))); }
+        prefix.push_str(if first { "export " } else { " " });
+        first = false;
+        // The same quoting as `quote`, written straight into the buffer.
+        prefix.push_str(name);
+        prefix.push_str("='");
+        for char in value.chars() {
+            if char == '\'' {
+                prefix.push_str(r"'\''");
+            } else {
+                prefix.push(char);
+            }
+        }
+        prefix.push('\'');
+    }
+    if !first {
+        prefix.push_str("; ");
+    }
+    debug_assert_eq!(prefix.capacity(), capacity, "never reallocates");
     prefix
 }
 
 /// Debugs a Java file on the server: compile it there with -g, then drive jdb over SSH with the
 /// same code that drives it locally.
 #[allow(clippy::too_many_arguments)]
-fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: &str, path: &str, args: &[String], prefix: &str, setup: serde_json::Value, commands: std::sync::mpsc::Receiver<serde_json::Value>, id: String) -> Result<(i32, Vec<crate::process::Diagnostic>)> {
+fn java_debug(
+    job: &crate::process::Job,
+    app: &AppHandle,
+    host: &SshHost,
+    root: &str,
+    path: &str,
+    args: &[String],
+    pins: &[String],
+    setup: serde_json::Value,
+    commands: std::sync::mpsc::Receiver<serde_json::Value>,
+    id: String,
+) -> Result<(i32, Vec<crate::process::Diagnostic>)> {
     let full = remote_path(root, path)?;
     let source = String::from_utf8_lossy(&exec(app, host, &format!("cat -- {}", quote(&full)), None, 30)?).into_owned();
     let uncommented = regex::Regex::new(r"(?s)/\*.*?\*/|//[^\r\n]*").unwrap().replace_all(&source, "").into_owned();
@@ -1453,7 +2345,8 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
     let source_path = format!("{source_root}:src:src/main/java:.");
     job.emit("command", format!("$ ssh {} javac -g -d bin {path}\n", host.name));
     let script = format!(
-        "cd -- {root} && {prefix}mkdir -p bin && javac -J-Duser.language=en -encoding UTF-8 -g -d bin -classpath bin -sourcepath {sp} {file} 2>&1; echo \"STILL-EXIT $?\"",
+        // The compile doesn't get the run variables (it doesn't need them).
+        "cd -- {root} && mkdir -p bin && javac -J-Duser.language=en -encoding UTF-8 -g -d bin -classpath bin -sourcepath {sp} {file} 2>&1; echo \"STILL-EXIT $?\"",
         root = quote(root), sp = quote(&source_path), file = quote(path),
     );
     let output = String::from_utf8_lossy(&exec(app, host, &script, None, 300)?).into_owned();
@@ -1481,17 +2374,34 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
     };
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
     job.emit("command", format!("$ ssh {} jdb {class}{quoted_args}\n", host.name));
-    let mut ssh_args = base_args(app, host, true)?;
+    let mut ssh_args = without_control_options(&base_args(app, host, true)?);
+    ssh_args.extend(pins.iter().cloned());
     ssh_args.push("--".into());
     ssh_args.push(destination(host));
-    ssh_args.push(format!(
-        "cd -- {root} && {prefix}command -v jdb >/dev/null 2>&1 || {{ echo 'jdb was not found on the server. It comes with the JDK.' >&2; exit 127; }}; exec jdb -J-Dfile.encoding=UTF-8 -J-Duser.language=en -classpath bin -sourcepath {sp} {class}{quoted_args}",
-        root = quote(root), sp = quote(&source_path), class = quote(&class),
-    ));
+    let prefix = job
+        .with_permit(|text, dotenv| env_prefix(Some(text), dotenv))
+        .unwrap_or_default();
+    let tail = format!(
+        "command -v jdb >/dev/null 2>&1 || {{ echo 'jdb was not found on the server. It comes with the JDK.' >&2; exit 127; }}; exec jdb -J-Dfile.encoding=UTF-8 -J-Duser.language=en -classpath bin -sourcepath {sp} {class}{quoted_args}",
+        sp = quote(&source_path), class = quote(&class),
+    );
+    ssh_args.push(std::mem::take(&mut *joined(&[
+        "cd -- ",
+        &quote(root),
+        " && ",
+        &prefix,
+        &tail,
+    ])));
+    drop(prefix);
     let mut cmd = command(program(), &std::env::temp_dir());
     cmd.args(&ssh_args);
+    // The last argument holds the variables: zeroed, not just cleared.
+    zeroize::Zeroize::zeroize(&mut ssh_args);
     use_prompts(app, &mut cmd, host);
-    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = job.spawn_child(&mut cmd, true)?;
     crate::jdebug::follow(job, app.clone(), id, crate::jdebug::Launch { child, class, sources, read: Box::new(read), diagnostics }, setup, commands)
 }
 
@@ -1500,10 +2410,9 @@ fn java_debug(job: &crate::process::Job, app: &AppHandle, host: &SshHost, root: 
 pub async fn ssh_read_binary(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String) -> Result<String> {
     let host = find_host(&store, &id)?;
     blocking(move || {
-        let full = remote_path(&root, &path)?;
-        let script = format!("f={}; s=$(wc -c < \"$f\") || exit 1; if [ \"$s\" -gt 67108864 ]; then echo 'Still shows files up to 64 MB.' >&2; exit 3; fi; base64 < \"$f\" | tr -d '\\n\\r'", quote(&full));
-        let out = exec(&app, &host, &script, None, 120)?;
-        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+        use base64::Engine;
+        let (bytes, _) = crate::remote_fs::read(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &path, true, None)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     })
     .await
 }
@@ -1755,4 +2664,464 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
         crate::tests::emit_report(&events, report_id, "pytest".into(), results, None);
         Ok((code, Vec::new()))
     })
+}
+
+// ---- Step 7: the prompt relay's token, gate and clean-up ------------------------------------
+
+#[cfg(test)]
+mod step7_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    const OK_REPLY: &[u8] = b"{\"answer\":\"ok\"}\n";
+
+    /// A relay whose handler answers every authenticated request with "ok".
+    fn relay() -> Bridge {
+        start_bridge(
+            || TcpListener::bind(("127.0.0.1", 0)),
+            |_request, mut stream: TcpStream| {
+                let _ = stream.write_all(OK_REPLY);
+            },
+        )
+        .expect("relay starts")
+    }
+
+    fn request(token: &str, prompt: &str) -> Vec<u8> {
+        let mut line = serde_json::to_vec(&serde_json::json!({ "token": token, "attempt": "a", "host": "h", "label": "l", "prompt": prompt })).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    /// Sends `bytes` and reads until the relay closes. Returns the reply and how long it took.
+    fn ask(port: u16, bytes: &[u8]) -> (Vec<u8>, Duration) {
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = stream.write_all(bytes);
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        (reply, started.elapsed())
+    }
+
+    #[test]
+    fn tokens_are_64_lowercase_hex_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let token = random_token().expect("system randomness");
+            assert_eq!(token.len(), 64);
+            assert!(token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{token}");
+            assert!(seen.insert(token), "duplicate token");
+        }
+    }
+
+    #[test]
+    fn token_comparison() {
+        let token = random_token().unwrap();
+        assert!(tokens_match(token.as_bytes(), token.as_bytes()));
+        let mut other = token.clone().into_bytes();
+        other[63] = if other[63] == b'0' { b'1' } else { b'0' };
+        assert!(!tokens_match(&other, token.as_bytes()));
+        assert!(!tokens_match(&token.as_bytes()[..63], token.as_bytes()));
+        assert!(!tokens_match(format!("{token}0").as_bytes(), token.as_bytes()));
+        assert!(!tokens_match(b"", token.as_bytes()));
+        assert!(!tokens_match(b"", b""), "an empty expected token never matches");
+        assert!(!tokens_match(b"x", b""));
+    }
+
+    #[test]
+    fn the_rejection_reply_matches_a_cancelled_prompt() {
+        let cancelled = format!("{}\n", serde_json::to_string(&PromptReply { answer: None }).unwrap());
+        assert_eq!(cancelled.as_bytes(), REJECT_REPLY);
+    }
+
+    #[test]
+    fn a_request_with_the_right_token_is_answered_at_once() {
+        let bridge = relay();
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, OK_REPLY);
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    #[test]
+    fn every_bad_request_gets_the_same_reply_and_a_closed_connection() {
+        let bridge = relay();
+        let wrong = random_token().unwrap();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("wrong token", request(&wrong, "Password:")),
+            ("empty token", request("", "Password:")),
+            ("short token", request(&bridge.token[..32], "Password:")),
+            ("missing token", b"{\"attempt\":\"a\",\"host\":\"h\",\"label\":\"l\",\"prompt\":\"Password:\"}\n".to_vec()),
+            ("broken JSON", b"{\"token\": \n".to_vec()),
+            ("not JSON", b"hello\n".to_vec()),
+            ("empty line", b"\n".to_vec()),
+            ("no newline before closing", request(&bridge.token, "Password:").split_last().unwrap().1.to_vec()),
+        ];
+        for (name, bytes) in cases {
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            stream.write_all(&bytes).unwrap();
+            if name == "no newline before closing" {
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_size_limit_is_enforced_while_reading() {
+        let bridge = relay();
+        // Exactly MAX_REQUEST bytes before the newline is accepted.
+        let base = request(&bridge.token, "").len() - 1;
+        let fits = request(&bridge.token, &"p".repeat(MAX_REQUEST - base));
+        assert_eq!(fits.len(), MAX_REQUEST + 1);
+        assert_eq!(ask(bridge.port, &fits).0, OK_REPLY);
+        // One more byte is refused.
+        let over = request(&bridge.token, &"p".repeat(MAX_REQUEST - base + 1));
+        assert_eq!(ask(bridge.port, &over).0, REJECT_REPLY);
+        // A line that never ends is refused as soon as it passes the limit, without waiting for a
+        // newline, the end of the stream or the read timeout.
+        let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let started = Instant::now();
+        let _ = stream.write_all(&vec![b'x'; MAX_REQUEST + 2048]);
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(started.elapsed() < READ_TIMEOUT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_after_the_read_timeout() {
+        let bridge = relay();
+        let (reply, took) = ask(bridge.port, b"");
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took >= READ_TIMEOUT && took < READ_TIMEOUT + Duration::from_secs(3), "{took:?}");
+        // A connection that sends part of a line and then stalls is also closed on time.
+        let (reply, took) = ask(bridge.port, b"{\"token\":");
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took >= READ_TIMEOUT && took < READ_TIMEOUT + Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn failed_tokens_are_throttled_with_a_growing_delay_up_to_two_seconds() {
+        let bridge = relay();
+        let wrong = request(&random_token().unwrap(), "Password:");
+        let floor = Duration::from_millis(20);
+        for expected in [250u64, 500, 1000, 2000, 2000] {
+            let (reply, took) = ask(bridge.port, &wrong);
+            assert_eq!(reply, REJECT_REPLY);
+            let expected = Duration::from_millis(expected);
+            assert!(took + floor >= expected && took < expected + Duration::from_millis(600), "expected about {expected:?}, took {took:?}");
+        }
+        assert_eq!(throttle_delay(1), Duration::from_millis(250));
+        assert_eq!(throttle_delay(100), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn a_correct_request_is_not_slowed_by_failures() {
+        let bridge = relay();
+        // Many failures in flight at once, more than there are connection slots.
+        let wrong = request(&random_token().unwrap(), "Password:");
+        let mut pending = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS + 8) {
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.write_all(&wrong).unwrap();
+            pending.push(stream);
+        }
+        thread::sleep(Duration::from_millis(200));
+        // Throttled connections hold no slot, so the correct request gets in, and isn't delayed.
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, OK_REPLY);
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        // The failures all get the rejection reply in the end.
+        for mut stream in pending {
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY);
+        }
+    }
+
+    #[test]
+    fn at_most_32_connections_are_read_at_once_and_slots_come_back() {
+        let bridge = relay();
+        // Fill every slot with a connection that sends nothing.
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), MAX_CONNECTIONS);
+        // One more is refused at once with the same reply, even with the right token.
+        let (reply, took) = ask(bridge.port, &request(&bridge.token, "Password:"));
+        assert_eq!(reply, REJECT_REPLY);
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        // The idle ones are dropped after the read timeout, which frees their slots.
+        thread::sleep(READ_TIMEOUT + Duration::from_millis(500));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(ask(bridge.port, &request(&bridge.token, "Password:")).0, OK_REPLY);
+        drop(idle);
+    }
+
+    /// A connection refused at once (no free slot) is never read, so the relay used to close it
+    /// with its request unread, or before the request arrived. The system then resets the
+    /// connection, and on Windows a reset discards the reply the other end hasn't read yet: the
+    /// refused client saw an empty answer. Now the reply is followed by a normal end of stream and
+    /// the connection is only closed once the other end is done, so no reset is sent. (On Linux
+    /// and macOS the reply survives a reset, so the reset itself is what is checked here: it shows
+    /// up as a pending error on the client's socket.)
+    #[test]
+    fn a_refused_connection_ends_normally_whenever_its_request_arrives() {
+        let bridge = relay();
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(bridge.gate.active.load(std::sync::atomic::Ordering::SeqCst), MAX_CONNECTIONS);
+        // The request sent at once, and sent only after the relay has already answered.
+        for wait in [Duration::ZERO, Duration::from_millis(200)] {
+            let started = Instant::now();
+            let mut stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            thread::sleep(wait);
+            stream.write_all(&request(&bridge.token, "Password:")).unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).expect("the reply, then a normal end of stream");
+            assert_eq!(reply, REJECT_REPLY, "waited {wait:?}");
+            assert!(started.elapsed() < wait + Duration::from_millis(500), "{:?}", started.elapsed());
+            thread::sleep(Duration::from_millis(200));
+            assert!(stream.take_error().unwrap().is_none(), "the relay reset the connection (waited {wait:?})");
+        }
+        drop(idle);
+    }
+
+    /// Rejected connections waiting to be closed are bounded: at most MAX_LINGERING of them, each
+    /// for at most LINGER, and one that keeps sending is closed once it has sent MAX_REQUEST bytes.
+    #[test]
+    fn rejected_connections_wait_to_close_within_bounds() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closer = Arc::new(Closer::default());
+        // Clients that never close their side.
+        let mut clients = Vec::new();
+        for _ in 0..(MAX_LINGERING + 20) {
+            clients.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            closer.reject_now(listener.accept().unwrap().0);
+        }
+        assert_eq!(closer.lingering(), MAX_LINGERING);
+        for client in &mut clients {
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, REJECT_REPLY);
+        }
+        thread::sleep(LINGER + Duration::from_millis(500));
+        assert_eq!(closer.lingering(), 0, "closed after LINGER even though the clients stayed open");
+        // A client that keeps sending is closed as soon as it passes MAX_REQUEST bytes.
+        let mut talker = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        closer.reject_now(listener.accept().unwrap().0);
+        assert_eq!(closer.lingering(), 1);
+        let _ = talker.write_all(&vec![b'x'; MAX_REQUEST + 2048]);
+        let started = Instant::now();
+        while closer.lingering() > 0 && started.elapsed() < LINGER {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(closer.lingering(), 0);
+        assert!(started.elapsed() < LINGER / 2, "{:?}", started.elapsed());
+        // After the relay closes, nothing more waits.
+        let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        closer.close();
+        closer.reject_now(listener.accept().unwrap().0);
+        assert_eq!(closer.lingering(), 0);
+    }
+
+    #[test]
+    fn closing_the_gate_stops_the_listener() {
+        let bridge = relay();
+        assert_eq!(ask(bridge.port, &request(&bridge.token, "Password:")).0, OK_REPLY);
+        bridge.gate.close(bridge.port);
+        assert!(bridge.gate.is_closed());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(("127.0.0.1", bridge.port)).is_ok() {
+            assert!(Instant::now() < deadline, "the old port still accepts connections");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn each_relay_has_its_own_port_and_token() {
+        let first = relay();
+        let second = relay();
+        assert_ne!(first.port, second.port);
+        assert_ne!(first.token, second.token);
+        // One relay's token is useless on the other.
+        assert_eq!(ask(second.port, &request(&first.token, "Password:")).0, REJECT_REPLY);
+    }
+
+    fn envs(cmd: &Command) -> HashMap<String, Option<String>> {
+        cmd.get_envs().map(|(key, value)| (key.to_string_lossy().into_owned(), value.map(|value| value.to_string_lossy().into_owned()))).collect()
+    }
+
+    fn host() -> SshHost {
+        SshHost { id: "saved:1".into(), name: "Test".into(), host: "example.invalid".into(), source: "saved".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_failed_bind_starts_no_relay() {
+        let started = start_bridge(|| Err(std::io::Error::other("bind refused")), |_request, _stream: TcpStream| {});
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn without_a_relay_prompts_are_refused_and_no_secret_is_passed() {
+        let exe = PathBuf::from("/opt/still/still-ide");
+        for (relay, attempt) in [(None, random_token()), (Some((1234u16, random_token().unwrap())), None), (None, None)] {
+            let mut cmd = Command::new("ssh");
+            cmd.env(TOKEN_ENV, "inherited").env(PORT_ENV, "1");
+            assert_eq!(apply_prompt_env(&mut cmd, Some(exe.clone()), relay, attempt, &host()), None);
+            let env = envs(&cmd);
+            for name in [PORT_ENV, TOKEN_ENV, ATTEMPT_ENV, HOST_ENV, LABEL_ENV] {
+                assert_eq!(env.get(name), Some(&None), "{name} must be removed");
+            }
+            assert_eq!(env.get(REFUSE_ENV), Some(&Some("1".into())));
+            assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+            assert_eq!(env.get("SSH_ASKPASS"), Some(&Some(exe.to_string_lossy().into_owned())));
+        }
+        // Without Still's own path, the helper points at one that can't exist.
+        let mut cmd = Command::new("ssh");
+        assert_eq!(apply_prompt_env(&mut cmd, None, Some((1234, random_token().unwrap())), random_token(), &host()), None);
+        let env = envs(&cmd);
+        assert_eq!(env.get(TOKEN_ENV), Some(&None));
+        assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+        let helper = env.get("SSH_ASKPASS").cloned().flatten().unwrap();
+        assert!(helper.ends_with("still-askpass-unavailable") && !std::path::Path::new(&helper).exists());
+    }
+
+    #[test]
+    fn with_a_relay_the_helper_gets_its_port_and_token() {
+        let token = random_token().unwrap();
+        let attempt = random_token().unwrap();
+        let mut cmd = Command::new("ssh");
+        cmd.env(REFUSE_ENV, "1");
+        let got = apply_prompt_env(&mut cmd, Some(PathBuf::from("/opt/still/still-ide")), Some((4321, token.clone())), Some(attempt.clone()), &host());
+        assert_eq!(got, Some(attempt.clone()));
+        let env = envs(&cmd);
+        assert_eq!(env.get(PORT_ENV), Some(&Some("4321".into())));
+        assert_eq!(env.get(TOKEN_ENV), Some(&Some(token)));
+        assert_eq!(env.get(ATTEMPT_ENV), Some(&Some(attempt)));
+        assert_eq!(env.get(HOST_ENV), Some(&Some("saved:1".into())));
+        assert_eq!(env.get(REFUSE_ENV), Some(&None));
+        assert_eq!(env.get("SSH_ASKPASS_REQUIRE"), Some(&Some("force".into())));
+    }
+
+    /// A harmless local process standing in for ssh: it just waits.
+    fn fake_child() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("fake child starts")
+    }
+
+    fn fake_worker(workers: &Workers) -> Worker {
+        let mut child = fake_child();
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let (_sender, replies) = std::sync::mpsc::channel();
+        Worker { child: workers.track(child).unwrap(), stdin, replies, next: 1 }
+    }
+
+    #[test]
+    fn stop_all_returns_promptly_while_a_request_holds_the_worker_lock() {
+        let workers = Arc::new(Workers::default());
+        let worker = fake_worker(&workers);
+        let handle = worker.child.child.clone();
+        let slot: Arc<Mutex<Option<Worker>>> = Arc::new(Mutex::new(Some(worker)));
+        workers.slots.lock().unwrap().insert("host".into(), slot.clone());
+        // A "request" (or a login prompt) holds the server's lock for a long time.
+        let (held, holding) = std::sync::mpsc::channel();
+        let busy = slot.clone();
+        let holder = thread::spawn(move || {
+            let _guard = busy.lock().unwrap();
+            held.send(()).unwrap();
+            thread::sleep(Duration::from_secs(8));
+        });
+        holding.recv().unwrap();
+        let started = Instant::now();
+        workers.stop_all();
+        assert!(started.elapsed() < Duration::from_secs(2), "stop_all waited {:?}", started.elapsed());
+        assert!(handle.lock().unwrap().try_wait().unwrap().is_some(), "the worker's process was stopped");
+        assert!(workers.live.lock().unwrap().is_empty());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn shut_down_stops_every_process_and_refuses_new_ones() {
+        let workers = Workers::default();
+        let one = fake_worker(&workers);
+        let two = workers.track(fake_child()).unwrap();
+        let (a, b) = (one.child.child.clone(), two.child.clone());
+        workers.shut_down();
+        assert!(workers.is_stopping());
+        assert!(a.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(b.lock().unwrap().try_wait().unwrap().is_some());
+        // A process started after quitting began is stopped straight away.
+        let late = fake_child();
+        let pid = late.id();
+        assert!(workers.track(late).is_none());
+        assert!(workers.live.lock().unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            let alive = Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|status| status.success()).unwrap_or(false);
+            assert!(!alive, "the late process is gone");
+        }
+        let _ = pid;
+    }
+
+    #[test]
+    fn stop_all_without_quitting_still_allows_new_connections() {
+        let workers = Workers::default();
+        let one = workers.track(fake_child()).unwrap();
+        workers.stop_all();
+        assert!(!workers.is_stopping());
+        assert!(one.try_wait().is_some());
+        let two = workers.track(fake_child()).expect("new processes are still allowed");
+        two.end(Some(&workers));
+        assert!(workers.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ending_a_process_takes_it_off_the_list() {
+        let workers = Workers::default();
+        let tracked = workers.track(fake_child()).unwrap();
+        assert_eq!(workers.live.lock().unwrap().len(), 1);
+        tracked.end(Some(&workers));
+        assert!(workers.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shutting_down_the_prompts_closes_the_relay_and_cancels_waiting_prompts() {
+        let prompts = Prompts::default();
+        let bridge = relay();
+        let (port, gate) = (bridge.port, bridge.gate.clone());
+        *prompts.bridge.lock().unwrap() = Some(bridge);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        prompts.waiting.lock().unwrap().insert(1, sender);
+        prompts.shut_down();
+        assert!(gate.is_closed());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        assert!(prompts.bridge.lock().unwrap().is_none());
+        assert!(prompts.waiting.lock().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

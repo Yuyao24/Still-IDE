@@ -1,11 +1,13 @@
 // Pull requests on GitHub for this repository: read the description, the changed files and the
-// conversation, check one out locally to try it, and reply. Uses the GitHub token from Settings → AI
-// (needed for private repositories and for commenting; public ones can be read without it).
+// conversation, check one out locally to try it, and reply. Uses the GitHub account git is signed in
+// to (Settings → Projects), read by Rust just before each request; never the GitHub Models token from
+// Settings → AI. Signing in is needed for private repositories and for commenting; public ones can be
+// read without it.
 import { useEffect, useMemo, useState } from 'react'
-import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
 import { api, desktop } from './bridge'
-import { keys } from './ai'
+import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
 
@@ -18,20 +20,43 @@ export function repoFrom(url: string): { owner: string; repo: string } | null {
   return found ? { owner: found[1], repo: found[2] } : null
 }
 
+/** The GitHub API paths this view uses (Rust allows exactly these; Step 9). */
+export const prPaths = {
+  list: (repo: { owner: string; repo: string }) => `/repos/${repo.owner}/${repo.repo}/pulls?state=open&per_page=50`,
+  files: (repo: { owner: string; repo: string }, number: number) => `/repos/${repo.owner}/${repo.repo}/pulls/${number}/files?per_page=100`,
+  comments: (repo: { owner: string; repo: string }, number: number) => `/repos/${repo.owner}/${repo.repo}/issues/${number}/comments?per_page=100`,
+  reply: (repo: { owner: string; repo: string }, number: number) => `/repos/${repo.owner}/${repo.repo}/issues/${number}/comments`,
+}
+
+/** Whether git has a GitHub account signed in (yes or no; the token never leaves Rust). */
+async function signedIn(): Promise<boolean> {
+  if (!desktop) return false
+  return invoke<boolean>('github_account_signed_in').catch(() => false)
+}
+
+/** What to say when GitHub refuses a pull-request call. */
+export function prError(status: number, raw: string, account: boolean): string {
+  // GitHub's own text, made safe to show (no credential, address or opaque id).
+  const message = safeDetail(raw)
+  if (status === 404) return account ? 'GitHub could not find this repository (check your signed-in account can see it).' : 'GitHub could not find this repository. If it is private, sign in to GitHub in Settings → Projects.'
+  if (status === 401 || status === 403) return (account ? 'GitHub refused your signed-in account: ' : 'GitHub needs you to sign in for this (Settings → Projects): ') + message
+  return 'GitHub: ' + (message || status)
+}
+
+/** A GitHub API call for pull requests. On desktop it goes through Rust, which allows only the calls this
+ *  view makes and adds the signed-in account's token itself (Step 9). */
 async function github<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  const token = await keys.get('github').catch(() => null)
-  const response = await (desktop ? appFetch : fetch)('https://api.github.com' + path, {
+  const response = await providerFetch('github-api')('https://api.github.com' + path, {
     method: init.method ?? 'GET',
-    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
     body: init.body ? JSON.stringify(init.body) : undefined,
   })
   if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    let message = text
-    try { message = JSON.parse(text).message ?? text } catch { /* plain text */ }
-    if (response.status === 404) throw new Error(token ? 'GitHub could not find this repository (check the token can read it).' : 'GitHub could not find this repository. If it is private, add a GitHub token in Settings → AI.')
-    if (response.status === 401 || response.status === 403) throw new Error((token ? 'GitHub refused the token: ' : 'GitHub needs a token for this (Settings → AI): ') + message)
-    throw new Error('GitHub: ' + (message || response.status))
+    // Read at most MAX_ERROR_BODY bytes; an oversized answer is reported as such, never cut and shown.
+    const body = await readErrorBody(response)
+    let message = 'text' in body ? body.text : 'tooLarge' in body ? 'its error response was too large to show' : ''
+    if ('text' in body) try { message = JSON.parse(body.text).message ?? body.text } catch { /* plain text */ }
+    throw new Error(prError(response.status, message, await signedIn()))
   }
   return response.json() as Promise<T>
 }
@@ -56,7 +81,7 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
       const found = repoFrom(await api.remoteUrl(rootPath))
       setRepo(found)
       if (!found) return
-      setPulls(await github<Pull[]>(`/repos/${found.owner}/${found.repo}/pulls?state=open&per_page=50`))
+      setPulls(await github<Pull[]>(prPaths.list(found)))
     } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls([]) }
   }
   useEffect(() => { void load() }, [])
@@ -64,8 +89,8 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
     if (!picked || !repo) return
     setFiles(null); setComments(null)
     let live = true
-    void github<PullFile[]>(`/repos/${repo.owner}/${repo.repo}/pulls/${picked.number}/files?per_page=100`).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify(problem) } })
-    void github<Comment[]>(`/repos/${repo.owner}/${repo.repo}/issues/${picked.number}/comments?per_page=100`).then(list => { if (live) setComments(list) }).catch(() => { if (live) setComments([]) })
+    void github<PullFile[]>(prPaths.files(repo, picked.number)).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify(problem) } })
+    void github<Comment[]>(prPaths.comments(repo, picked.number)).then(list => { if (live) setComments(list) }).catch(() => { if (live) setComments([]) })
     return () => { live = false }
   }, [picked?.number])
   const body = useMemo(() => picked?.body ? renderMarkdown(picked.body) : '', [picked?.body])
@@ -80,7 +105,7 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
     if (!picked || !repo || !reply.trim()) return
     setBusy(true)
     try {
-      const comment = await github<Comment>(`/repos/${repo.owner}/${repo.repo}/issues/${picked.number}/comments`, { method: 'POST', body: { body: reply.trim() } })
+      const comment = await github<Comment>(prPaths.reply(repo, picked.number), { method: 'POST', body: { body: reply.trim() } })
       setComments(previous => [...(previous ?? []), comment]); setReply('')
     } catch (problem) { notify(problem) } finally { setBusy(false) }
   }

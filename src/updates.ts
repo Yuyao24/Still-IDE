@@ -1,6 +1,7 @@
 // In-app updates: Still checks GitHub for a newer signed build, downloads it and restarts.
 import { check, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
+import { invoke } from '@tauri-apps/api/core'
 import { desktop } from './bridge'
 
 export type { Update }
@@ -14,10 +15,14 @@ export async function findUpdate(): Promise<Update | null> {
 /** Downloads and installs the update, reporting progress from 0 to 1, then restarts Still. */
 export async function installUpdate(update: Update, progress: (share: number) => void) {
   let total = 0, done = 0
-  await update.downloadAndInstall(event => {
+  await update.download(event => {
     if (event.event === 'Started') total = event.data.contentLength ?? 0
     if (event.event === 'Progress') { done += event.data.chunkLength; if (total) progress(Math.min(1, done / total)) }
     if (event.event === 'Finished') progress(1)
   })
+  // On Windows installing closes Still at once to run the installer, so the clean-up that runs
+  // when Still quits never happens: stop the SSH helpers first. Elsewhere the restart below does it.
+  if (navigator.userAgent.includes('Windows')) await invoke('ssh_before_update').catch(() => {})
+  await update.install()
   await relaunch()
 }

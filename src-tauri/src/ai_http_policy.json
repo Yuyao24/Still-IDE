@@ -1,0 +1,27 @@
+{
+  "comment": "Step 9: the only hosts, headers and GitHub API operations provider requests may use. Read by ai_http.rs (Rust enforces it) and by scripts/check-provider-fetch.mjs (to check the page still works with exactly these headers). Credentials are never listed here: Rust removes any credential the page sends and adds the provider's own credential itself, as Authorization: Bearer (how the Anthropic SDK and the other providers send it today). \"key\" names where that credential comes from: an entry in Still's keychain, or \"github-account\" for the GitHub account git is signed in to (pull requests only). A provider never falls back to another provider's credential.",
+  "providers": {
+    "anthropic": { "hosts": ["api.anthropic.com"], "headers": ["accept", "content-type", "anthropic-version", "anthropic-beta"], "key": "anthropic", "keyRequired": true },
+    "openai": { "hosts": ["api.openai.com"], "headers": ["accept", "content-type"], "key": "openai", "keyRequired": true },
+    "gemini": { "hosts": ["generativelanguage.googleapis.com"], "headers": ["accept", "content-type"], "key": "gemini", "keyRequired": true },
+    "deepseek": { "hosts": ["api.deepseek.com"], "headers": ["accept", "content-type"], "key": "deepseek", "keyRequired": true },
+    "kimi": { "hosts": ["api.moonshot.ai"], "headers": ["accept", "content-type"], "key": "kimi", "keyRequired": true },
+    "github-models": { "hosts": ["models.github.ai"], "headers": ["accept", "content-type", "x-github-api-version"], "key": "github", "keyRequired": true },
+    "github-api": {
+      "hosts": ["api.github.com"],
+      "headers": ["accept", "content-type", "x-github-api-version"],
+      "key": "github-account",
+      "keyRequired": false,
+      "operations": [
+        { "method": "GET", "path": ["repos", "{owner}", "{repo}", "pulls"], "query": { "state": ["open"], "per_page": "number" } },
+        { "method": "GET", "path": ["repos", "{owner}", "{repo}", "pulls", "{number}", "files"], "query": { "per_page": "number" } },
+        { "method": "GET", "path": ["repos", "{owner}", "{repo}", "issues", "{number}", "comments"], "query": { "per_page": "number" } },
+        { "method": "POST", "path": ["repos", "{owner}", "{repo}", "issues", "{number}", "comments"], "query": {} },
+        { "method": "GET", "path": ["repositories", "{number}", "pulls"], "query": { "state": ["open"], "per_page": "number" } },
+        { "method": "GET", "path": ["repositories", "{number}", "pulls", "{number}", "files"], "query": { "per_page": "number" } },
+        { "method": "GET", "path": ["repositories", "{number}", "issues", "{number}", "comments"], "query": { "per_page": "number" } },
+        { "method": "POST", "path": ["repositories", "{number}", "issues", "{number}", "comments"], "query": {} }
+      ]
+    }
+  }
+}

@@ -18,7 +18,7 @@ const SKIP: &[&str] = &[
     "bin",
     ".gradle",
 ];
-const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+pub(crate) const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 static SAVE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn err(error: impl std::fmt::Display) -> String {
@@ -65,8 +65,8 @@ pub struct WorkspaceInfo {
 #[derive(Serialize)]
 pub struct Entry {
     name: String,
-    path: String,
-    directory: bool,
+    pub(crate) path: String,
+    pub(crate) directory: bool,
 }
 
 fn list(base: &Path, folder: &Path) -> Result<Vec<Entry>> {
@@ -286,17 +286,17 @@ pub async fn delete_path(root_path: String, path: String) -> Result<()> {
 
 #[derive(Serialize)]
 pub struct Match {
-    path: String,
-    line: usize,
+    pub(crate) path: String,
+    pub(crate) line: usize,
     column: usize,
-    preview: String,
+    pub(crate) preview: String,
 }
 
 #[derive(Serialize)]
 pub struct SearchResult {
-    matches: Vec<Match>,
+    pub(crate) matches: Vec<Match>,
     files: usize,
-    truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 #[tauri::command]
@@ -309,60 +309,101 @@ pub async fn search_workspace(
 ) -> Result<SearchResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = root(&root_path)?;
-        if query.is_empty() {
-            return Ok(SearchResult { matches: Vec::new(), files: 0, truncated: false });
-        }
-        let mut pattern = if regex { query.clone() } else { regex::escape(&query) };
-        if whole_word {
-            pattern = format!(r"\b(?:{pattern})\b");
-        }
-        let matcher = RegexBuilder::new(&pattern)
-            .case_insensitive(!case_sensitive)
-            .size_limit(1 << 20)
-            .build()
-            .map_err(|_| "This regular expression is not valid.".to_string())?;
-        let mut pending = vec![base.clone()];
-        let mut matches = Vec::new();
-        let mut files = 0;
-        let mut scanned = 0;
-        while let Some(folder) = pending.pop() {
-            let Ok(entries) = list(&base, &folder) else { continue };
-            for entry in entries {
-                if entry.directory {
-                    pending.push(base.join(&entry.path));
-                    continue;
-                }
-                scanned += 1;
-                if scanned > 20000 {
-                    return Ok(SearchResult { matches, files, truncated: true });
-                }
-                let full = base.join(&entry.path);
-                if full.metadata().map(|meta| meta.len() > 1024 * 1024).unwrap_or(true) {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(&full) else { continue };
-                if text.contains('\0') {
-                    continue;
-                }
-                let mut found = false;
-                for (index, line) in text.lines().enumerate() {
-                    if let Some(hit) = matcher.find(line) {
-                        found = true;
-                        let start = line[..hit.start()].chars().count();
-                        let preview: String = line.trim_end().chars().take(240).collect();
-                        matches.push(Match { path: entry.path.clone(), line: index + 1, column: start + 1, preview });
-                        if matches.len() >= 2000 {
-                            return Ok(SearchResult { matches, files: files + 1, truncated: true });
-                        }
-                    }
-                }
-                if found {
-                    files += 1;
-                }
+        search_in(&base, &query, regex, case_sensitive, whole_word, &mut |_, full| {
+            if full.metadata().map(|meta| meta.len() > 1024 * 1024).unwrap_or(true) {
+                return None;
             }
-        }
-        Ok(SearchResult { matches, files, truncated: false })
+            fs::read_to_string(full).ok()
+        })
     })
     .await
     .map_err(err)?
+}
+
+/// The search loop shared by your Search panel and the assistant's search. `read` gets each file's
+/// project-relative path and full path, and returns its text, or None to skip it.
+pub(crate) fn search_in(
+    base: &Path,
+    query: &str,
+    regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    read: &mut dyn FnMut(&str, &Path) -> Option<String>,
+) -> Result<SearchResult> {
+    if query.is_empty() {
+        return Ok(SearchResult { matches: Vec::new(), files: 0, truncated: false });
+    }
+    let mut pattern = if regex { query.to_string() } else { regex::escape(query) };
+    if whole_word {
+        pattern = format!(r"\b(?:{pattern})\b");
+    }
+    let matcher = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|_| "This regular expression is not valid.".to_string())?;
+    let mut pending = vec![base.to_path_buf()];
+    let mut matches = Vec::new();
+    let mut files = 0;
+    let mut scanned = 0;
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = list(base, &folder) else { continue };
+        for entry in entries {
+            if entry.directory {
+                pending.push(base.join(&entry.path));
+                continue;
+            }
+            scanned += 1;
+            if scanned > 20000 {
+                return Ok(SearchResult { matches, files, truncated: true });
+            }
+            let full = base.join(&entry.path);
+            let Some(text) = read(&entry.path, &full) else { continue };
+            if text.contains('\0') {
+                continue;
+            }
+            let mut found = false;
+            for (index, line) in text.lines().enumerate() {
+                if let Some(hit) = matcher.find(line) {
+                    found = true;
+                    let start = line[..hit.start()].chars().count();
+                    let preview: String = line.trim_end().chars().take(240).collect();
+                    matches.push(Match { path: entry.path.clone(), line: index + 1, column: start + 1, preview });
+                    if matches.len() >= 2000 {
+                        return Ok(SearchResult { matches, files: files + 1, truncated: true });
+                    }
+                }
+            }
+            if found {
+                files += 1;
+            }
+        }
+    }
+    Ok(SearchResult { matches, files, truncated: false })
+}
+
+/// Windows junctions are folder links any user can make. Listing (and so search, which walks the same
+/// listing) must skip them like symlinks, or it could wander into folders outside the project.
+#[cfg(all(test, windows))]
+mod junction_tests {
+    use super::list;
+
+    #[test]
+    fn listing_skips_junctions() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        let base = std::env::temp_dir().join(format!("still-junction-{}-{nanos:x}", std::process::id()));
+        let project = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+        std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(project.join("linked")).arg(&outside).output().unwrap();
+        let project = project.canonicalize().unwrap();
+        let names: Vec<String> = list(&project, &project).map(|entries| entries.into_iter().map(|entry| entry.name).collect()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&made.stderr));
+        assert!(names.contains(&"app.py".to_string()), "the ordinary file should be listed: {names:?}");
+        assert!(!names.contains(&"linked".to_string()), "the junction must not be listed: {names:?}");
+    }
 }
