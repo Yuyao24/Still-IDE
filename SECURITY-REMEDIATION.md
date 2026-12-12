@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; latest implementation commit `235c79c`, signing-key status and feedback, after the final audit; all local. The Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs` is not committed and not in this range. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests after an uncommitted Windows fix; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `235c79c` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) and the latest implementation commit `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation); all local. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `691ca47` | |
 
 ---
 
@@ -1458,7 +1458,7 @@ server; not CI evidence)
 - The Windows update path (`ssh_before_update` before the installer) during a real update.
 
 Later, on the Step 9 branch: a Windows-only failure of the relay's connection-limit test and its fix
-(not yet committed). See "Step 7 relay fix for Windows" in Step 9.
+(commit `691ca47`). See "Step 7 relay fix for Windows" in Step 9.
 
 ---
 
@@ -2043,7 +2043,8 @@ not necessarily the current one)
 | `072e1ee` | Test only: each Windows Credential Manager test entry uses its own service name (`dev.still.editor.test.<pid>.<n>.<time>`), still through `entry_in()`; new test `another_runs_entry_for_the_same_provider_is_separate`. Production code unchanged. The last commit the final audit covers (the latest implementation commit when the audit ran; `235c79c` came later). |
 | `a0e428b` | Documentation only (this record): the history, results and audit below. No application code, tests or configuration. |
 | `47928ca` | Documentation only (this record): which commits are implementation and which documentation, the last known remote state, and Linux, Windows and CI evidence kept apart. No application code, tests or configuration. |
-| `235c79c` | Signing-key status and feedback (details below, "Signing-key setup feedback"): GitHub's upload answers told apart; GitHub's public list of the account's signing keys checked without a token; new commands `git_signing_register` and `git_signing_check`, and `git_signing_set`, limited to the main window; a private key named by `user.signingkey` is never returned as the public key; Settings shows signing as ready only when GitHub lists the key. The latest implementation commit. Made after the final audit, which does not cover it. |
+| `235c79c` | Signing-key status and feedback (details below, "Signing-key setup feedback"): GitHub's upload answers told apart; GitHub's public list of the account's signing keys checked without a token; new commands `git_signing_register` and `git_signing_check`, and `git_signing_set`, limited to the main window; a private key named by `user.signingkey` is never returned as the public key; Settings shows signing as ready only when GitHub lists the key. Made after the final audit, which does not cover it. |
+| `691ca47` | "Fix Windows SSH rejection handling and document Step 9 verification": the Step 7 relay fix in `src-tauri/src/ssh.rs` (details below, "Step 7 relay fix for Windows") with its 2 regression tests, and this record's Windows results, GitHub Models retirement and review updates. The latest implementation commit. Made after the final audit, which does not cover it. |
 
 **Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
 
@@ -2098,11 +2099,12 @@ not necessarily the current one)
   `ssh::step7_tests::at_most_32_connections_are_read_at_once_and_slots_come_back` failed every
   time, also when run alone: with all 32 slots in use (count confirmed), the 33rd connection got an
   empty reply instead of the rejection reply (`src/ssh.rs:2768` at the time). Full suite: 377
-  passed, 1 failed, 2 ignored. The results below were run with the uncommitted `ssh.rs` change
-  that ends refused connections normally instead of resetting them (not yet committed).
+  passed, 1 failed, 2 ignored. The results below were run with the `ssh.rs` change that ends
+  refused connections normally instead of resetting them, applied as a patch on top of `235c79c`
+  before it was committed; `691ca47` contains the same `ssh.rs` change, byte for byte.
 - **SSH Step 7 tests:** 22 passed (the earlier 20 plus 2 new regression tests) in each of 20
   consecutive runs (440/440).
-- **Full Rust suite (`235c79c` plus the uncommitted `ssh.rs` change):** `cargo test`: 380
+- **Full Rust suite (`235c79c` plus that `ssh.rs` change, now `691ca47`):** `cargo test`: 380
   passed, 0 failed, 2 ignored.
 - **Rust signing tests:** 11 passed.
 - **Clippy:** `cargo clippy --all-targets` completed successfully, with 16 existing warnings.
@@ -2159,7 +2161,7 @@ own (it is what made the Windows desktop run possible). The frontend never impor
 it and change only this document, so the audit's findings apply to them unchanged. `235c79c`
 (signing-key status and feedback) changes application code and came after this audit: **the audit
 does not cover it** (see "Signing-key setup feedback" and "Review of `235c79c` and the Step 7 relay
-fix" below). Nor does it cover the uncommitted Step 7 relay fix in `src-tauri/src/ssh.rs`.
+fix" below). Nor does it cover `691ca47`, which adds the Step 7 relay fix in `src-tauri/src/ssh.rs`.
 
 File and line numbers in the Low items below refer to `072e1ee`; later commits have moved some (for
 example, the `git.rs` 1046 item is at line 1068 in `235c79c`).
@@ -2232,8 +2234,9 @@ showing Copy and Open GitHub with no way to confirm whether the key was on the a
   compiled (compile only, nothing run). Before the last change in the commit (the private-key
   check): the desktop check of the signing section 10/10; `test:sensitive` 79/79, `test:agent`
   35/35, `test:run-env` 39/39, `test:provider-fetch` 100/100; production build passed. Rerun with
-  the uncommitted Step 7 relay fix in the tree: `cargo test -- signing_tests sensitive_commands`
-  17/17, `npm run test:signing` 18/18, TypeScript check passed.
+  the Step 7 relay fix in the tree (before it was committed as `691ca47`):
+  `cargo test -- signing_tests sensitive_commands` 17/17, `npm run test:signing` 18/18, TypeScript
+  check passed.
 - **Manual check (Windows, to do):** with signing on and signed in, open Settings → Projects: it should
   say "Signing is ready" if the key is on the account (the reported case), or explain what is missing.
   With a token lacking the permission, the message should name "SSH signing keys: Read and write" and
@@ -2246,8 +2249,8 @@ showing Copy and Open GitHub with no way to confirm whether the key was on the a
   such a token; its handling of that answer (`no-permission` and the message naming the
   permission) is covered only by the automated tests, against a local stand-in.
 
-**Step 7 relay fix for Windows** (`src-tauri/src/ssh.rs`; **not committed**, so not in the
-commit range above)
+**Step 7 relay fix for Windows** (`src-tauri/src/ssh.rs`; commit `691ca47`, after the final audit,
+so not covered by it)
 
 - **Failure:** on Windows, `ssh::step7_tests::at_most_32_connections_are_read_at_once_and_slots_come_back`
   failed every time (see the Windows results above): with all 32 connection slots in use, the 33rd
@@ -2276,11 +2279,13 @@ commit range above)
   256 waiting, all closed after 2 seconds even if the client stays open, a client that keeps sending
   closed after 8 KiB, nothing kept after the relay closes). With the old close put back, both fail
   on Linux ("the relay reset the connection").
-- **Linux results** (Linux container; not CI evidence): Step 7 tests 22/22, and 22/22 in each of
+- **Linux results** (Linux container; not CI evidence; run on the same change before it was
+  committed as `691ca47`): Step 7 tests 22/22, and 22/22 in each of
   20 consecutive runs (440/440); `cargo test` 416 passed, 0 failed, 2 ignored; Clippy 16 existing
   warnings; the Windows target compiled (compile only).
-- **Windows results** (run by hand and reported; not CI evidence): see the Windows results above
-  (Step 7 tests 440/440 over 20 runs; full suite 380 passed, 0 failed, 2 ignored).
+- **Windows results** (run by hand and reported; not CI evidence; run on the same change, applied
+  as a patch, before it was committed): see the Windows results above (Step 7 tests 440/440 over
+  20 runs; full suite 380 passed, 0 failed, 2 ignored). No CI or macOS run.
 
 **Review of `235c79c` and the Step 7 relay fix** (read-only, by the same assistant that wrote
 both changes, so not an independent audit)
