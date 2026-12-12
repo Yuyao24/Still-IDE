@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) and the latest implementation commit `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation); all local. The last remote state the audit saw on GitHub was `692c78a`; the current remote state may differ); Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `691ca47` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) and the latest implementation commit `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation); pushed to GitHub (the final audit had seen the branch at `692c78a`); final Windows verification run at `157db04`; not merged; Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`, and the final verification run at `157db04`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `691ca47` | |
 
 ---
 
@@ -2029,9 +2029,9 @@ evidence)
   `test:provider-fetch` 63/63. Desktop check `simstep9` 13/13 (throwaway home, system git
   settings off).
 
-**Later commits** (after `692c78a`; all on the same branch, local only. `692c78a` was the last commit
-on GitHub's copy of this branch when the final audit checked; that is the last known remote state,
-not necessarily the current one)
+**Later commits** (after `692c78a`, which was the last commit on GitHub's copy of this branch when
+the final audit checked; all on the same branch and since pushed to GitHub; the final Windows
+verification was run at `157db04`)
 
 | Commit | What changed |
 |---|---|
@@ -2045,6 +2045,7 @@ not necessarily the current one)
 | `47928ca` | Documentation only (this record): which commits are implementation and which documentation, the last known remote state, and Linux, Windows and CI evidence kept apart. No application code, tests or configuration. |
 | `235c79c` | Signing-key status and feedback (details below, "Signing-key setup feedback"): GitHub's upload answers told apart; GitHub's public list of the account's signing keys checked without a token; new commands `git_signing_register` and `git_signing_check`, and `git_signing_set`, limited to the main window; a private key named by `user.signingkey` is never returned as the public key; Settings shows signing as ready only when GitHub lists the key. Made after the final audit, which does not cover it. |
 | `691ca47` | "Fix Windows SSH rejection handling and document Step 9 verification": the Step 7 relay fix in `src-tauri/src/ssh.rs` (details below, "Step 7 relay fix for Windows") with its 2 regression tests, and this record's Windows results, GitHub Models retirement and review updates. The latest implementation commit. Made after the final audit, which does not cover it. |
+| `157db04` | "Update Step 9 documentation for committed SSH fix": documentation only (this record), naming `691ca47` as the commit with the relay fix. No application code, tests or configuration. |
 
 **Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
 
@@ -2114,6 +2115,13 @@ not necessarily the current one)
   GitHub.
 - **Pull-request comment (manual): not verified.** The comment input was enabled, but no comment
   was submitted.
+- **Final verification at `157db04` (the pushed branch tip when it was run):** `cargo test`: 380
+  passed, 0 failed, 2 ignored; `npm.cmd run test:provider-fetch`: 100/100;
+  `npm.cmd run test:signing`: 18/18; TypeScript check and Vite production build passed; SSH Step 7
+  tests 440/440 across 20 runs.
+  The checkout also holds three uncommitted changes outside Step 9 (`vite.config.ts`,
+  `src-tauri/gen/schemas/desktop-schema.json`, `src-tauri/gen/schemas/windows-schema.json`); they
+  are not part of the branch.
 
 **GitHub Models retired (external)**
 
