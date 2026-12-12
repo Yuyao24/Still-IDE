@@ -563,10 +563,17 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Requests in flight, by the id the page chose. A cancel that arrives before its request starts
 /// is remembered briefly, so that request is refused when it does start.
+///
+/// Lock order: `live`, then `early`. `register` and `cancel` hold `live` while they look at
+/// `early`, so a cancel is either noted before the start checks for it or finds the request
+/// registered; it can't fall between the two.
 #[derive(Default)]
 pub struct Requests {
     live: Mutex<HashMap<String, Arc<Live>>>,
     early: Mutex<HashMap<String, Instant>>,
+    /// Tests only: runs inside `register`, between the early-cancel check and the insert.
+    #[cfg(test)]
+    between_check_and_insert: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -580,14 +587,18 @@ impl Requests {
             return Err(Failure::BadRequest("the request id isn't valid"));
         }
         let now = Instant::now();
+        self.sweep_at(now);
+        let mut live = self.live.lock().map_err(|_| Failure::Network("internal state"))?;
         if let Ok(mut early) = self.early.lock() {
             early.retain(|_, when| now.duration_since(*when) < Duration::from_secs(300));
             if early.remove(id).is_some() {
                 return Err(Failure::Cancelled);
             }
         }
-        self.sweep_at(now);
-        let mut live = self.live.lock().map_err(|_| Failure::Network("internal state"))?;
+        #[cfg(test)]
+        if let Some(hook) = self.between_check_and_insert.lock().ok().as_ref().and_then(|hook| hook.as_ref()) {
+            hook();
+        }
         if live.contains_key(id) {
             return Err(Failure::BadRequest("that request id is already in use"));
         }
@@ -639,7 +650,9 @@ impl Requests {
         if !valid_id(id) {
             return Cancelled::InvalidId;
         }
-        if let Some(entry) = self.live.lock().ok().and_then(|mut live| live.remove(id)) {
+        // `live` stays locked until the cancel is noted (see the lock order on `Requests`).
+        let mut live = self.live.lock().ok();
+        if let Some(entry) = live.as_mut().and_then(|live| live.remove(id)) {
             entry.cancel.cancel();
             return Cancelled::Running;
         }

@@ -157,8 +157,9 @@ export function providerFetch(remote: RemoteId): typeof fetch {
         headers: [...new Headers(init.headers ?? request?.headers).entries()], body: requestBody(init.body),
       })
     } catch (error) { settled(); throw failure(error) }
-    // Aborted while the start was finishing: the answer arrived anyway, so cancel it in Rust.
-    if (signal?.aborted) { cancel(); settled(); throw abortError() }
+    // Aborted while the start was finishing: the answer arrived anyway, so cancel it in Rust. Sent
+    // even if the abort already sent a cancel, which may have reached Rust before the request did.
+    if (signal?.aborted) { open = false; void invoke('ai_fetch_cancel', { id }).catch(() => {}); settled(); throw abortError() }
     if ([101, 204, 205, 304].includes(head.status)) {
       cancel(); settled()
       return new Response(null, { status: head.status, statusText: head.statusText, headers: head.headers })

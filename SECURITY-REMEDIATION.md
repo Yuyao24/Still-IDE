@@ -30,7 +30,7 @@ updater manifest.
 | 6 | Run environment variables in the credential store | Committed on branch `security/step6-run-env`; tested locally, CI not run | `39bb686` | |
 | 7 | SSH helper token, safe exit clean-up | Committed on branch `security/step7-ssh-token`; tested locally and by hand on Windows, CI not run | `e4e8372` | |
 | 8 | Signing-key permissions (verified ACLs) | Committed on branch `security/step8-signing-key-permissions`; tested locally on Linux and by hand on Windows (passes after fix `0ed63a3`); Windows automated tests compiled only, CI not run | `62eac44`, fix `0ed63a3` | |
-| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) and the latest implementation commit `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation); pushed to GitHub (the final audit had seen the branch at `692c78a`); final Windows verification run at `157db04`; not merged; Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`, and the final verification run at `157db04`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … `691ca47` | |
+| 9 | Provider requests through Rust, with redirect and host checks | Committed on branch `security/step9-provider-requests` (implementation up to `072e1ee` covered by the final audit; documentation-only commits `a0e428b` and `47928ca` after it; then, after the final audit and not covered by it, `235c79c` (signing-key status and feedback) `691ca47` (Windows fix for the Step 7 relay test in `src-tauri/src/ssh.rs`, with documentation) and the latest implementation commit, the cancellation-race fix committed after `3fd2f50`; pushed to GitHub (the final audit had seen the branch at `692c78a`); final Windows verification run at `157db04`; not merged; Linux (local, not CI): full Rust suite, TypeScript and Node checks, desktop check; Windows (run by hand and reported by the developer, not CI): full Rust suite, Credential Manager tests, provider-fetch checks, production build, desktop launch, DeepSeek chat, streaming, Stop and invalid-key message, hanging credential helper, GitHub device-flow sign-in, signing-key registration confirmed on GitHub and a commit shown as Verified (at `235c79c`), Step 7 relay tests with the fix now in `691ca47`, and the final verification run at `157db04`; GitHub Models not testable (retired upstream on 30 July 2026); CI not run; several manual checks outstanding (see Step 9); ships as its own release | `690df20` … the cancellation-race fix after `3fd2f50` | |
 
 ---
 
@@ -2044,7 +2044,7 @@ verification was run at `157db04`)
 | `a0e428b` | Documentation only (this record): the history, results and audit below. No application code, tests or configuration. |
 | `47928ca` | Documentation only (this record): which commits are implementation and which documentation, the last known remote state, and Linux, Windows and CI evidence kept apart. No application code, tests or configuration. |
 | `235c79c` | Signing-key status and feedback (details below, "Signing-key setup feedback"): GitHub's upload answers told apart; GitHub's public list of the account's signing keys checked without a token; new commands `git_signing_register` and `git_signing_check`, and `git_signing_set`, limited to the main window; a private key named by `user.signingkey` is never returned as the public key; Settings shows signing as ready only when GitHub lists the key. Made after the final audit, which does not cover it. |
-| `691ca47` | "Fix Windows SSH rejection handling and document Step 9 verification": the Step 7 relay fix in `src-tauri/src/ssh.rs` (details below, "Step 7 relay fix for Windows") with its 2 regression tests, and this record's Windows results, GitHub Models retirement and review updates. The latest implementation commit. Made after the final audit, which does not cover it. |
+| `691ca47` | "Fix Windows SSH rejection handling and document Step 9 verification": the Step 7 relay fix in `src-tauri/src/ssh.rs` (details below, "Step 7 relay fix for Windows") with its 2 regression tests, and this record's Windows results, GitHub Models retirement and review updates. Made after the final audit, which does not cover it. |
 | `157db04` | "Update Step 9 documentation for committed SSH fix": documentation only (this record), naming `691ca47` as the commit with the relay fix. No application code, tests or configuration. |
 
 **Windows results (the developer's Windows PC, run by hand and reported; not CI evidence)**
@@ -2318,6 +2318,44 @@ No Critical, High or Medium findings. Checked:
     It already has the reply and the end of the stream by then.
   - The new reset check relies on how Linux reports a reset (a pending socket error). On macOS it
     has not run.
+
+**Cancellation race fix** (`src-tauri/src/ai_http.rs`, `src/ai.ts`; committed after `3fd2f50`;
+found in a read-only review of draft PR #1 by the same assistant, so not an independent finding)
+
+- **Race:** `Requests::register` checked the early-cancel list under one lock, released it, then
+  added the request to the live list under another; `Requests::cancel` checked the live list, then
+  the early list. A cancel landing between the two steps found the request in neither: it was
+  noted as an early cancel and the request was still sent. On the page, the abort had already set
+  `open = false`, so the follow-up cancel after the start answered sent nothing, and the response
+  stayed in Rust until the abandoned-request sweep removed it (300 s unread; the sweep runs every
+  60 s, so up to about 360 s). The request was sent only to the provider the user chose; no
+  credential was exposed.
+- **Rust fix:** one lock order, `live` then `early`. `register` and `cancel` both hold the live
+  list while they look at the early list, so a cancel is either noted before `register` checks
+  for it, or finds the request registered and cancels it. Unchanged: early-cancel notes (300 s,
+  at most 1,000), id checks, the abandoned-request sweep, timeouts and cancel results.
+- **Page fix:** when the start answers after an abort, the page always sends `ai_fetch_cancel`
+  again rather than relying on the first one (harmless if the first worked).
+- **Regression tests:** Rust `a_cancel_arriving_while_a_request_registers_is_never_lost`
+  (a test-only hook, absent from normal builds, pauses `register` inside the window for 300 ms
+  while another thread cancels; requires the request to end up cancelled and nothing left
+  registered; with the fix the result doesn't depend on timing, and catching the old behaviour
+  only needs the cancel to finish within the pause), and page check "a cancel lost before the
+  start reached Rust is sent again once the start answers" (the test stand-in keeps no
+  early-cancel list, so the first cancel is lost). With the old lock order the Rust test fails
+  (`Noted` instead of `Running`); with the old page cancel the page check fails (100/101).
+- **Linux results** (Linux container; not CI evidence): new Rust test 20/20 runs;
+  `cargo test -- ai_http` 44/44; `test:provider-fetch` 101/101; `test:agent` 35/35,
+  `test:sensitive` 79/79, `test:run-env` 39/39, `test:signing` 18/18; TypeScript check passed;
+  full `cargo test` 416 passed, 1 failed, 2 ignored (the failure is the known intermittent Step 4 test
+  `quarantine::tests::history_keeps_ordinary_files_privately_with_meta`, which this fix doesn't
+  touch and which also failed before it); Clippy 16 existing warnings, none in `ai_http.rs`; the
+  Windows target compiled (compile only).
+- **Windows results** (the developer's Windows PC, run by hand and reported; not CI evidence; the
+  same change applied as `step9-cancel-race-fix.patch`): full `cargo test` 381 passed, 0 failed,
+  2 ignored; `cargo test -- ai_http` 44 passed; `npm.cmd run test:provider-fetch` 101/101;
+  `npm.cmd run test:signing` 18/18; TypeScript check and production build passed.
+- **Not run:** CI and macOS.
 
 **Unverified** (manual checks still needed; no CI run)
 

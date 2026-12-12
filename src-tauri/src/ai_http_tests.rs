@@ -1242,6 +1242,46 @@ fn cancelling_while_streaming_is_still_immediate_under_an_overall_deadline() {
     assert!(server.wait_closed(1));
 }
 
+/// A cancel that arrives while its request is registering is never lost (review finding 1). The
+/// test hook pauses `register` between its early-cancel check and its insert, the moment the race
+/// needs, and cancels from another thread meanwhile. Before the fix that cancel found the request
+/// neither running nor noted in time: it was noted, the request was registered anyway and ran.
+/// Now the cancel waits for the registration and then cancels the running request.
+#[test]
+fn a_cancel_arriving_while_a_request_registers_is_never_lost() {
+    let requests = Arc::new(Requests::default());
+    let (sender, outcome) = std::sync::mpsc::channel::<Cancelled>();
+    let sender = Mutex::new(sender);
+    let canceller = Arc::downgrade(&requests);
+    *requests.between_check_and_insert.lock().unwrap() = Some(Box::new(move || {
+        let (canceller, sender) = (canceller.clone(), sender.lock().unwrap().clone());
+        std::thread::spawn(move || {
+            if let Some(requests) = canceller.upgrade() {
+                let _ = sender.send(requests.cancel("racing-id"));
+            }
+        });
+        // Far longer than the cancel needs when nothing makes it wait.
+        std::thread::sleep(Duration::from_millis(300));
+    }));
+    let registered = requests.register("racing-id", FAST.overall);
+    let cancelled = outcome.recv_timeout(Duration::from_secs(10)).expect("the cancel finished");
+    *requests.between_check_and_insert.lock().unwrap() = None;
+    match registered {
+        Ok(entry) => {
+            assert_eq!(cancelled, Cancelled::Running, "the cancel found the request registered");
+            assert!(entry.cancel.is_cancelled(), "the registered request was cancelled, not left running");
+        }
+        Err(Failure::Cancelled) => assert_eq!(cancelled, Cancelled::Noted),
+        Err(other) => panic!("unexpected: {other:?}"),
+    }
+    assert!(requests.get("racing-id").is_none(), "nothing is left registered");
+    // The request itself is refused before anything is sent: a start that registers now and then
+    // finds the cancel already noted fails with Cancelled and leaves nothing behind.
+    assert_eq!(requests.cancel("racing-id-2"), Cancelled::Noted);
+    assert!(matches!(requests.register("racing-id-2", FAST.overall), Err(Failure::Cancelled)));
+    assert_eq!(requests.live_count(), 0);
+}
+
 #[test]
 fn early_cancel_capacity_is_explicit() {
     let requests = Requests::default();

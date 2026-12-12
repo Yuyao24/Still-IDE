@@ -467,6 +467,28 @@ for (const [name, run, status] of [['GitHub Models list', () => ai.githubModels(
   const id = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
   check('stop: an abort while the start is finishing cancels in Rust and rejects with AbortError', error?.name === 'AbortError' && log.cancelled.includes(id), error && error.name)
 }
+{
+  // The page aborts while the start is still on its way, and that cancel reaches Rust before the
+  // request does, so it is lost (the stand-in, unlike Rust, keeps no early-cancel list). When the
+  // start answers anyway, the page must cancel again rather than rely on the first one.
+  script = () => json({ ok: true })
+  const controller = new AbortController()
+  let started = false
+  const afterStart = []
+  globalThis.__invoke = async (command, args) => {
+    if (command === 'ai_fetch_cancel' && started) afterStart.push(args.id)
+    if (command !== 'ai_fetch_start') return invoke(command, args)
+    controller.abort()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const answer = await invoke(command, args)
+    started = true
+    return answer
+  }
+  const error = await ai.providerFetch('openai')('https://api.openai.com/v1/models', { signal: controller.signal }).then(() => null, e => e)
+  globalThis.__invoke = invoke
+  const id = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
+  check('stop: a cancel lost before the start reached Rust is sent again once the start answers', error?.name === 'AbortError' && afterStart.includes(id), error && error.name)
+}
 
 // ---- What the page holds ------------------------------------------------------------------------
 
