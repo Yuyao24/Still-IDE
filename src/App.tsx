@@ -16,6 +16,8 @@ import { Icon, IconButton } from './ui'
 
 // Settings load the first time they're opened.
 const SettingsView = lazy(() => import('./SettingsView'))
+// The first-run introduction (and its replay from Home while Still is in preview).
+const Intro = lazy(() => import('./Intro'))
 
 type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions }
 
@@ -31,6 +33,7 @@ export default function App() {
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const [toast, setToast] = useState('')
+  const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
   const [pending, setPending] = useState<Update | null>(null)
   const [installing, setInstalling] = useState<number | null>(null)
   // Look for a newer build a few seconds after starting, and then every six hours.
@@ -96,6 +99,8 @@ export default function App() {
   useEffect(() => {
     void loadSettings().then(async loaded => {
       setSettings(loaded); saveSettings(loaded)
+      // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
+      if (!loaded.introSeen) setIntro('first')
       // Started with a folder or file (still ., Open with Still): open that.
       const target = await launcher.target()
       if (target) {
@@ -242,7 +247,7 @@ export default function App() {
   return <SettingsContext.Provider value={context}>
     {view.kind === 'home'
       ? <Home onOpen={(workspace, options) => setView({ kind: 'workspace', workspace, options })} onOpenRemote={openRemote}
-          onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} />
+          onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} onIntro={() => setIntro('preview')} />
       : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
           onHome={() => setView({ kind: 'home' })} onSwitch={workspace => setView({ kind: 'workspace', workspace })}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
@@ -266,6 +271,7 @@ export default function App() {
       <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
     </div>)}
     {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
+    {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => { setIntro(null); if (!settings.introSeen) update({ introSeen: true }) }} /></Suspense>}
     {settingsSection && <Suspense fallback={null}><SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} /></Suspense>}
     {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
       onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}

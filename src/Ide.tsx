@@ -51,6 +51,7 @@ import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as Langu
 import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
+import { TasksSheet, type Task } from './Tasks'
 import { bump, clock, journal, lineChanges, remember } from './activity'
 import { Overview, type OverviewCard, type OverviewSpace } from './Overview'
 import type { TerminalSession } from './Terminal'
@@ -321,6 +322,14 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [filePreview, setFilePreview] = useState<{ path: string; text: string } | null>(null)
   const [gitPreview, setGitPreview] = useState<{ path: string; diff: Diff; staged: boolean } | null>(null)
   const [journalOpen, setJournalOpen] = useState(false)
+  const [tasksOpen, setTasksOpen] = useState<boolean | 'linked'>(false)
+  /** The caret's line in the open file, for linking a task to it. */
+  const taskHere = (): Task['link'] | null => active && !active.diff && !remote ? { root: workspace.root, path: active.path, line: cursor.line } : null
+  const openTaskLink = (task: Task) => {
+    if (!task.link) return
+    if (task.link.root === workspace.root) { setTasksOpen(false); jumpTo({ path: task.link.path, line: task.link.line }) }
+    else notify('That task is about ' + task.link.path + ' in another project (' + task.link.root + '). Open it from Home.')
+  }
   const [edits, setEdits] = useState<Record<string, Edit[]>>({})
   const [spaces, setSpaces] = useState<OverviewSpace[]>([])
   const [lastRun, setLastRun] = useState<{ path: string; code: number | null; time: number } | null>(null)
@@ -2614,6 +2623,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     ...(active ? [{ id: 'split', label: 'Split editor right', shortcut: mod + '+\\', icon: Columns2, action: () => splitRight() }, { id: 'split-down', label: 'Split editor down', icon: Rows2, action: () => splitRight(active, 'bottom') }] : []),
     ...(panes.length > 1 ? [{ id: 'close-pane', label: 'Close this pane', icon: X, action: () => closePane(focusedRef.current) }] : []),
     { id: 'journal', label: 'Open journal', icon: BookOpen, action: () => setJournalOpen(true) },
+    { id: 'tasks', label: 'Open tasks', icon: BookOpen, action: () => setTasksOpen(true) },
+    ...(taskHere() ? [{ id: 'task-here', label: 'Add a task for this line…', icon: BookOpen, action: () => setTasksOpen('linked') }] : []),
     { id: 'chat', label: chatOpen ? 'Hide chat' : 'Chat with the assistant', shortcut: mod + '+Shift+A', icon: BookOpen, action: toggleChat },
     ...layouts.filter(item => item.islands).map(item => ({ id: 'layout-' + item.id, label: 'Layout: ' + item.label, icon: LayoutGrid, action: () => applyLayout(item.id) })),
     { id: 'new', label: 'New file', icon: FilePlus2, action: () => newFile() },
@@ -3306,6 +3317,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         if (andRun && active?.path === path) void run(false, { args })
       }} />}
     {menu && <Menu {...menu} onClose={() => setMenu(null)} />}
+    {tasksOpen && <TasksSheet onClose={() => setTasksOpen(false)} here={taskHere} onOpen={openTaskLink} linked={tasksOpen === 'linked'} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}
       onOpen={entry => { if (entry.root === workspace.root && entry.path) { setJournalOpen(false); void openFile(entry.path) } }} />}
     {shot && <CodeShot capture={shot} onClose={() => { setShot(null); editor.current?.focus() }} notify={notify} />}

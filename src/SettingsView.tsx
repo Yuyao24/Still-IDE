@@ -9,6 +9,7 @@ import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
@@ -756,22 +757,11 @@ function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
   const { settings, update } = useSettings()
   const windows = navigator.userAgent.includes('Windows')
   async function exportSettings() {
-    const path = await save({ title: 'Export settings', defaultPath: 'still-settings.json', filters: [{ name: 'Still settings', extensions: ['json'] }] })
-    if (!path) return
-    await launcher.writeText(path, JSON.stringify({ still: 'settings', version: 1, settings }, null, 2))
-    notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
+    if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
-    const path = await open({ title: 'Import settings', multiple: false, directory: false, filters: [{ name: 'Still settings', extensions: ['json'] }] })
-    if (typeof path !== 'string') return
-    const parsed = JSON.parse(await launcher.readText(path)) as { still?: string; settings?: Record<string, unknown> }
-    const incoming = parsed?.still === 'settings' && parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : null
-    if (!incoming) throw new Error("That file isn't a Still settings export.")
-    // Only known settings with the same kind of value; anything else in the file is ignored.
-    const known = settings as unknown as Record<string, unknown>
-    const change = Object.fromEntries(Object.entries(incoming).filter(([key, value]) => key in known && typeof value === typeof known[key] && Array.isArray(value) === Array.isArray(known[key])))
-    update(change as Partial<typeof settings>)
-    notify('Imported ' + Object.keys(change).length + ' settings.')
+    const count = await importSettingsFile(settings, update)
+    if (count !== null) notify('Imported ' + count + ' settings.')
   }
   return <section className="settings-group">
     <h3>Command line and backups</h3>
@@ -1053,7 +1043,7 @@ function GitSettings() {
 /** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
 const builtInGithubClientId = ''
 
-function GithubAccount() {
+export function GithubAccount() {
   const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
