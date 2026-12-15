@@ -3,7 +3,7 @@
 // to (Settings → Projects), read by Rust just before each request; never the GitHub Models token from
 // Settings → AI. Signing in is needed for private repositories and for commenting; public ones can be
 // read without it.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { api, desktop } from './bridge'
@@ -72,7 +72,10 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
   const [picked, setPicked] = useState<Pull | null>(null)
   const [files, setFiles] = useState<PullFile[] | null>(null)
   const [comments, setComments] = useState<Comment[] | null>(null)
-  const [reply, setReply] = useState('')
+  // Each pull request keeps its own unsent comment; switching to another one never carries it over.
+  const [drafts, setDrafts] = useState<Record<number, string>>({})
+  const reply = picked ? drafts[picked.number] ?? '' : ''
+  const setReply = (text: string, number = picked?.number) => { if (number !== undefined) setDrafts(previous => ({ ...previous, [number]: text })) }
   const [busy, setBusy] = useState(false)
 
   async function load() {
@@ -85,6 +88,8 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
     } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls([]) }
   }
   useEffect(() => { void load() }, [])
+  const shown = useRef<number | null>(null)
+  shown.current = picked?.number ?? null
   useEffect(() => {
     if (!picked || !repo) return
     setFiles(null); setComments(null)
@@ -103,10 +108,13 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
   }
   async function send() {
     if (!picked || !repo || !reply.trim()) return
+    const number = picked.number
     setBusy(true)
     try {
-      const comment = await github<Comment>(prPaths.reply(repo, picked.number), { method: 'POST', body: { body: reply.trim() } })
-      setComments(previous => [...(previous ?? []), comment]); setReply('')
+      const comment = await github<Comment>(prPaths.reply(repo, number), { method: 'POST', body: { body: reply.trim() } })
+      // Only add it to the list on screen if that's still this pull request's conversation.
+      if (shown.current === number) setComments(previous => [...(previous ?? []), comment])
+      setReply('', number)
     } catch (problem) { notify(problem) } finally { setBusy(false) }
   }
 

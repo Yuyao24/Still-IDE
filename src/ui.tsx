@@ -155,7 +155,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
 export interface MenuState { x: number; y: number; items: MenuEntry[] }
 
 /** Centered modal sheet with a header and close button. */
-export function Modal({ title, onClose, children, wide, className = '' }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string }) {
+export function Modal({ title, onClose, children, wide, className = '', centered }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean }) {
   const ref = useRef<HTMLElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop)
@@ -166,7 +166,7 @@ export function Modal({ title, onClose, children, wide, className = '' }: { titl
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
-  return <div ref={backdrop} className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className={'modal-backdrop' + (centered ? ' is-centered' : '')} onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section ref={ref} className={'sheet ' + (wide ? 'sheet-wide ' : '') + className} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></header>

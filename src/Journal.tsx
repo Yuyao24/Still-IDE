@@ -30,7 +30,7 @@ export function JournalSheet({ root, onClose, onOpen }: { root?: string; onClose
     if (days.at(-1)?.label === label) days.at(-1)!.items.push(entry)
     else days.push({ label, items: [entry] })
   }
-  return <Modal title="Journal" onClose={onClose} wide>
+  return <Modal title="Journal" onClose={onClose} wide centered>
     <div className="sheet-body journal-sheet">
       {root && <nav className="under-tabs small" aria-label="Journal scope">
         <button className={mine ? 'is-active' : ''} onClick={() => setMine(true)}>This project</button>

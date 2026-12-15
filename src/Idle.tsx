@@ -36,6 +36,13 @@ function excerpt(source: IdleSource, seed: number) {
   return { lines: chunk.map(line => line.slice(Number.isFinite(indent) ? indent : 0).slice(0, 72)), from: start + 1 }
 }
 
+/** The lines that carry the code: trailing lines that are only closing brackets are left out. */
+function main(lines: string[]) {
+  let end = lines.length
+  while (end > 1 && /^\s*[)\]}>]+[;,)]*\s*$/.test(lines[end - 1])) end--
+  return lines.slice(0, end)
+}
+
 function ago(time?: number) {
   if (!time) return ''
   const minutes = Math.round((Date.now() - time) / 60000)
@@ -100,8 +107,10 @@ export function Idle({ sources, onWake, sessionStats, leaving }: { sources: Idle
     <div className="idle-veil" aria-hidden="true" />
     <span className="idle-hint">Press any key to resume</span>
     {source && shown && <div className="idle-center"><section key={turn} className="idle-excerpt">
-      <span>{source.project} · {source.path} · lines {shown.from}–{shown.from + shown.lines.length - 1}{source.edited ? ' · ' + ago(source.edited) : ''}</span>
-      <pre>{shown.lines.join('\n')}</pre>
+      <span className="idle-meta">{source.project} · {source.path} · lines {shown.from}–{shown.from + shown.lines.length - 1}{source.edited ? ' · ' + ago(source.edited) : ''}</span>
+      <pre>{main(shown.lines).join('\n')}</pre>
+      {/* Closing brackets on their own lines hang below without pulling the code off centre. */}
+      {shown.lines.length > main(shown.lines).length && <pre className="idle-tail">{shown.lines.slice(main(shown.lines).length).join('\n')}</pre>}
     </section></div>}
     <footer className="idle-foot">
       <div>

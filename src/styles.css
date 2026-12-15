@@ -452,18 +452,24 @@ button.status-item:hover { color: var(--ink); }
 /* ---- Idle screen -------------------------------------------------------------- */
 .idle { position: fixed; inset: 0; z-index: 40; overflow: hidden; background: var(--editor); cursor: none; animation: fade 500ms var(--ease); }
 .idle-drift { position: absolute; inset: 0; overflow: hidden; }
-.idle-drift pre { position: absolute; top: 0; margin: 0; font-family: var(--font-mono); line-height: 1.7; white-space: pre; max-width: 34ch; overflow: hidden; text-overflow: ellipsis; animation: idle-rise linear infinite; will-change: transform; }
-@keyframes idle-rise { from { transform: translateY(105vh); } to { transform: translateY(-110%); } }
+.idle-drift pre { position: absolute; top: 0; margin: 0; padding: 0; border: 0; background: none; font-family: var(--font-mono); line-height: 1.7; white-space: pre; max-width: 34ch; overflow: hidden; text-overflow: ellipsis; animation: idle-rise linear infinite; backface-visibility: hidden; }
+@keyframes idle-rise { from { transform: translate3d(0, 105vh, 0); } to { transform: translate3d(0, -110%, 0); } }
 @keyframes drift { to { transform: translateY(-50%); } }
 /* Snippets passing behind the main one fade rather than vanish (a mask on the snippets, so the
    page itself stays one flat colour with no banding); top and bottom soften into the page. */
-.idle-drift { -webkit-mask-image: radial-gradient(ellipse 40% 32% at 50% 42%, rgba(0, 0, 0, .25) 35%, #000 100%); mask-image: radial-gradient(ellipse 40% 32% at 50% 42%, rgba(0, 0, 0, .25) 35%, #000 100%); }
-.idle-veil { position: absolute; inset: 0; background: linear-gradient(to bottom, var(--editor) 0%, transparent 16%, transparent 58%, var(--editor) 84%); }
+.idle-drift { contain: strict; }
+/* The drifting code fades at the top and bottom and behind the excerpt. Done with an overlay in the
+   background colour rather than a mask: masks over moving layers left dark seams on some GPUs. */
+.idle-veil { position: absolute; inset: 0; background:
+  radial-gradient(ellipse 40% 32% at 50% 50%, color-mix(in srgb, var(--editor) 75%, transparent) 35%, color-mix(in srgb, var(--editor) 0%, transparent) 100%),
+  linear-gradient(to bottom, var(--editor) 0%, color-mix(in srgb, var(--editor) 0%, transparent) 16%, color-mix(in srgb, var(--editor) 0%, transparent) 58%, var(--editor) 84%); }
 .idle-hint { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); color: var(--muted); font-size: 12px; }
-.idle-center { position: absolute; inset: 60px 0 220px; display: grid; place-items: center; pointer-events: none; }
-.idle-excerpt { width: max-content; max-width: min(780px, 86vw); padding: 0; background: none; animation: excerpt 12s var(--ease) both; }
-.idle-excerpt span { display: block; margin-bottom: 14px; color: var(--muted); font-size: 12px; }
-.idle-excerpt pre { margin: 0; font: 17px/1.85 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.idle-center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
+/* Only the code itself is centred: the file label sits above it and closing brackets hang below. */
+.idle-excerpt { position: relative; width: max-content; max-width: min(780px, 86vw); padding: 0; background: none; animation: excerpt 12s var(--ease) both; }
+.idle-excerpt .idle-meta { position: absolute; bottom: 100%; left: 0; display: block; margin-bottom: 14px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.idle-excerpt pre { margin: 0; padding: 0; border: 0; background: none; font: 17px/1.85 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.idle-excerpt .idle-tail { position: absolute; top: 100%; left: 0; }
 @keyframes excerpt { 0% { opacity: 0; transform: translateY(8px); } 8%, 90% { opacity: 1; transform: none; } 100% { opacity: 0; } }
 .idle-foot { position: absolute; left: 64px; right: 64px; bottom: 48px; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding-top: 22px; }
 .idle-foot > div:first-child { display: flex; flex-direction: column; gap: 6px; }
@@ -544,6 +550,7 @@ select.field { padding-block: 5px; }
 .menu-arrow { width: 5px; height: 5px; margin-right: 2px; border-top: 1px solid var(--muted); border-right: 1px solid var(--muted); transform: rotate(45deg); }
 .menu-separator { height: 1px; background: var(--line); margin: 5px 0; }
 
+.modal-backdrop.is-centered { align-items: center; padding: 24px 0; }
 .modal-backdrop { position: fixed; inset: 0; display: grid; justify-items: center; align-items: start; padding-top: min(14vh, 120px); background: color-mix(in srgb, var(--editor) 72%, transparent); z-index: 45; animation: fade var(--fast) var(--ease); }
 .palette { width: min(570px, calc(100% - 30px)); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 16px 40px var(--shadow); overflow: hidden; animation: rise var(--base) var(--ease); }
 .palette-input { height: 49px; display: flex; gap: 10px; align-items: center; padding: 0 13px; border-bottom: 1px solid var(--line); color: var(--muted); }
