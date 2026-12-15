@@ -1,36 +1,39 @@
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  Check, Code2, Copy, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
-import { type AppPaths, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
+  Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
+import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
-import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
+import { Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 
-export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'projects' | 'remote' | 'shortcuts' | 'about'
+export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
 /** A failed key save or removal, said as such (never as saved). */
 const keyError = (error: unknown) => error instanceof Error ? error.message : String(error)
 const notSaved = (error: unknown) => 'Not saved: ' + keyError(error) + ' Paste the key again to retry.'
 const notRemoved = (error: unknown) => 'Not removed: ' + keyError(error)
 
-const sections: { id: SettingsSection; label: string; icon: typeof Palette }[] = [
-  { id: 'appearance', label: 'Appearance', icon: Palette },
-  { id: 'editor', label: 'Editor', icon: Code2 },
-  { id: 'formatting', label: 'Formatting', icon: AlignLeft },
-  { id: 'ai', label: 'AI', icon: Sparkles },
-  { id: 'terminal', label: 'Terminal', icon: SquareTerminal },
-  { id: 'projects', label: 'Projects', icon: FolderOpen },
-  { id: 'remote', label: 'Servers', icon: Server },
-  { id: 'shortcuts', label: 'Shortcuts', icon: Keyboard },
-  { id: 'about', label: 'About & uninstall', icon: Info },
+/** The sections, in groups (the group name heads them in the side list). */
+const sections: { id: SettingsSection; label: string; icon: typeof Palette; group: string }[] = [
+  { id: 'appearance', label: 'Appearance', icon: Palette, group: 'Look and feel' },
+  { id: 'editor', label: 'Editor', icon: Code2, group: 'Look and feel' },
+  { id: 'formatting', label: 'Formatting', icon: AlignLeft, group: 'Look and feel' },
+  { id: 'shortcuts', label: 'Shortcuts', icon: Keyboard, group: 'Look and feel' },
+  { id: 'git', label: 'Git and GitHub', icon: GitBranch, group: 'Tools' },
+  { id: 'ai', label: 'AI', icon: Sparkles, group: 'Tools' },
+  { id: 'terminal', label: 'Terminal', icon: SquareTerminal, group: 'Tools' },
+  { id: 'projects', label: 'Projects', icon: FolderOpen, group: 'Workspace' },
+  { id: 'remote', label: 'Servers', icon: Server, group: 'Workspace' },
+  { id: 'about', label: 'About & uninstall', icon: Info, group: 'Still' },
 ]
 
 export default function SettingsView({ section, onSection, onClose, notify }: {
@@ -48,6 +51,17 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
   const term = query.trim().toLowerCase()
+  // Links to each group on the page, so a long page (Editor, Appearance) is quick to get around.
+  const [jumps, setJumps] = useState<string[]>([])
+  useLayoutEffect(() => {
+    const root = body.current
+    if (!root) return
+    const read = () => setJumps([...root.querySelectorAll<HTMLElement>('.settings-group')].map(group => group.querySelector('h3')?.textContent?.trim() || ''))
+    read()
+    const watcher = new MutationObserver(read)
+    watcher.observe(root, { childList: true, subtree: true })
+    return () => watcher.disconnect()
+  }, [section])
   // Searching shows every section and hides what doesn't match: whole groups when their title
   // matches, otherwise just the matching rows inside them.
   useLayoutEffect(() => {
@@ -88,11 +102,20 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
           <input ref={searchInput} value={query} onChange={event => setQuery(event.target.value)} placeholder="Search settings" aria-label="Search settings" spellCheck={false} />
           {query && <button type="button" aria-label="Clear search" onClick={() => { setQuery(''); searchInput.current?.focus() }}><Icon glyph={X} size={12} /></button>}
         </label>
-        {sections.map(item => <button key={item.id} className={!term && section === item.id ? 'is-active' : ''} aria-current={!term && section === item.id ? 'page' : undefined}
-          onClick={() => { setQuery(''); onSection(item.id) }}><Icon glyph={item.icon} size={14} />{item.label}</button>)}
+        {sections.map((item, index) => <div key={item.id} className="contents">
+          {sections[index - 1]?.group !== item.group && <p className="settings-nav-group">{item.group}</p>}
+          <button className={!term && section === item.id ? 'is-active' : ''} aria-current={!term && section === item.id ? 'page' : undefined}
+            onClick={() => { setQuery(''); onSection(item.id) }}><Icon glyph={item.icon} size={14} />{item.label}</button>
+        </div>)}
       </nav>
       <div className="settings-body">
         <header className="settings-head"><h2>{term ? (matches === 0 ? 'No matching settings' : 'Results for “' + query.trim() + '”') : sections.find(item => item.id === section)?.label}</h2><IconButton glyph={X} label="Close settings" onClick={onClose} /></header>
+        {!term && jumps.length > 2 && <nav className="settings-jumps" aria-label="On this page">
+          {jumps.map((label, index) => <button key={label + index} type="button" onClick={() => {
+            const heading = body.current?.querySelectorAll<HTMLElement>('.settings-group')[index]
+            heading?.scrollIntoView({ block: 'start', behavior: document.documentElement.classList.contains('reduce-motion') ? 'auto' : 'smooth' })
+          }}>{label}</button>)}
+        </nav>}
         <div className="settings-scroll" ref={body}>
           {shown.map(item => <div key={item.id} className="settings-section" data-label={item.label}>
             {term && <p className="settings-section-label">{item.label}</p>}
@@ -101,7 +124,8 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
             {item.id === 'formatting' && <FormattingSettings />}
             {item.id === 'ai' && <AiSettingsView />}
             {item.id === 'terminal' && <TerminalSettings />}
-            {item.id === 'projects' && <><ProjectSettings notify={notify} /><GithubAccount /><LaunchSettings notify={notify} /></>}
+            {item.id === 'git' && <GitSettings />}
+            {item.id === 'projects' && <><ProjectSettings notify={notify} /><LaunchSettings notify={notify} /></>}
             {item.id === 'remote' && <ServerSettings notify={notify} />}
             {item.id === 'shortcuts' && <><KeySettings /><Shortcuts /></>}
             {item.id === 'about' && <About notify={notify} />}
@@ -324,6 +348,16 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
     </section>
 
     <section className="settings-group">
+      <h3>Layout</h3>
+      <div className="setting-row"><span className="setting-text"><span>Density</span><small>How much space the tabs, lists, bars and panels take.</small></span>
+        <Segmented label="Density" value={settings.density} onChange={value => update({ density: value })}
+          options={[{ value: 'compact', label: 'Compact' }, { value: 'comfortable', label: 'Comfortable' }, { value: 'roomy', label: 'Roomy' }]} /></div>
+      <div className="setting-row"><span className="setting-text"><span>Code with the sidebar hidden</span><small>Keep it at the left edge, or move it to the middle of the window.</small></span>
+        <Segmented label="Code with the sidebar hidden" value={settings.centerCode ? 'center' : 'left'} onChange={value => update({ centerCode: value === 'center' })}
+          options={[{ value: 'left', label: 'Left' }, { value: 'center', label: 'Centred' }]} /></div>
+    </section>
+
+    <section className="settings-group">
       <h3>Window</h3>
       <Toggle label="Hide the top bar until the pointer reaches it" description="Gives the editor the whole window. Move the pointer to the top edge to show the bar." checked={settings.autoHideTopBar} onChange={value => update({ autoHideTopBar: value })} />
     </section>
@@ -399,6 +433,12 @@ function EditorSettings() {
       <Toggle label="End files with a newline when saving" checked={settings.finalNewline} onChange={value => update({ finalNewline: value })} />
     </section>
     <section className="settings-group">
+      <h3>Keys</h3>
+      <div className="setting-row"><span className="setting-text"><span>Editor key bindings</span><small>Vim: modes, motions and : commands (the mode shows under the editor). Emacs: Ctrl+F/B/N/P, Ctrl+A/E, kill and yank. Still's own shortcuts keep working where they don't clash.</small></span>
+        <Segmented label="Editor key bindings" value={settings.editorKeymap} onChange={value => update({ editorKeymap: value })}
+          options={[{ value: 'default', label: 'Standard' }, { value: 'vim', label: 'Vim' }, { value: 'emacs', label: 'Emacs' }]} /></div>
+    </section>
+    <section className="settings-group">
       <h3>Display</h3>
       <Toggle label="Line numbers" checked={settings.lineNumbers} onChange={value => update({ lineNumbers: value })} />
       <Toggle label="Highlight the current line" checked={settings.highlightLine} onChange={value => update({ highlightLine: value })} />
@@ -420,12 +460,15 @@ function EditorSettings() {
       <Toggle label="Keep the current line centred in focus mode" description="As you type or move with the keys, the line stays in the middle of the screen. Scroll freely with the mouse; the next arrow key brings the line back." checked={settings.focusCenter} onChange={value => update({ focusCenter: value })} />
     </section>
     <section className="settings-group">
-      <h3>Checks and changes</h3>
+      <h3>Checks</h3>
       <Toggle label="Show errors while typing" description="Underlines syntax errors as you type. Python files are also checked for undefined names (and, with pyflakes installed, unused imports and more)." checked={settings.errors} onChange={value => update({ errors: value })} />
       <Toggle label="Inline hints from language servers" description="Parameter names and inferred types shown faintly in the code, when the language server offers them." checked={settings.inlayHints} onChange={value => update({ inlayHints: value })} />
       <LineGuideSetting />
       <Toggle label="Minimap" description="A small map of the whole file beside the editor; click or drag it to move through the file. Ctrl+Shift+Y shows or hides it." checked={settings.minimap} onChange={value => update({ minimap: value })} />
       <Toggle label="Sticky header" description="The class, function or block you're in stays pinned at the top of the editor once its first line scrolls away. Click a line to go there; right-click it to turn this off." checked={settings.stickyScroll} onChange={value => update({ stickyScroll: value })} />
+    </section>
+    <section className="settings-group">
+      <h3>Writing helpers</h3>
       <Toggle label="Fill in constructors and self" description="Enter after starting a class (class Shop: in Python, class Shop { in Java, JavaScript and C#) adds __init__ or the constructor. Enter after def __init__(self, name): writes self.name = name, and ( after def inside a class adds self. Comments and docstrings close themselves either way." checked={settings.fillConstructors} onChange={value => update({ fillConstructors: value })} />
       <Toggle label="Fill in docstrings and Javadoc" description={'Enter between """ and """ under a function lists its Args and Returns; /** above a method lists @param and @return.'} checked={settings.docTemplates} onChange={value => update({ docTemplates: value })} />
       <Toggle label="Make f-strings as you type" description={'Typing {name} inside a plain Python string adds the f in front.'} checked={settings.autoFString} onChange={value => update({ autoFString: value })} />
@@ -436,8 +479,6 @@ function EditorSettings() {
       {settings.spellWords.length > 0 && <div className="setting-row"><span className="setting-text"><span>Your dictionary</span><small>{settings.spellWords.slice(0, 40).join(', ')}{settings.spellWords.length > 40 ? '…' : ''}</small></span>
         <button className="text-btn" onClick={() => update({ spellWords: [] })}>Clear</button></div>}
       <Toggle label="Continue line comments" description="Enter inside a // or # comment starts the next line as a comment too. Enter on an empty comment line ends it." checked={settings.continueComments} onChange={value => update({ continueComments: value })} />
-      <Toggle label="Show who last changed the current line" description="At the end of the line you're on: the author, when, and the commit message (Git blame). Still menu → Git → Blame for every line shows it for the whole file." checked={settings.inlineBlame} onChange={value => update({ inlineBlame: value })} />
-      <Toggle label="Mark lines changed since the last commit" description="A green bar for added lines, amber for changed lines and a red mark where lines were removed." checked={settings.gitGutter} onChange={value => update({ gitGutter: value })} />
     </section>
     <section className="settings-group">
       <h3>Language support</h3>
@@ -451,9 +492,7 @@ function EditorSettings() {
     <ToolSettings />
     <SnippetSettings />
     <section className="settings-group">
-      <h3>Diffs and files</h3>
-      <div className="setting-row"><span className="setting-text"><span>Diff layout</span></span>
-        <Segmented label="Diff layout" value={settings.diffLayout} onChange={value => update({ diffLayout: value })} options={[{ value: 'inline', label: 'Inline' }, { value: 'split', label: 'Side by side' }]} /></div>
+      <h3>Files</h3>
       <Toggle label="Confirm before deleting files" description="Local files go to the system trash either way." checked={settings.confirmDelete} onChange={value => update({ confirmDelete: value })} />
     </section>
     <section className="settings-group">
@@ -629,7 +668,6 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
         <select className="field w-44" value={settings.newProjectTemplate} onChange={event => update({ newProjectTemplate: event.target.value })}>
           <option value="python">Python</option><option value="java">Java</option><option value="node">JavaScript</option><option value="empty">Empty</option><option value="sample">Orbit Lab sample</option>
         </select></div>
-      <Toggle label="Initialize a Git repository" checked={settings.newProjectGit} onChange={value => update({ newProjectGit: value })} />
       <Toggle label="Add a README" checked={settings.newProjectReadme} onChange={value => update({ newProjectReadme: value })} />
       <Toggle label="Add requirements.txt to Python projects" checked={settings.newProjectRequirements} onChange={value => update({ newProjectRequirements: value })} />
     </section>
@@ -719,22 +757,11 @@ function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
   const { settings, update } = useSettings()
   const windows = navigator.userAgent.includes('Windows')
   async function exportSettings() {
-    const path = await save({ title: 'Export settings', defaultPath: 'still-settings.json', filters: [{ name: 'Still settings', extensions: ['json'] }] })
-    if (!path) return
-    await launcher.writeText(path, JSON.stringify({ still: 'settings', version: 1, settings }, null, 2))
-    notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
+    if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
-    const path = await open({ title: 'Import settings', multiple: false, directory: false, filters: [{ name: 'Still settings', extensions: ['json'] }] })
-    if (typeof path !== 'string') return
-    const parsed = JSON.parse(await launcher.readText(path)) as { still?: string; settings?: Record<string, unknown> }
-    const incoming = parsed?.still === 'settings' && parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : null
-    if (!incoming) throw new Error("That file isn't a Still settings export.")
-    // Only known settings with the same kind of value; anything else in the file is ignored.
-    const known = settings as unknown as Record<string, unknown>
-    const change = Object.fromEntries(Object.entries(incoming).filter(([key, value]) => key in known && typeof value === typeof known[key] && Array.isArray(value) === Array.isArray(known[key])))
-    update(change as Partial<typeof settings>)
-    notify('Imported ' + Object.keys(change).length + ' settings.')
+    const count = await importSettingsFile(settings, update)
+    if (count !== null) notify('Imported ' + count + ' settings.')
   }
   return <section className="settings-group">
     <h3>Command line and backups</h3>
@@ -861,7 +888,7 @@ function AiSettingsView() {
         void keys.set(key).then(() => { setHasKey(true); setMessage('Saved in the system keychain.') })
           .catch(error => { setMessage(notSaved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) })
       }}>
-        <label>Anthropic API key<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : 'sk-ant-…'} autoComplete="off" spellCheck={false} /></label>
+        <label>Anthropic API key<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : 'sk-ant-…'} autoComplete="off" spellCheck={false} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
           {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
@@ -908,7 +935,7 @@ function GithubSettings() {
       void keys.set(token, 'github').then(() => { setHasToken(true); setMessage('Saved in the system keychain.'); load() })
         .catch(error => { setMessage(notSaved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) })
     }}>
-      <label>GitHub token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
+      <label>GitHub token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save token</button>
         {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) }) }}>Remove token</button>}
@@ -946,7 +973,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
       void keys.set(key, provider).then(() => { setHasKey(true); setMessage('Saved in the system keychain.'); load() })
         .catch(error => { setMessage(notSaved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) })
     }}>
-      <label>{info.keyName}<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
+      <label>{info.keyName}<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
         {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null, provider).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
@@ -993,15 +1020,35 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   </section>
 }
 
+/** Git in one place: what the editor shows from it, diffs, new repositories, and the GitHub account. */
+function GitSettings() {
+  const { settings, update } = useSettings()
+  return <>
+    <section className="settings-group">
+      <h3>In the editor</h3>
+      <Toggle label="Show who last changed the current line" description="At the end of the line you're on: the author, when, and the commit message (Git blame). Still menu → Git → Blame for every line shows it for the whole file." checked={settings.inlineBlame} onChange={value => update({ inlineBlame: value })} />
+      <Toggle label="Mark lines changed since the last commit" description="A green bar for added lines, amber for changed lines and a red mark where lines were removed." checked={settings.gitGutter} onChange={value => update({ gitGutter: value })} />
+    </section>
+    <section className="settings-group">
+      <h3>Diffs and repositories</h3>
+      <div className="setting-row"><span className="setting-text"><span>Diff layout</span></span>
+        <Segmented label="Diff layout" value={settings.diffLayout} onChange={value => update({ diffLayout: value })} options={[{ value: 'inline', label: 'Inline' }, { value: 'split', label: 'Side by side' }]} /></div>
+      <Toggle label="Initialize a Git repository in new projects" checked={settings.newProjectGit} onChange={value => update({ newProjectGit: value })} />
+    </section>
+    <GithubAccount />
+  </>
+}
+
 /** Signs git in to a GitHub account: commits carry that name and email, and pushes use the token. */
-/** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Projects). */
+/** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
 const builtInGithubClientId = ''
 
-function GithubAccount() {
+export function GithubAccount() {
   const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
+  const [message, setMessageState] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  const setMessage = (text: string, tone: 'ok' | 'error' = 'ok') => setMessageState(text ? { tone, text } : null)
   const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
   const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
@@ -1035,7 +1082,7 @@ function GithubAccount() {
         throw new Error(answer.state === 'denied' ? 'Sign-in was cancelled on GitHub.' : 'The code expired. Try again.')
       }
       if (!cancelled.current) throw new Error('The code expired. Try again.')
-    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error)) } finally {
+    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error), 'error') } finally {
       if (flow) void invoke('github_device_cancel', { id: flow }).catch(() => {})
       setBusy(false)
     }
@@ -1054,7 +1101,7 @@ function GithubAccount() {
     setBusy(true); setMessage('')
     try {
       signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
-    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally {
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error), 'error'); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
     }
@@ -1062,7 +1109,7 @@ function GithubAccount() {
   async function signOut() {
     setBusy(true)
     try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
-    catch (error) { setMessage(String(error)) } finally { setBusy(false) }
+    catch (error) { setMessage(String(error), 'error') } finally { setBusy(false) }
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
@@ -1074,11 +1121,18 @@ function GithubAccount() {
     </div> : <>
       <div className="setting-row">
         <span className="setting-text"><span>Sign in through the browser</span>
-          <small>{device ? <>Enter <b className="device-code">{device.code}</b> at <a className="about-link" href={device.url} onClick={event => { event.preventDefault(); void invoke('open_external', { url: device.url }).catch(() => {}) }}>{device.url.replace('https://', '')}</a> (it's copied). Waiting for GitHub…</>
+          <small>{device ? 'Waiting for GitHub… approve the code below in your browser.'
             : (settings.githubClientId || builtInGithubClientId) ? 'Opens github.com with a short code to approve; nothing to paste.' : 'Needs a GitHub OAuth app’s Client ID below (a one-time setup).'}</small></span>
-        {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false) }}>Cancel</button>
+        {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false); setMessage('Sign-in cancelled. Nothing was changed.', 'error') }}>Cancel</button>
           : <button className="text-btn primary" disabled={busy || !desktop || !(settings.githubClientId || builtInGithubClientId)} onClick={() => { void browserSignIn() }}>Sign in with GitHub</button>}
       </div>
+      {device && <div className="device-panel" role="status">
+        <span className="device-label">Your code</span>
+        <b className="device-code">{device.code}</b>
+        <span className="help">Copied to your clipboard. Enter it at <a className="about-link" href={device.url} onClick={event => { event.preventDefault(); void invoke('open_external', { url: device.url }).catch(() => {}) }}>{device.url.replace('https://', '')}</a></span>
+        <CopyButton text={device.code} />
+      </div>}
+      {message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
       {!builtInGithubClientId && <details className="github-app-setup">
         <summary>OAuth app for browser sign-in</summary>
         <ol className="help">
@@ -1089,15 +1143,15 @@ function GithubAccount() {
         <label className="form-grid">Client ID<input className="field" value={settings.githubClientId} onChange={event => update({ githubClientId: event.target.value.trim() })} placeholder="Ov23li…" spellCheck={false} autoComplete="off" /></label>
       </details>}
       <form className="form-grid mt-3" onSubmit={event => { event.preventDefault(); void signIn().catch(() => {}) }}>
-        <label>Or paste a personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
+        <label>Or paste a personal access token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy && !device ? 'Signing in…' : 'Sign in with token'}</button>
           <span className="help">{desktop ? 'Fine-grained token with “Contents: read and write” on the repositories you push to (and “SSH signing keys: write” to sign commits).' : 'Available in the Still desktop app.'}</span>
         </div>
       </form>
     </>}
+    {account && message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
     {desktop && <SignedCommits login={account?.login ?? null} />}
-    {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }
 
@@ -1140,7 +1194,7 @@ function SignedCommits({ login }: { login: string | null }) {
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
     <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
     {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
-    {action && <p className="help" role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
+    {action && <p className={action.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
     {signing?.enabled && protection.startsWith('needed: ') && <div className="signing-key">
       <p className="help" role="alert">Other accounts on this computer may be able to read the signing key file ({protection.slice('needed: '.length)}). Still hasn't changed it.</p>
@@ -1162,12 +1216,27 @@ function SignedCommits({ login }: { login: string | null }) {
       {view.offerAdd && signing && <>
         <p className="help">To add it yourself (if it isn’t already there): on GitHub, Settings → SSH and GPG keys → New SSH key, choose key type <b>Signing Key</b>, paste this public key, then come back and choose Check again.</p>
         <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
-          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).then(() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })) }}>Copy</button>
+          <CopyButton text={signing.publicKey} onCopied={() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })} onFailed={() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })} />
           <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).then(() => setAction({ tone: 'ok', text: 'Opened GitHub’s “Add new SSH key” page in your browser. Choose key type “Signing Key”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/ssh/new.' })) }}>Open GitHub</button></div>
       </>}
     </div>}
-    {error && <p className="help" role="alert">{error}</p>}
+    {error && <p className="form-notice is-error" role="alert">{error}</p>}
   </>
+}
+
+/** A Copy button that says "Copied" on itself for a moment, so it's clear the click worked. */
+function CopyButton({ text, onCopied, onFailed }: { text: string; onCopied?: () => void; onFailed?: () => void }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const timer = useRef(0)
+  useEffect(() => () => clearTimeout(timer.current), [])
+  const copy = () => {
+    clearTimeout(timer.current)
+    void clipboard.write(text).then(() => { setState('copied'); onCopied?.() }).catch(() => { setState('failed'); onFailed?.() })
+      .finally(() => { timer.current = window.setTimeout(() => setState('idle'), 1800) })
+  }
+  return <button className={'text-btn copy-btn' + (state === 'copied' ? ' is-copied' : state === 'failed' ? ' is-failed' : '')} onClick={copy} aria-live="polite">
+    {state === 'copied' ? <><Icon glyph={Check} size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><Icon glyph={Copy} size={13} /> Copy</>}
+  </button>
 }
 
 function UpdateCheck() {

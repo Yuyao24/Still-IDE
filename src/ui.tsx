@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
-import { Braces, Coffee, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
+import { createContext, useContext, type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
+import { Braces, Coffee, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
 
 export const IconContext = createContext(1.5)
 export function Icon({ glyph: Glyph, size = 15, className }: { glyph: LucideIcon; size?: number; className?: string }) {
@@ -155,7 +155,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
 export interface MenuState { x: number; y: number; items: MenuEntry[] }
 
 /** Centered modal sheet with a header and close button. */
-export function Modal({ title, onClose, children, wide, className = '' }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string }) {
+export function Modal({ title, onClose, children, wide, className = '', centered }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean }) {
   const ref = useRef<HTMLElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop)
@@ -166,7 +166,7 @@ export function Modal({ title, onClose, children, wide, className = '' }: { titl
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
-  return <div ref={backdrop} className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className={'modal-backdrop' + (centered ? ' is-centered' : '')} onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <section ref={ref} className={'sheet ' + (wide ? 'sheet-wide ' : '') + className} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></header>
@@ -250,4 +250,28 @@ export function LayoutIcon({ part, on }: { part: 'left' | 'bottom' | 'right' | '
       </>}
     </>}
   </svg>
+}
+
+/** A password-style field with its own show/hide eye. The eye never takes focus, so the caret
+ *  (and any selection) stays exactly where it was in the text. */
+export function SecretInput({ className = '', ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+  const [shown, setShown] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
+  const toggle = () => {
+    const field = input.current
+    const start = field?.selectionStart ?? null, end = field?.selectionEnd ?? null, focused = document.activeElement === field
+    setShown(value => !value)
+    requestAnimationFrame(() => {
+      if (!field || !focused || start === null || end === null) return
+      field.focus()
+      field.setSelectionRange(start, end)
+    })
+  }
+  return <span className="secret-field">
+    <input ref={input} className={className} type={shown ? 'text' : 'password'} {...props} />
+    <button type="button" className="secret-eye" tabIndex={-1} title={shown ? 'Hide' : 'Show'} aria-label={shown ? 'Hide' : 'Show'} aria-pressed={shown}
+      onMouseDown={event => event.preventDefault()} onClick={toggle} disabled={props.disabled}>
+      <Icon glyph={shown ? EyeOff : Eye} size={14} />
+    </button>
+  </span>
 }

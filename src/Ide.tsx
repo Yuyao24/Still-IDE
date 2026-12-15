@@ -51,6 +51,7 @@ import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as Langu
 import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
+import { TasksSheet, type Task } from './Tasks'
 import { bump, clock, journal, lineChanges, remember } from './activity'
 import { Overview, type OverviewCard, type OverviewSpace } from './Overview'
 import type { TerminalSession } from './Terminal'
@@ -138,7 +139,20 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [binaries, setBinaries] = useState<Record<string, Uint8Array>>({})
   const [texResults, setTexResults] = useState<Record<string, TexResult>>({})
   const [texBusy, setTexBusy] = useState<string[]>([])
-  const [cursor, setCursor] = useState<Cursor>({ line: 1, column: 1 })
+  const [cursor, setCursorNow] = useState<Cursor>({ line: 1, column: 1 })
+  // Every caret move would re-render the whole IDE; while a key is held that makes the caret stutter.
+  // Moves are gathered and shown at most every 80ms (and once more when the key is let go).
+  const pendingCursor = useRef<{ next: Cursor | null; timer: number }>({ next: null, timer: 0 })
+  const setCursor = useCallback((next: Cursor) => {
+    const pending = pendingCursor.current
+    pending.next = next
+    if (pending.timer) return
+    pending.timer = window.setTimeout(() => {
+      pending.timer = 0
+      if (pending.next) { setCursorNow(pending.next); pending.next = null }
+    }, document.documentElement.classList.contains('caret-repeat') ? 80 : 0)
+  }, [])
+  useEffect(() => () => clearTimeout(pendingCursor.current.timer), [])
   // A single file opened on its own starts with just the editor.
   // Which bars are open carries over from the last project window (a single file opens without the sidebar).
   const [bars] = useState(() => { try { return JSON.parse(localStorage.getItem('still.bars') || 'null') as { side: Side | null; drawer: boolean } | null } catch { return null } })
@@ -308,6 +322,14 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [filePreview, setFilePreview] = useState<{ path: string; text: string } | null>(null)
   const [gitPreview, setGitPreview] = useState<{ path: string; diff: Diff; staged: boolean } | null>(null)
   const [journalOpen, setJournalOpen] = useState(false)
+  const [tasksOpen, setTasksOpen] = useState<boolean | 'linked'>(false)
+  /** The caret's line in the open file, for linking a task to it. */
+  const taskHere = (): Task['link'] | null => active && !active.diff && !remote ? { root: workspace.root, path: active.path, line: cursor.line } : null
+  const openTaskLink = (task: Task) => {
+    if (!task.link) return
+    if (task.link.root === workspace.root) { setTasksOpen(false); jumpTo({ path: task.link.path, line: task.link.line }) }
+    else notify('That task is about ' + task.link.path + ' in another project (' + task.link.root + '). Open it from Home.')
+  }
   const [edits, setEdits] = useState<Record<string, Edit[]>>({})
   const [spaces, setSpaces] = useState<OverviewSpace[]>([])
   const [lastRun, setLastRun] = useState<{ path: string; code: number | null; time: number } | null>(null)
@@ -358,7 +380,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const editorOptions: EditorOptions = {
     wrap: settings.wordWrap, lineNumbers: settings.lineNumbers, highlightLine: settings.highlightLine, tabSize, layout: settings.diffLayout, autocomplete: settings.autocomplete,
     occurrences: settings.occurrences, whitespace: settings.whitespace, indentGuides: settings.indentGuides, closeBrackets: settings.closeBrackets, scrollPastEnd: settings.scrollPastEnd,
-    errors: settings.errors, changes: settings.gitGutter, cursorBlink: settings.cursorBlink, folding: settings.folding, blameColumn, constructors: settings.fillConstructors, docTemplates: settings.docTemplates, fStrings: settings.autoFString, continueComments: settings.continueComments, spellCheck: settings.spellCheck, sticky: settings.stickyScroll, inlayHints: settings.inlayHints,
+    keys: settings.editorKeymap, errors: settings.errors, changes: settings.gitGutter, cursorBlink: settings.cursorBlink, folding: settings.folding, blameColumn, constructors: settings.fillConstructors, docTemplates: settings.docTemplates, fStrings: settings.autoFString, continueComments: settings.continueComments, spellCheck: settings.spellCheck, sticky: settings.stickyScroll, inlayHints: settings.inlayHints,
   }
   // Prose (Markdown, text) wraps and skips indent guides and error checks.
   const optionsFor = (tab: Tab): EditorOptions => {
@@ -2601,6 +2623,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     ...(active ? [{ id: 'split', label: 'Split editor right', shortcut: mod + '+\\', icon: Columns2, action: () => splitRight() }, { id: 'split-down', label: 'Split editor down', icon: Rows2, action: () => splitRight(active, 'bottom') }] : []),
     ...(panes.length > 1 ? [{ id: 'close-pane', label: 'Close this pane', icon: X, action: () => closePane(focusedRef.current) }] : []),
     { id: 'journal', label: 'Open journal', icon: BookOpen, action: () => setJournalOpen(true) },
+    { id: 'tasks', label: 'Open tasks', icon: BookOpen, action: () => setTasksOpen(true) },
+    ...(taskHere() ? [{ id: 'task-here', label: 'Add a task for this line…', icon: BookOpen, action: () => setTasksOpen('linked') }] : []),
     { id: 'chat', label: chatOpen ? 'Hide chat' : 'Chat with the assistant', shortcut: mod + '+Shift+A', icon: BookOpen, action: toggleChat },
     ...layouts.filter(item => item.islands).map(item => ({ id: 'layout-' + item.id, label: 'Layout: ' + item.label, icon: LayoutGrid, action: () => applyLayout(item.id) })),
     { id: 'new', label: 'New file', icon: FilePlus2, action: () => newFile() },
@@ -2902,7 +2926,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
-  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
+  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
     <TitleBar onError={notify} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>
@@ -3293,6 +3317,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         if (andRun && active?.path === path) void run(false, { args })
       }} />}
     {menu && <Menu {...menu} onClose={() => setMenu(null)} />}
+    {tasksOpen && <TasksSheet onClose={() => setTasksOpen(false)} here={taskHere} onOpen={openTaskLink} linked={tasksOpen === 'linked'} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}
       onOpen={entry => { if (entry.root === workspace.root && entry.path) { setJournalOpen(false); void openFile(entry.path) } }} />}
     {shot && <CodeShot capture={shot} onClose={() => { setShot(null); editor.current?.focus() }} notify={notify} />}

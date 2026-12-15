@@ -12,6 +12,7 @@ import { StillMark } from './Mark'
 import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
+import { TaskList, TasksSheet, type Task } from './Tasks'
 import { Icon, IconButton, Menu, Modal, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
 
 export interface OpenOptions { venv?: boolean; file?: string; line?: number }
@@ -22,6 +23,8 @@ interface Props {
   onSettings: (section?: string) => void
   onToggleTheme: () => void
   notify: (message: unknown) => void
+  /** Plays the first-run introduction again. */
+  onIntro?: () => void
 }
 
 function greeting() {
@@ -44,6 +47,8 @@ export default function Home(props: Props) {
   const { theme, settings } = useSettings()
   const entries = useJournal()
   const [journalOpen, setJournal] = useState(false)
+  const [tasksOpen, setTasksOpen] = useState(false)
+  const openTask = (task: Task) => { if (task.link) void open(task.link.root, { path: task.link.path, line: task.link.line, time: Date.now() }) }
   const [state, setState] = useState<HomeState | null>(null)
   const [servers, setServers] = useState<SshOverview | null>(null)
   const [homeDir, setHomeDir] = useState('')
@@ -111,7 +116,7 @@ export default function Home(props: Props) {
 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
-      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || overlayOpen('.modal-backdrop')) return
+      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || tasksOpen || overlayOpen('.modal-backdrop, .intro')) return
       const meta = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
       if (meta && key === 'n') { event.preventDefault(); setCreating(true) }
@@ -244,6 +249,11 @@ export default function Home(props: Props) {
           </button>
         </section>}
 
+        <section className="home-tasks" aria-label="Tasks">
+          <div className="home-tasks-head"><h2>Tasks</h2><button className="calm-more" onClick={() => setTasksOpen(true)}>All tasks</button></div>
+          <TaskList groups={['Today', 'This week']} folded={['This week']} onOpen={openTask} />
+        </section>
+
         {/* Projects: the line beside the heading is the search box; it drops into place as you type. */}
         <section className="home-projects">
           <div className={'proj-head' + (searching || filter ? ' is-searching' : '')}>
@@ -278,6 +288,7 @@ export default function Home(props: Props) {
             <span className="proj-foot-gap" />
             {todays.length > 0 && !term && <span className="proj-today" title={todays.map(entry => clock(entry.time) + ' ' + entryText(entry)).join('\n')}>Today: {entryText(todays[0])}</span>}
             <button className="calm-more" onClick={() => setJournal(true)}>Journal</button>
+            {props.onIntro && <button className="calm-more intro-replay" onClick={props.onIntro} title="Preview build only: in the release the introduction shows once, at first startup">Replay intro (preview)</button>}
           </div>
         </section>
       </div>
@@ -296,6 +307,7 @@ export default function Home(props: Props) {
         if (settings.journal) journal.add({ kind: 'clone', project: path.split(/[\\/]/).filter(Boolean).at(-1) ?? path, root: path, text: 'Cloned ' + (path.split(/[\\/]/).filter(Boolean).at(-1) ?? path) })
         void open(path)
       }} />}
+    {tasksOpen && <TasksSheet onClose={() => setTasksOpen(false)} onOpen={task => { setTasksOpen(false); openTask(task) }} />}
     {journalOpen && <JournalSheet onClose={() => setJournal(false)} onOpen={entry => { setJournal(false); void open(entry.root, entry.path ? { path: entry.path, line: 1, time: entry.time } : undefined) }} />}
     {editingHost && <HostDialog host={editingHost} onClose={() => setEditingHost(null)} onSaved={host => { void refresh(); setRemoteHost(host) }} />}
     {remoteHost && <OpenRemoteDialog host={remoteHost} onClose={() => setRemoteHost(null)} onOpen={path => props.onOpenRemote(remoteHost, path)} />}
@@ -431,10 +443,10 @@ function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { ro
   return <Modal title="Clone repository" onClose={onClose} wide>
     <form className="sheet-body form-grid" onSubmit={event => { event.preventDefault(); void submit() }}>
       <label>Repository URL<input className="field field-lg" value={url} onChange={event => setUrl(event.target.value)} placeholder="https://github.com/owner/repo.git or git@host:owner/repo.git" autoFocus spellCheck={false} /></label>
+      {error && <p className="form-error" role="alert">{error}</p>}
       <label>Folder name<input className="field" value={name} onChange={event => setName(event.target.value)} placeholder={guess || 'repository'} spellCheck={false} /></label>
       <Location root={root} homeDir={homeDir} custom={custom} setCustom={setCustom} onChooseRoot={() => {}} />
       {log && <pre className="clone-log">{log.replace(/\r/g, '\n').split('\n').filter(Boolean).slice(-8).join('\n')}</pre>}
-      {error && <p className="form-error" role="alert">{error}</p>}
       <div className="sheet-actions">
         <button type="button" className="text-btn" onClick={onClose}>{running ? 'Hide' : 'Cancel'}</button>
         <button type="submit" className="text-btn primary" disabled={running || !url.trim() || !(custom || root)}>{running ? 'Cloning…' : 'Clone'}</button>

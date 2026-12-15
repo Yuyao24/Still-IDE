@@ -68,6 +68,10 @@ fn main() {
             quarantine::startup(app.handle());
             // Provider requests nobody reads any more are cleaned up in the background (Step 9).
             ai_http::start_sweeper(app.handle());
+            // Windows 11 rounds the corners of borderless windows; Still's window is square, like the
+            // rest of its interface (the startup screen and windowed mode included).
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") { square_corners(&window); }
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();
@@ -272,4 +276,16 @@ fn main() {
                 run_env::shutdown();
             }
         });
+}
+
+/// Asks Windows 11 not to round the window's corners (older Windows ignores the request).
+#[cfg(windows)]
+fn square_corners(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
+    let Ok(hwnd) = window.hwnd() else { return };
+    let preference = DWMWCP_DONOTROUND;
+    // SAFETY: the handle is the live main window, and the attribute is a 4-byte value read only for the call.
+    unsafe {
+        DwmSetWindowAttribute(hwnd.0 as _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &preference as *const _ as *const core::ffi::c_void, std::mem::size_of_val(&preference) as u32);
+    }
 }
