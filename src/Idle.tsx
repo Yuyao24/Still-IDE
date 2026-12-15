@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { type DayStats, today } from './activity'
+import { highlightToHtml } from './Editor'
 
 export interface IdleSource { path: string; project: string; text: string; edited?: number }
 
@@ -22,18 +23,79 @@ export function useIdle(minutes: number, paused = false) {
   return [idle, () => setIdle(false)] as const
 }
 
+const STARTS = /^\s*(def |class |public |private |protected |static |function |export |fn |pub fn |func |impl |interface |type \w+ = |const \w+ = (async )?\(|async |@\w)/
+const LINE_COMMENT = /^\s*(\/\/|#(?!include|define|!)|--|;)/
+
+/** Where each line stands: bracket depth after it, and whether it ends inside a block comment or a
+ *  triple-quoted string. Strings and line comments are skipped so their brackets don't count. */
+function scan(lines: string[]) {
+  let depth = 0, block: '' | '*/' | '"""' | "'''" = ''
+  return lines.map(line => {
+    for (let i = 0; i < line.length; i++) {
+      const rest = line.slice(i)
+      if (block) { if (rest.startsWith(block)) { i += block.length - 1; block = '' } continue }
+      if (rest.startsWith('/*')) { block = '*/'; i++; continue }
+      if (rest.startsWith('"""') || rest.startsWith("'''")) { block = rest.slice(0, 3) as '"""'; i += 2; continue }
+      if (rest.startsWith('//') || (rest[0] === '#' && !/^#(include|define|if|endif|\[)/.test(rest))) break
+      const ch = line[i]
+      if (ch === '"' || ch === "'" || ch === '`') { const close = line.indexOf(ch, i + 1); if (close < 0) break; i = close; continue }
+      if ('([{'.includes(ch)) depth++
+      else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1)
+    }
+    return { depth, open: Boolean(block) }
+  })
+}
+
+const indentOf = (line: string) => line.match(/^\s*/)![0].replace(/\t/g, '    ').length
+
+/** A whole piece of code that starts at `from`: the comments and decorators just above it come along,
+ *  and it ends where its brackets close and no comment or string is left open (or, for indented
+ *  languages, where the indentation returns), so nothing is cut off mid-comment. Null when no clean
+ *  end comes within `most` lines. */
+function block(lines: string[], states: ReturnType<typeof scan>, from: number, most: number) {
+  let first = from
+  while (first > 0 && from - first < 3 && lines[first - 1].trim() && (LINE_COMMENT.test(lines[first - 1]) || /^\s*@\w/.test(lines[first - 1]))) first--
+  const base = first > 0 ? states[first - 1].depth : 0
+  if (first > 0 && states[first - 1].open) return null
+  const startIndent = indentOf(lines[from])
+  let last = -1
+  for (let index = from; index < lines.length && index - first < most; index++) {
+    const state = states[index], next = lines[index + 1]
+    if (state.open || state.depth > base) continue
+    if (LINE_COMMENT.test(lines[index]) && next !== undefined && LINE_COMMENT.test(next)) continue
+    const blankOrOut = next === undefined || !next.trim() || indentOf(next) < startIndent || (indentOf(next) === startIndent && !/^\s*[)\]}]/.test(next))
+    if (blankOrOut) { if (index === from) return null; last = index; break }
+  }
+  return last < 0 ? null : { first, last }
+}
+
 function excerpt(source: IdleSource, seed: number) {
   const lines = source.text.split('\n')
-  // Prefer the start of a function or class so the excerpt reads as a whole.
-  const starts = lines.map((line, index) => /^\s*(def |class |public |private |static |function |export |fn |func |const \w+ = \(|async )/.test(line) ? index : -1).filter(index => index >= 0)
-  const start = starts.length ? starts[seed % starts.length] : Math.max(0, (seed * 7) % Math.max(1, lines.length - 6))
-  const chunk: string[] = []
-  for (let index = start; index < lines.length && chunk.length < 7; index++) {
-    if (!lines[index].trim() && chunk.length >= 3) break
-    chunk.push(lines[index])
+  const states = scan(lines)
+  // Whole functions, classes and blocks that fit, with no line too long to read at a glance.
+  const whole = lines.map((line, index) => STARTS.test(line) && !/^\s*@/.test(line) ? block(lines, states, index, 9) : null)
+    .filter((found): found is { first: number; last: number } => Boolean(found) && found!.last - found!.first >= 2)
+    .filter(found => lines.slice(found.first, found.last + 1).every(line => line.length <= 96))
+    .filter(found => lines.slice(found.first, found.last + 1).some(line => line.trim() && !LINE_COMMENT.test(line)))
+  let first: number, last: number
+  if (whole.length) ({ first, last } = whole[seed % whole.length])
+  else {
+    // No whole piece fits: take lines from a start, stopping before anything is left half open.
+    const readable = (index: number) => lines.slice(index, index + 4).every(line => line.length <= 96)
+    const starts = lines.map((line, index) => STARTS.test(line) && readable(index) ? index : -1).filter(index => index >= 0)
+    first = starts.length ? starts[seed % starts.length] : Math.max(0, (seed * 7) % Math.max(1, lines.length - 6))
+    last = first
+    const base = first > 0 ? states[first - 1].depth : 0
+    for (let index = first; index < lines.length && index - first < 7; index++) {
+      if (!lines[index].trim() && index - first >= 3) break
+      if (states[index].depth < base) break
+      if (!states[index].open && !(LINE_COMMENT.test(lines[index]) && LINE_COMMENT.test(lines[index + 1] ?? ''))) last = index
+    }
   }
+  const chunk = lines.slice(first, last + 1)
   const indent = Math.min(...chunk.filter(line => line.trim()).map(line => line.match(/^\s*/)![0].length))
-  return { lines: chunk.map(line => line.slice(Number.isFinite(indent) ? indent : 0).slice(0, 72)), from: start + 1 }
+  // Only a line that is still too long after all that is shortened, and it says so with an ellipsis.
+  return { lines: chunk.map(line => line.slice(Number.isFinite(indent) ? indent : 0)).map(line => line.length > 96 ? line.slice(0, 95) + '…' : line), from: first + 1 }
 }
 
 /** The lines that carry the code: trailing lines that are only closing brackets are left out. */
@@ -108,7 +170,8 @@ export function Idle({ sources, onWake, sessionStats, leaving }: { sources: Idle
     <span className="idle-hint">Press any key to resume</span>
     {source && shown && <div className="idle-center"><section key={turn} className="idle-excerpt">
       <span className="idle-meta">{source.project} · {source.path} · lines {shown.from}–{shown.from + shown.lines.length - 1}{source.edited ? ' · ' + ago(source.edited) : ''}</span>
-      <pre>{main(shown.lines).join('\n')}</pre>
+      {/* The main piece in the theme's syntax colours (highlightToHtml escapes the text). */}
+      <pre dangerouslySetInnerHTML={{ __html: highlightToHtml(main(shown.lines).join('\n'), source.path.split('.').at(-1) ?? '') }} />
       {/* Closing brackets on their own lines hang below without pulling the code off centre. */}
       {shown.lines.length > main(shown.lines).length && <pre className="idle-tail">{shown.lines.slice(main(shown.lines).length).join('\n')}</pre>}
     </section></div>}
