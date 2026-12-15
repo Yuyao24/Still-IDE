@@ -1786,3 +1786,33 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .copy-btn { display: inline-flex; align-items: center; gap: 4px; }
 .copy-btn.is-copied { color: var(--green, var(--ink)); }
 .copy-btn.is-failed { color: var(--red); }
+
+/* With the sidebar hidden, the code can sit in the middle of the window (Settings → Appearance → Layout):
+   a column about 100 characters wide, gutters included, centred in the editor. */
+.code-centered:not(.is-focus) .island.main .cm-editor:not(.cm-merge-a):not(.cm-merge-b) > .cm-scroller { padding-left: max(0px, calc(50% - 50ch - 28px)); transition: padding-left 230ms var(--ease); }
+.app:not(.code-centered) .island.main .cm-editor > .cm-scroller { transition: padding-left 230ms var(--ease); }
+
+/* Density (Settings → Appearance → Layout). Comfortable is the default spacing. */
+.density-compact .app:not(.is-focus):not(.top-autohide) { grid-template-rows: 46px minmax(0, 1fr) 26px; }
+.density-compact .bench { padding: 0 14px; --gap: 12px; }
+.density-compact .tab-strip { flex-basis: 38px; padding-left: 18px; }
+.density-compact .tree-row { height: 23px; font-size: 12.5px; }
+.density-compact .panel-row { height: 23px; }
+.density-compact .settings-group { padding: 12px 0 10px; }
+.density-compact .settings-nav button { height: 26px; }
+.density-compact .cm-content { padding-block: 2px; }
+.density-roomy .app:not(.is-focus):not(.top-autohide) { grid-template-rows: 64px minmax(0, 1fr) 38px; }
+.density-roomy .bench { padding: 0 36px; --gap: 28px; }
+.density-roomy .tab-strip { flex-basis: 58px; padding-left: 34px; }
+.density-roomy .tree-row { height: 32px; font-size: 13.5px; }
+.density-roomy .panel-row { height: 31px; }
+.density-roomy .settings-group { padding: 24px 0 18px; }
+.density-roomy .settings-nav button { height: 34px; }
+.density-roomy .cm-content { padding-block: 10px; }
+
+/* Settings: group names in the side list, and links to each part of a long page. */
+.settings-nav-group { margin: 14px 10px 4px; font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.settings-nav .contents:first-of-type .settings-nav-group { margin-top: 10px; }
+.settings-jumps { display: flex; flex-wrap: wrap; gap: 4px 6px; padding: 10px 28px 8px; border-bottom: 1px solid var(--line); }
+.settings-jumps button { padding: 2px 8px; border: 1px solid var(--line); color: var(--secondary); font-size: 11.5px; background: none; }
+.settings-jumps button:hover { color: var(--ink); background: var(--hover); }

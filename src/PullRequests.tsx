@@ -1,6 +1,6 @@
 // Pull requests on GitHub for this repository: read the description, the changed files and the
 // conversation, check one out locally to try it, and reply. Uses the GitHub account git is signed in
-// to (Settings → Projects), read by Rust just before each request; never the GitHub Models token from
+// to (Settings → Git and GitHub), read by Rust just before each request; never the GitHub Models token from
 // Settings → AI. Signing in is needed for private repositories and for commenting; public ones can be
 // read without it.
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -38,8 +38,8 @@ async function signedIn(): Promise<boolean> {
 export function prError(status: number, raw: string, account: boolean): string {
   // GitHub's own text, made safe to show (no credential, address or opaque id).
   const message = safeDetail(raw)
-  if (status === 404) return account ? 'GitHub could not find this repository (check your signed-in account can see it).' : 'GitHub could not find this repository. If it is private, sign in to GitHub in Settings → Projects.'
-  if (status === 401 || status === 403) return (account ? 'GitHub refused your signed-in account: ' : 'GitHub needs you to sign in for this (Settings → Projects): ') + message
+  if (status === 404) return account ? 'GitHub could not find this repository (check your signed-in account can see it).' : 'GitHub could not find this repository. If it is private, sign in to GitHub in Settings → Git and GitHub.'
+  if (status === 401 || status === 403) return (account ? 'GitHub refused your signed-in account: ' : 'GitHub needs you to sign in for this (Settings → Git and GitHub): ') + message
   return 'GitHub: ' + (message || status)
 }
 

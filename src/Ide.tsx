@@ -371,7 +371,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const editorOptions: EditorOptions = {
     wrap: settings.wordWrap, lineNumbers: settings.lineNumbers, highlightLine: settings.highlightLine, tabSize, layout: settings.diffLayout, autocomplete: settings.autocomplete,
     occurrences: settings.occurrences, whitespace: settings.whitespace, indentGuides: settings.indentGuides, closeBrackets: settings.closeBrackets, scrollPastEnd: settings.scrollPastEnd,
-    errors: settings.errors, changes: settings.gitGutter, cursorBlink: settings.cursorBlink, folding: settings.folding, blameColumn, constructors: settings.fillConstructors, docTemplates: settings.docTemplates, fStrings: settings.autoFString, continueComments: settings.continueComments, spellCheck: settings.spellCheck, sticky: settings.stickyScroll, inlayHints: settings.inlayHints,
+    keys: settings.editorKeymap, errors: settings.errors, changes: settings.gitGutter, cursorBlink: settings.cursorBlink, folding: settings.folding, blameColumn, constructors: settings.fillConstructors, docTemplates: settings.docTemplates, fStrings: settings.autoFString, continueComments: settings.continueComments, spellCheck: settings.spellCheck, sticky: settings.stickyScroll, inlayHints: settings.inlayHints,
   }
   // Prose (Markdown, text) wraps and skips indent guides and error checks.
   const optionsFor = (tab: Tab): EditorOptions => {
@@ -2915,7 +2915,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
-  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
+  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
     <TitleBar onError={notify} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>

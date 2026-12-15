@@ -7,6 +7,8 @@ import {
 import { HighlightStyle, Language, LanguageSupport, StreamLanguage, bracketMatching, ensureSyntaxTree, foldAll, foldGutter, foldKeymap, getIndentUnit, indentOnInput, indentUnit, syntaxHighlighting, syntaxTree, unfoldAll } from '@codemirror/language'
 import { gotoLine, highlightSelectionMatches, openSearchPanel, searchKeymap, selectNextOccurrence, selectSelectionMatches } from '@codemirror/search'
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, closeCompletion, completionStatus, hasNextSnippetField, moveCompletionSelection, startCompletion } from '@codemirror/autocomplete'
+import { vim } from '@replit/codemirror-vim'
+import { emacs } from '@replit/codemirror-emacs'
 import { lintGutter, lintKeymap, linter, type Diagnostic as EditorDiagnostic } from '@codemirror/lint'
 import { needsRefresh, relint } from './relint'
 import { Chunk, MergeView, diff as textDiff, unifiedMergeView } from '@codemirror/merge'
@@ -299,6 +301,8 @@ export interface EditorOptions {
   rulers?: number[]
   /** Focus mode: keep the line being typed on (or moved to with the keyboard) in the middle. */
   centerCaret?: boolean
+  /** Vim or Emacs keys on top of the usual ones. */
+  keys?: 'default' | 'vim' | 'emacs'
   /** Show the language server's inlay hints. */
   inlayHints?: boolean
 }
@@ -341,6 +345,8 @@ function configure(options: EditorOptions, path: string): Extension {
     options.lineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
     options.highlightLine ? highlightActiveLine() : [],
     options.centerCaret ? centerCaret : [],
+    // Vim and Emacs keys go first, so they see keys before Still's own bindings.
+    options.keys === 'vim' ? Prec.highest(vim({ status: true })) : options.keys === 'emacs' ? Prec.highest(emacs()) : [],
     // Off: suggestions only appear with Ctrl+Space. On: they appear while typing.
     completionFor(path, options.autocomplete),
     smartTyping(mode(path)?.name ?? '', { constructors: options.constructors !== false, docs: options.docTemplates !== false, fStrings: options.fStrings !== false, comments: options.continueComments === true, closeBrackets: options.closeBrackets !== false }),
@@ -1227,7 +1233,7 @@ export default function Editor(props: Props) {
   useEffect(() => {
     view.current?.dispatch({ effects: configuration.reconfigure(configure(props.options, props.path)) })
   }, [options.wrap, options.lineNumbers, options.highlightLine, options.tabSize, options.autocomplete, options.occurrences, options.whitespace,
-    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret])
+    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret, options.keys])
 
   useEffect(() => {
     const editor = view.current

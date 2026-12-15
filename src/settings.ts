@@ -63,6 +63,14 @@ export interface Settings {
   trimOnSave: boolean
   finalNewline: boolean
   reduceMotion: boolean
+  /** How tightly the interface is spaced. */
+  density: 'compact' | 'comfortable' | 'roomy'
+  /** With the left sidebar hidden, the code sits in the middle of the window, or stays at the left. */
+  centerCode: boolean
+  /** Vim or Emacs keys in the editor, on top of Still's own. */
+  editorKeymap: 'default' | 'vim' | 'emacs'
+  /** The first-run introduction has been seen (or skipped). */
+  introSeen: boolean
   autoHideTopBar: boolean
   settingsVersion: number
   /** Shown on Home: “Good morning, Name.” (empty: no name). */
@@ -184,6 +192,10 @@ export const defaults: Settings = {
   trimOnSave: false,
   finalNewline: false,
   reduceMotion: false,
+  density: 'comfortable',
+  centerCode: false,
+  editorKeymap: 'default',
+  introSeen: false,
   autoHideTopBar: false,
   settingsVersion: 3,
   userName: '',
@@ -258,6 +270,10 @@ function merge(value: unknown): Settings {
     for (const key of ['backgroundImage', 'backgroundFade', 'backgroundTint', 'backgroundTintStrength', 'translucency', 'translucencyStyle']) delete (merged as unknown as Record<string, unknown>)[key]
     merged.settingsVersion = 4
   }
+  // Someone who already used Still before the introduction existed doesn't get it at startup.
+  if (stored.settingsVersion && stored.introSeen === undefined) merged.introSeen = true
+  if (!['compact', 'comfortable', 'roomy'].includes(merged.density)) merged.density = 'comfortable'
+  if (!['default', 'vim', 'emacs'].includes(merged.editorKeymap)) merged.editorKeymap = 'default'
   if (!Array.isArray(merged.customThemes)) merged.customThemes = []
   if (!merged.compatModels || typeof merged.compatModels !== 'object') merged.compatModels = {}
   if (!Array.isArray(merged.spellWords)) merged.spellWords = []
@@ -338,6 +354,8 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   classes.toggle('cursor-block', settings.cursorStyle === 'block')
   classes.toggle('cursor-underline', settings.cursorStyle === 'underline')
   classes.toggle('reduce-motion', settings.reduceMotion)
+  classes.toggle('density-compact', settings.density === 'compact')
+  classes.toggle('density-roomy', settings.density === 'roomy')
   watchKeyRepeat()
   setCustomSnippets(settings.customSnippets)
   setSpellWords(Array.isArray(settings.spellWords) ? settings.spellWords : [])
