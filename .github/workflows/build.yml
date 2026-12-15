@@ -126,6 +126,9 @@ jobs:
         with:
           name: Still-${{ matrix.name }}
           if-no-files-found: error
+          # Kept briefly: the installers are also on the release, and old copies count against the
+          # account's Actions storage (a full quota is what failed this step in run #33).
+          retention-days: 3
           # Only the installer files, so the zip holds them directly with no folders.
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
