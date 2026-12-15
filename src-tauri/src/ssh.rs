@@ -839,7 +839,7 @@ mod permit_control_tests {
 
     #[cfg(unix)]
     fn private(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("s{}{name}", std::process::id()));
+        let dir = std::path::Path::new("/tmp").join(format!("s{}{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         #[cfg(unix)]
