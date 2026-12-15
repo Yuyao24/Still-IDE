@@ -385,7 +385,7 @@ const prStubs = {
     builder.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react|\.\/Preview|\.\/ui)$/ }, args => ({ path: args.path, namespace: 'pr-stub' }))
     builder.onLoad({ filter: /.*/, namespace: 'pr-stub' }, args => ({
       contents: {
-        react: 'export const useEffect = () => {}, useMemo = () => {}, useState = () => [undefined, () => {}]',
+        react: 'export const useEffect = () => {}, useMemo = () => {}, useState = () => [undefined, () => {}], useRef = (v) => ({ current: v })',
         'react/jsx-runtime': 'export const jsx = () => null, jsxs = () => null, Fragment = null',
         'lucide-react': 'export const ExternalLink = null, GitPullRequest = null, RefreshCw = null',
         './Preview': 'export const renderMarkdown = () => \'\'',
@@ -436,7 +436,7 @@ const pr = await import('data:text/javascript;base64,' + Buffer.from(prBundle.ou
 }
 {
   const messages = [pr.prError(404, '', false), pr.prError(404, '', true), pr.prError(401, 'Bad credentials', false), pr.prError(403, 'Forbidden', true), pr.prError(500, 'oops', true)]
-  check('pull requests: messages point to signing in, not to a token in Settings → AI', messages[0].includes('sign in to GitHub in Settings → Projects') && messages[2].startsWith('GitHub needs you to sign in for this (Settings → Projects)') && messages[3].startsWith('GitHub refused your signed-in account') && messages.every(text => !text.includes('Settings → AI') && !/token/i.test(text)) && messages[4] === 'GitHub: oops', messages.join(' | '))
+  check('pull requests: messages point to signing in, not to a token in Settings → AI', messages[0].includes('sign in to GitHub in Settings → Git and GitHub') && messages[2].startsWith('GitHub needs you to sign in for this (Settings → Git and GitHub)') && messages[3].startsWith('GitHub refused your signed-in account') && messages.every(text => !text.includes('Settings → AI') && !/token/i.test(text)) && messages[4] === 'GitHub: oops', messages.join(' | '))
 }
 {
   // An invalid request is refused before any credential is read.
