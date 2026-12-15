@@ -2915,7 +2915,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
-  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')}>
+  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')} style={{ '--side-span': workspaceWidth + gap + 'px' } as React.CSSProperties}>
     <TitleBar onError={notify} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>

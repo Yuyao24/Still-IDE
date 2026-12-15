@@ -1795,8 +1795,15 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 /* With the sidebar hidden, the code can sit in the middle of the window (Settings → Appearance → Layout).
    The column is as wide as the file's code (--code-width, set by the editor), gutters included, so a narrow
    file sits in the middle and a wide one moves left only as far as it needs; a pane too narrow stays left. */
-.code-centered:not(.is-focus) .island.main .cm-editor:not(.cm-merge-a):not(.cm-merge-b) > .cm-scroller { padding-left: max(0px, calc((100% - var(--code-width, 100ch)) / 2)); transition: padding-left 230ms var(--ease); }
-.app:not(.code-centered) .island.main .cm-editor > .cm-scroller { transition: padding-left 230ms var(--ease); }
+/* How far toward the middle the code is: 1 centred, 0 left. It is animated in step with the sidebar
+   (same time and easing), so the code glides straight to its new place without a jump or a wobble
+   while the editor itself grows or shrinks. */
+@property --centring { syntax: '<number>'; inherits: true; initial-value: 0; }
+.bench-app { --centring: 0; transition: --centring 230ms var(--ease); }
+.bench-app.code-centered:not(.is-focus) { --centring: 1; }
+/* The padding aims at where the code will be once the sidebar has finished moving: the editor's final
+   width is its width now plus the part of the sidebar's width (--side-span) still to go, 1 - --centring. */
+.island.main .cm-editor:not(.cm-merge-a):not(.cm-merge-b) > .cm-scroller { padding-left: calc(max(0px, (100% + var(--side-span, 0px) * (1 - var(--centring)) - var(--code-width, 100ch)) / 2) * var(--centring)); }
 
 /* Density (Settings → Appearance → Layout). Comfortable is the default spacing. */
 .density-compact .app:not(.is-focus):not(.top-autohide) { grid-template-rows: 46px minmax(0, 1fr) 26px; }
