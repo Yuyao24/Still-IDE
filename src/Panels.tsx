@@ -325,7 +325,7 @@ export function PackagesPanel(props: PackageProps) {
         </div>
       </form>
       {waiting && <p className="help mt-2">Searching PyPI…</p>}
-      {error && <p className="help mt-2" role="alert">{error}</p>}
+      {error && <p className="form-notice is-error" role="alert">{error}</p>}
       {results && <section className="panel-group">
         <h3>Search results</h3>
         {results.length ? results.map(item => <div key={item.name} className="mb-2">

@@ -564,7 +564,7 @@ select.field { padding-block: 5px; }
 .form-grid { display: grid; gap: 12px; }
 .form-grid > label, .form-grid label:not(.choice):not(.setting-row) { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .form-grid label .help { display: inline; font-size: 10px; }
-.form-error { color: var(--red); font-size: 12px; }
+.form-error { margin: 0; padding: 8px 10px; border-radius: 6px; color: var(--red); font-size: 12px; background: color-mix(in srgb, var(--red) 9%, transparent); border-left: 3px solid var(--red); }
 .sheet-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding-top: 6px; min-width: 0; }
 .template-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
 .template { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--editor); text-align: left; }
@@ -1720,7 +1720,13 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .status-stopped { color: var(--red); }
 .status-stopped:hover { text-decoration: underline; text-underline-offset: 3px; }
 
-.device-code { font-family: var(--font-mono); font-size: 13px; letter-spacing: .08em; color: var(--ink); }
+.device-code { font-family: var(--font-mono); font-size: 22px; font-weight: 600; letter-spacing: .14em; color: var(--ink); user-select: all; }
+.device-panel { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 12px; margin: 10px 0 4px; padding: 14px 16px; border: 1px solid var(--accent, var(--ink)); border-radius: 8px; background: color-mix(in srgb, var(--accent, var(--ink)) 7%, transparent); animation: device-in .25s var(--ease) both; }
+.device-panel .device-label { grid-column: 1 / -1; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.device-panel .device-code { grid-column: 1; }
+.device-panel .copy-btn { grid-column: 2; grid-row: 2; }
+.device-panel .help { grid-column: 1 / -1; }
+@keyframes device-in { from { opacity: 0; transform: translateY(-4px); } }
 .github-app-setup { margin-top: 6px; }
 .github-app-setup summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
 .github-app-setup ol { margin: 4px 0 10px 18px; list-style: decimal; display: flex; flex-direction: column; gap: 4px; }
@@ -1758,3 +1764,18 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .color-reset:hover { color: var(--ink); background: var(--hover); }
 .link-btn { padding: 0; color: var(--ink); text-decoration: underline; text-decoration-color: var(--dash); text-underline-offset: 3px; }
 .link-btn:hover { text-decoration-color: var(--ink); }
+
+/* Password fields: Still's own eye (the system one in Windows moves the caret when clicked). */
+input::-ms-reveal, input::-ms-clear { display: none; }
+.secret-field { position: relative; display: flex; align-items: center; }
+.secret-field > input { flex: 1; min-width: 0; padding-right: 32px; }
+.secret-eye { position: absolute; right: 4px; display: grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
+.secret-eye:hover { color: var(--ink); background: var(--hover); }
+.secret-eye:disabled { opacity: .4; cursor: default; }
+
+/* Feedback right beside the action it's about; errors stand out in red. */
+.form-notice { margin: 8px 0 0; padding: 8px 10px; border-radius: 6px; font-size: 12px; color: var(--ink); background: var(--hover); border-left: 3px solid var(--muted); }
+.form-notice.is-error { color: var(--red); background: color-mix(in srgb, var(--red) 9%, transparent); border-left-color: var(--red); }
+.copy-btn { display: inline-flex; align-items: center; gap: 4px; }
+.copy-btn.is-copied { color: var(--green, var(--ink)); }
+.copy-btn.is-failed { color: var(--red); }

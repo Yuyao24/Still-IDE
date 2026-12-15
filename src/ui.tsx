@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
-import { Braces, Coffee, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
+import { createContext, useContext, type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
+import { Braces, Coffee, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
 
 export const IconContext = createContext(1.5)
 export function Icon({ glyph: Glyph, size = 15, className }: { glyph: LucideIcon; size?: number; className?: string }) {
@@ -250,4 +250,28 @@ export function LayoutIcon({ part, on }: { part: 'left' | 'bottom' | 'right' | '
       </>}
     </>}
   </svg>
+}
+
+/** A password-style field with its own show/hide eye. The eye never takes focus, so the caret
+ *  (and any selection) stays exactly where it was in the text. */
+export function SecretInput({ className = '', ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+  const [shown, setShown] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
+  const toggle = () => {
+    const field = input.current
+    const start = field?.selectionStart ?? null, end = field?.selectionEnd ?? null, focused = document.activeElement === field
+    setShown(value => !value)
+    requestAnimationFrame(() => {
+      if (!field || !focused || start === null || end === null) return
+      field.focus()
+      field.setSelectionRange(start, end)
+    })
+  }
+  return <span className="secret-field">
+    <input ref={input} className={className} type={shown ? 'text' : 'password'} {...props} />
+    <button type="button" className="secret-eye" tabIndex={-1} title={shown ? 'Hide' : 'Show'} aria-label={shown ? 'Hide' : 'Show'} aria-pressed={shown}
+      onMouseDown={event => event.preventDefault()} onClick={toggle} disabled={props.disabled}>
+      <Icon glyph={shown ? EyeOff : Eye} size={14} />
+    </button>
+  </span>
 }

@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { invoke } from '@tauri-apps/api/core'
 import { ChevronDown, ChevronRight, Database as DatabaseGlyph, Download, KeyRound, Play, Plus, RefreshCw, Table2, Trash2, Eye } from 'lucide-react'
 import { save } from '@tauri-apps/plugin-dialog'
-import { Icon, IconButton } from './ui'
+import { Icon, IconButton, SecretInput } from './ui'
 import { desktop, launcher } from './bridge'
 
 export interface DbConnection { id: string; label: string; kind: 'sqlite' | 'postgres'; path?: string; url?: string; key?: string; source: 'file' | 'env' | 'saved' }
@@ -185,7 +185,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
       </div>
       {adding && <form className="db-add" onSubmit={add}>
         <input className="field" placeholder="postgres://user@localhost:5432/shop" value={form.url} onChange={event => setForm({ ...form, url: event.target.value })} aria-label="Postgres address" spellCheck={false} autoFocus />
-        <input className="field" type="password" placeholder="Password (optional)" value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} aria-label="Password" />
+        <SecretInput className="field" placeholder="Password (optional)" value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} aria-label="Password" />
         <p className="help">The password is kept in the system keychain, not in Still’s settings.</p>
         <div className="flex justify-end gap-2"><button type="button" className="text-btn" onClick={() => setAdding(false)}>Cancel</button><button type="submit" className="text-btn primary">Add</button></div>
       </form>}

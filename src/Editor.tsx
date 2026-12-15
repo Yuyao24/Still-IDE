@@ -735,7 +735,10 @@ function testGutter(run: (id: string) => void) {
 
 /** Lezer marks code it can't parse with error nodes; show them as syntax errors. */
 function syntaxErrors(state: EditorState): EditorDiagnostic[] {
-  const tree = ensureSyntaxTree(state, state.doc.length, 300) ?? syntaxTree(state)
+  // A partial tree ends with made-up errors where parsing stopped; report nothing until the whole
+  // file is parsed (the linter runs again when the background parser finishes).
+  const tree = ensureSyntaxTree(state, state.doc.length, 1500)
+  if (!tree) return []
   const found: EditorDiagnostic[] = []
   tree.iterate({
     enter: node => {
@@ -869,7 +872,7 @@ export interface EditorHandle {
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
-export interface EditorMemory { state?: EditorState; top?: number; left?: number }
+export interface EditorMemory { state?: EditorState; top?: number; left?: number; scroll?: StateEffect<unknown> }
 interface Props {
   path: string
   text: string
@@ -917,7 +920,7 @@ interface Props {
   serverUri?: string
 }
 
-function handleFor(editor: EditorView, path: string): EditorHandle {
+function handleFor(editor: EditorView, path: string, lineLimit: () => number = () => 0): EditorHandle {
   const copy = () => {
     const text = editor.state.selection.ranges.map(range => editor.state.sliceDoc(range.from, range.to)).join('\n')
     if (text) void clipboard.write(text).catch(() => {})
@@ -962,12 +965,22 @@ function handleFor(editor: EditorView, path: string): EditorHandle {
       const changes: { from: number; to?: number; insert?: string }[] = []
       const doc = editor.state.doc
       const heads = new Set(editor.state.selection.ranges.map(range => doc.lineAt(range.head).number))
+      // Spaces at the end of a comment (or inside a multi-line string) are kept: they're text, not
+      // code. A comment line that runs past the line guide is still trimmed.
+      const limit = lineLimit()
+      const tree = trim ? ensureSyntaxTree(editor.state, doc.length, 400) ?? syntaxTree(editor.state) : null
+      const inText = (line: { from: number; to: number; length: number }) => {
+        if (!tree || (limit > 0 && line.length > limit)) return false
+        const node = tree.resolveInner(line.to, -1)
+        if (/Comment|Docstring/.test(node.name)) return true
+        return /String|Template/.test(node.name) && node.from < line.from && node.to > line.to
+      }
       if (trim) for (let number = 1; number <= doc.lines; number++) {
         const line = doc.line(number)
         const match = /[ \t]+$/.exec(line.text)
         // Leave the line being typed on alone, so the caret doesn't jump back.
         // Including an empty line you just indented with Tab: its indent stays until you leave it.
-        if (match && !heads.has(number)) changes.push({ from: line.from + match.index, to: line.to })
+        if (match && !heads.has(number) && !(match.index > 0 && inText(line))) changes.push({ from: line.from + match.index, to: line.to })
       }
       if (finalNewline && doc.length && doc.sliceString(doc.length - 1) !== '\n') changes.push({ from: doc.length, insert: '\n' })
       if (changes.length) editor.dispatch({ changes, userEvent: 'input.tidy' })
@@ -1122,15 +1135,24 @@ export default function Editor(props: Props) {
     else if (current.readOnly) extensions.push(...readOnly)
     const line = current.initialLine ?? 1
     const initialPosition = source.split('\n').slice(0, line - 1).reduce((sum, item) => sum + item.length + 1, 0)
+    const memory = current.memory
     const editor = new EditorView({
       parent: host.current,
-      state: current.memory?.state ?? EditorState.create({ doc: source, extensions, selection: { anchor: Math.min(initialPosition, source.length) } }),
+      state: memory?.state ?? EditorState.create({ doc: source, extensions, selection: { anchor: Math.min(initialPosition, source.length) } }),
+      // Come back to the exact line that was at the top, not to the caret (or the end of the file).
+      scrollTo: memory?.state ? memory.scroll : undefined,
     })
-    if (current.memory?.state) {
-      // Restored states keep their old configuration; bring it up to date.
-      editor.dispatch({ effects: [configuration.reconfigure(configure(current.options, current.path)), serverSlot.reconfigure(serverFor(current))] })
-      editor.scrollDOM.scrollTop = current.memory.top ?? 0
-      editor.scrollDOM.scrollLeft = current.memory.left ?? 0
+    if (memory?.state) {
+      // Restored states keep their old configuration; bring it up to date, without scrolling.
+      editor.dispatch({ effects: [configuration.reconfigure(configure(current.options, current.path)), serverSlot.reconfigure(serverFor(current)),
+        ...(memory.scroll ? [memory.scroll] : [])] })
+      if (!memory.scroll) {
+        const top = memory.top ?? 0, left = memory.left ?? 0
+        editor.scrollDOM.scrollTop = top
+        editor.scrollDOM.scrollLeft = left
+        // The first measure can clamp the position while line heights are still estimates.
+        requestAnimationFrame(() => { if (view.current === editor) { editor.scrollDOM.scrollTop = top; editor.scrollDOM.scrollLeft = left } })
+      }
     } else if (line > 1) {
       editor.dispatch({ effects: EditorView.scrollIntoView(initialPosition, { y: 'center' }) })
     }
@@ -1138,6 +1160,16 @@ export default function Editor(props: Props) {
     definitionHandlers.set(editor, () => callbacks.current.onDefinition?.())
     changeHandlers.set(editor, (line, event) => callbacks.current.onChangeMarker?.(line, event))
     let frame = 0
+    // Remember where the file was scrolled to as it happens, so switching tabs never reads a
+    // position from a pane that is already being torn down.
+    let settled = false
+    requestAnimationFrame(() => requestAnimationFrame(() => { settled = true }))
+    const remember = () => {
+      if (!memory || !settled || view.current !== editor) return
+      memory.top = editor.scrollDOM.scrollTop
+      memory.left = editor.scrollDOM.scrollLeft
+      memory.scroll = editor.scrollSnapshot()
+    }
     const report = () => {
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
@@ -1149,20 +1181,18 @@ export default function Editor(props: Props) {
       })
     }
     editor.scrollDOM.addEventListener('scroll', report, { passive: true })
+    editor.scrollDOM.addEventListener('scroll', remember, { passive: true })
     const resized = new ResizeObserver(report)
     resized.observe(editor.scrollDOM)
     report()
     current.onCursor(onCursor(editor))
-    current.handle(handleFor(editor, current.path))
+    current.handle(handleFor(editor, current.path, () => callbacks.current.options.rulers?.[0] ?? 0))
     return () => {
       cancelAnimationFrame(frame)
       resized.disconnect()
       editor.scrollDOM.removeEventListener('scroll', report)
-      if (current.memory) {
-        current.memory.state = editor.state
-        current.memory.top = editor.scrollDOM.scrollTop
-        current.memory.left = editor.scrollDOM.scrollLeft
-      }
+      editor.scrollDOM.removeEventListener('scroll', remember)
+      if (memory) memory.state = editor.state
       editor.destroy()
       view.current = null
       callbacks.current.handle(null)

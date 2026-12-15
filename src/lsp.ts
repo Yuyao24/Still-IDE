@@ -266,9 +266,12 @@ export async function startServer(host: LspHost, language: string, onExit: (log:
     // some servers (typescript-language-server) only publish them to clients that do.
     extensions: [{ clientCapabilities: { textDocument: { publishDiagnostics: { versionSupport: true, relatedInformation: true } } } }],
     notificationHandlers: {
-      'textDocument/publishDiagnostics': (lspClient, params: { uri: string; diagnostics: Published['items'] }) => {
+      'textDocument/publishDiagnostics': (lspClient, params: { uri: string; version?: number | null; diagnostics: Published['items'] }) => {
         const file = lspClient.workspace.getFile(params.uri) as StillFile | null
         if (!file) { published.delete(params.uri); return true }
+        // Results for an older version of the file (a missing bracket that's since been put back)
+        // would stick to the current text; the server sends fresh ones for the current version.
+        if (typeof params.version === 'number' && params.version !== file.version) return true
         published.set(params.uri, { doc: file.doc, items: params.diagnostics })
         for (const view of file.views) relint(view)
         return true

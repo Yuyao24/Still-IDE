@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Check, Code2, Copy, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
-import { type AppPaths, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
+import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
@@ -12,7 +12,7 @@ import { findUpdate } from './updates'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
-import { Icon, IconButton, Segmented, Toggle, useExitAnimation } from './ui'
+import { Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -861,7 +861,7 @@ function AiSettingsView() {
         void keys.set(key).then(() => { setHasKey(true); setMessage('Saved in the system keychain.') })
           .catch(error => { setMessage(notSaved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) })
       }}>
-        <label>Anthropic API key<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : 'sk-ant-…'} autoComplete="off" spellCheck={false} /></label>
+        <label>Anthropic API key<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : 'sk-ant-…'} autoComplete="off" spellCheck={false} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
           {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status().then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
@@ -908,7 +908,7 @@ function GithubSettings() {
       void keys.set(token, 'github').then(() => { setHasToken(true); setMessage('Saved in the system keychain.'); load() })
         .catch(error => { setMessage(notSaved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) })
     }}>
-      <label>GitHub token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
+      <label>GitHub token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save token</button>
         {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) }) }}>Remove token</button>}
@@ -946,7 +946,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
       void keys.set(key, provider).then(() => { setHasKey(true); setMessage('Saved in the system keychain.'); load() })
         .catch(error => { setMessage(notSaved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) })
     }}>
-      <label>{info.keyName}<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
+      <label>{info.keyName}<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasKey ? 'A key is saved. Paste a new one to replace it.' : info.placeholder} autoComplete="off" spellCheck={false} /></label>
       <div className="flex items-center gap-2">
         <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save key</button>
         {hasKey && <button className="text-btn" type="button" onClick={() => { void keys.set(null, provider).then(() => { setHasKey(false); setMessage('Key removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) }) }}>Remove key</button>}
@@ -1001,7 +1001,8 @@ function GithubAccount() {
   const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
+  const [message, setMessageState] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  const setMessage = (text: string, tone: 'ok' | 'error' = 'ok') => setMessageState(text ? { tone, text } : null)
   const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
   const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
@@ -1035,7 +1036,7 @@ function GithubAccount() {
         throw new Error(answer.state === 'denied' ? 'Sign-in was cancelled on GitHub.' : 'The code expired. Try again.')
       }
       if (!cancelled.current) throw new Error('The code expired. Try again.')
-    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error)) } finally {
+    } catch (error) { setDevice(null); setMessage(error instanceof Error ? error.message : String(error), 'error') } finally {
       if (flow) void invoke('github_device_cancel', { id: flow }).catch(() => {})
       setBusy(false)
     }
@@ -1054,7 +1055,7 @@ function GithubAccount() {
     setBusy(true); setMessage('')
     try {
       signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
-    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); throw error } finally {
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error), 'error'); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
     }
@@ -1062,7 +1063,7 @@ function GithubAccount() {
   async function signOut() {
     setBusy(true)
     try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
-    catch (error) { setMessage(String(error)) } finally { setBusy(false) }
+    catch (error) { setMessage(String(error), 'error') } finally { setBusy(false) }
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
@@ -1074,11 +1075,18 @@ function GithubAccount() {
     </div> : <>
       <div className="setting-row">
         <span className="setting-text"><span>Sign in through the browser</span>
-          <small>{device ? <>Enter <b className="device-code">{device.code}</b> at <a className="about-link" href={device.url} onClick={event => { event.preventDefault(); void invoke('open_external', { url: device.url }).catch(() => {}) }}>{device.url.replace('https://', '')}</a> (it's copied). Waiting for GitHub…</>
+          <small>{device ? 'Waiting for GitHub… approve the code below in your browser.'
             : (settings.githubClientId || builtInGithubClientId) ? 'Opens github.com with a short code to approve; nothing to paste.' : 'Needs a GitHub OAuth app’s Client ID below (a one-time setup).'}</small></span>
-        {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false) }}>Cancel</button>
+        {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false); setMessage('Sign-in cancelled. Nothing was changed.', 'error') }}>Cancel</button>
           : <button className="text-btn primary" disabled={busy || !desktop || !(settings.githubClientId || builtInGithubClientId)} onClick={() => { void browserSignIn() }}>Sign in with GitHub</button>}
       </div>
+      {device && <div className="device-panel" role="status">
+        <span className="device-label">Your code</span>
+        <b className="device-code">{device.code}</b>
+        <span className="help">Copied to your clipboard. Enter it at <a className="about-link" href={device.url} onClick={event => { event.preventDefault(); void invoke('open_external', { url: device.url }).catch(() => {}) }}>{device.url.replace('https://', '')}</a></span>
+        <CopyButton text={device.code} />
+      </div>}
+      {message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
       {!builtInGithubClientId && <details className="github-app-setup">
         <summary>OAuth app for browser sign-in</summary>
         <ol className="help">
@@ -1089,15 +1097,15 @@ function GithubAccount() {
         <label className="form-grid">Client ID<input className="field" value={settings.githubClientId} onChange={event => update({ githubClientId: event.target.value.trim() })} placeholder="Ov23li…" spellCheck={false} autoComplete="off" /></label>
       </details>}
       <form className="form-grid mt-3" onSubmit={event => { event.preventDefault(); void signIn().catch(() => {}) }}>
-        <label>Or paste a personal access token<input className="field" type="password" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
+        <label>Or paste a personal access token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
         <div className="flex items-center gap-2">
           <button className="text-btn" type="submit" disabled={!draft.trim() || busy || !desktop}>{busy && !device ? 'Signing in…' : 'Sign in with token'}</button>
           <span className="help">{desktop ? 'Fine-grained token with “Contents: read and write” on the repositories you push to (and “SSH signing keys: write” to sign commits).' : 'Available in the Still desktop app.'}</span>
         </div>
       </form>
     </>}
+    {account && message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
     {desktop && <SignedCommits login={account?.login ?? null} />}
-    {message && <p className="help mt-2" role="status">{message}</p>}
   </section>
 }
 
@@ -1140,7 +1148,7 @@ function SignedCommits({ login }: { login: string | null }) {
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
     <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
     {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
-    {action && <p className="help" role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
+    {action && <p className={action.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
     {signing?.enabled && protection.startsWith('needed: ') && <div className="signing-key">
       <p className="help" role="alert">Other accounts on this computer may be able to read the signing key file ({protection.slice('needed: '.length)}). Still hasn't changed it.</p>
@@ -1162,12 +1170,27 @@ function SignedCommits({ login }: { login: string | null }) {
       {view.offerAdd && signing && <>
         <p className="help">To add it yourself (if it isn’t already there): on GitHub, Settings → SSH and GPG keys → New SSH key, choose key type <b>Signing Key</b>, paste this public key, then come back and choose Check again.</p>
         <div className="path-box"><span className="truncate flex-1 font-mono text-[11px]">{signing.publicKey}</span>
-          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(signing.publicKey).then(() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })) }}>Copy</button>
+          <CopyButton text={signing.publicKey} onCopied={() => setAction({ tone: 'ok', text: 'Public key copied. It is safe to share; the private key never leaves this computer.' })} onFailed={() => setAction({ tone: 'error', text: 'Couldn’t copy. Select the key text above and copy it yourself.' })} />
           <button className="text-btn" onClick={() => { void invoke('open_external', { url: 'https://github.com/settings/ssh/new' }).then(() => setAction({ tone: 'ok', text: 'Opened GitHub’s “Add new SSH key” page in your browser. Choose key type “Signing Key”.' })).catch(() => setAction({ tone: 'error', text: 'Couldn’t open your browser. Go to github.com/settings/ssh/new.' })) }}>Open GitHub</button></div>
       </>}
     </div>}
-    {error && <p className="help" role="alert">{error}</p>}
+    {error && <p className="form-notice is-error" role="alert">{error}</p>}
   </>
+}
+
+/** A Copy button that says "Copied" on itself for a moment, so it's clear the click worked. */
+function CopyButton({ text, onCopied, onFailed }: { text: string; onCopied?: () => void; onFailed?: () => void }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const timer = useRef(0)
+  useEffect(() => () => clearTimeout(timer.current), [])
+  const copy = () => {
+    clearTimeout(timer.current)
+    void clipboard.write(text).then(() => { setState('copied'); onCopied?.() }).catch(() => { setState('failed'); onFailed?.() })
+      .finally(() => { timer.current = window.setTimeout(() => setState('idle'), 1800) })
+  }
+  return <button className={'text-btn copy-btn' + (state === 'copied' ? ' is-copied' : state === 'failed' ? ' is-failed' : '')} onClick={copy} aria-live="polite">
+    {state === 'copied' ? <><Icon glyph={Check} size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><Icon glyph={Copy} size={13} /> Copy</>}
+  </button>
 }
 
 function UpdateCheck() {

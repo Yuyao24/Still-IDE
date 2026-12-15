@@ -138,7 +138,20 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [binaries, setBinaries] = useState<Record<string, Uint8Array>>({})
   const [texResults, setTexResults] = useState<Record<string, TexResult>>({})
   const [texBusy, setTexBusy] = useState<string[]>([])
-  const [cursor, setCursor] = useState<Cursor>({ line: 1, column: 1 })
+  const [cursor, setCursorNow] = useState<Cursor>({ line: 1, column: 1 })
+  // Every caret move would re-render the whole IDE; while a key is held that makes the caret stutter.
+  // Moves are gathered and shown at most every 80ms (and once more when the key is let go).
+  const pendingCursor = useRef<{ next: Cursor | null; timer: number }>({ next: null, timer: 0 })
+  const setCursor = useCallback((next: Cursor) => {
+    const pending = pendingCursor.current
+    pending.next = next
+    if (pending.timer) return
+    pending.timer = window.setTimeout(() => {
+      pending.timer = 0
+      if (pending.next) { setCursorNow(pending.next); pending.next = null }
+    }, document.documentElement.classList.contains('caret-repeat') ? 80 : 0)
+  }, [])
+  useEffect(() => () => clearTimeout(pendingCursor.current.timer), [])
   // A single file opened on its own starts with just the editor.
   // Which bars are open carries over from the last project window (a single file opens without the sidebar).
   const [bars] = useState(() => { try { return JSON.parse(localStorage.getItem('still.bars') || 'null') as { side: Side | null; drawer: boolean } | null } catch { return null } })

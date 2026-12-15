@@ -431,10 +431,10 @@ function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { ro
   return <Modal title="Clone repository" onClose={onClose} wide>
     <form className="sheet-body form-grid" onSubmit={event => { event.preventDefault(); void submit() }}>
       <label>Repository URL<input className="field field-lg" value={url} onChange={event => setUrl(event.target.value)} placeholder="https://github.com/owner/repo.git or git@host:owner/repo.git" autoFocus spellCheck={false} /></label>
+      {error && <p className="form-error" role="alert">{error}</p>}
       <label>Folder name<input className="field" value={name} onChange={event => setName(event.target.value)} placeholder={guess || 'repository'} spellCheck={false} /></label>
       <Location root={root} homeDir={homeDir} custom={custom} setCustom={setCustom} onChooseRoot={() => {}} />
       {log && <pre className="clone-log">{log.replace(/\r/g, '\n').split('\n').filter(Boolean).slice(-8).join('\n')}</pre>}
-      {error && <p className="form-error" role="alert">{error}</p>}
       <div className="sheet-actions">
         <button type="button" className="text-btn" onClick={onClose}>{running ? 'Hide' : 'Cancel'}</button>
         <button type="submit" className="text-btn primary" disabled={running || !url.trim() || !(custom || root)}>{running ? 'Cloning…' : 'Clone'}</button>
