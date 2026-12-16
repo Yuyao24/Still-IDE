@@ -58,7 +58,7 @@ import type { TerminalSession } from './Terminal'
 const Terminal = lazy(() => import('./Terminal'))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
-import { applyEdit, applyExternal, ConflictError, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markSaved as markSavedIf, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
+import { applyEdit, applyExternal, ConflictError, discardedBy, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markSaved as markSavedIf, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 
@@ -1464,10 +1464,21 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   function restoreVersion(path: string, text: string) {
     setFullView(null)
-    const apply = () => { if (tabsRef.current.find(tab => tab.id === latest.current.selected)?.path === path) editor.current?.replaceAll(text) }
+    const apply = () => {
+      const open = tabsRef.current.find(tab => tab.id === latest.current.selected)
+      if (open?.path !== path) return
+      // A notebook view has no text editor to undo in: the version goes through the tab store, after any
+      // waiting edit, so nothing typed a moment ago is overwritten.
+      if (isNotebookPath(path) && !open.diff) {
+        const flush = flushPendingFor([path])
+        if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+        const current = tabsRef.current.find(tab => tab.id === open.id)
+        if (current) edited(current, text, current.contents)
+      } else editor.current?.replaceAll(text)
+    }
     if (active?.path === path) requestAnimationFrame(apply)
     else void openFile(path).then(() => setTimeout(apply, 350))
-    notify('Restored the earlier version in the editor. Save to keep it, or undo to go back.')
+    notify(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
   }
 
   function searchFor(query: string) {
@@ -1698,7 +1709,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       { label: 'Revert this ' + what, action: () => {
         const reverted = b.sliceString(0, chunk.fromB) + a.sliceString(chunk.fromA, Math.min(chunk.toA, a.length)) + b.sliceString(Math.min(chunk.toB, b.length))
         const handle = handles.current[pane]
-        if (handle) handle.replaceAll(reverted); else edited(tab, reverted)
+        if (handle) handle.replaceAll(reverted); else edited(tab, reverted, b.toString())
       } },
       ...(!remote && desktop ? [{ label: 'Stage just this ' + what, action: () => { void (async () => {
         try { await store(tab); await api.applyPatch(workspace.root, patch, true); notify('Staged.'); await refreshGit() }
@@ -2494,9 +2505,80 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   const cursorLine = useRef(1)
   cursorLine.current = cursor.line
+  // ---- Choosing between versions of a notebook (conflicts.ts) ----
+  const resolvingRef = useRef(new Set<string>())
+  const [resolving, setResolving] = useState<ReadonlySet<string>>(new Set())
+  const setResolvingNow = (id: string, on: boolean) => {
+    const next = new Set(resolvingRef.current)
+    if (on) next.add(id); else next.delete(id)
+    resolvingRef.current = next
+    setResolving(next)
+  }
+  /** Keeps one version (`keep`: a version's id, or null for the tab's own text). Every version thrown
+   *  away is first copied to local history, and the copy is checked; if any copy fails, nothing
+   *  changes and the person can try again or discard without a copy. The tab must still look as it did
+   *  when the choice started. The result isn't saved: `saved` stays as it was. */
+  async function resolveNotebook(tabId: string, keep: string | null, withoutCopy = false) {
+    if (resolvingRef.current.has(tabId)) return
+    const flush = flushPendingFor(tabsRef.current.filter(tab => tab.id === tabId).map(tab => tab.path))
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    const tab = tabsRef.current.find(item => item.id === tabId)
+    if (!tab || !hasConflict(tab)) return
+    const snapshot = { contents: tab.contents, theirs: (tab.theirs ?? []).map(item => item.id) }
+    const discarded = discardedBy(tab, keep)
+    const sensitive = tab.everSensitive !== false
+    const tooBig = discarded.some(text => new TextEncoder().encode(text).length > 2 * 1024 * 1024)
+    const askWithoutCopy = (why: string) => setDialog({
+      title: 'Discard without a copy?', danger: true, label: 'Discard for good',
+      description: why + ' The other version' + (discarded.length === 1 ? '' : 's') + ' of ' + fileName(tab.path) + ' would be gone for good.',
+      action: () => { void resolveNotebook(tabId, keep, true) },
+    })
+    if (!withoutCopy && discarded.length) {
+      // Copies that can't be kept are known up front: ask before anything changes.
+      if (remote || workspace.sample || !desktop) { askWithoutCopy('Local history isn\u2019t available for this project.'); return }
+      if (sensitive) { askWithoutCopy('This file may hold secrets, so Still keeps no history of it.'); return }
+      if (tooBig) { askWithoutCopy('A version is larger than 2 MB, the most local history keeps.'); return }
+    }
+    setResolvingNow(tabId, true)
+    try {
+      if (!withoutCopy) {
+        for (const text of discarded) {
+          const kept = await history.save(workspace.root, tab.path, text, false).then(saved => saved || history.list(workspace.root, tab.path)
+            .then(list => list.length ? history.read(workspace.root, tab.path, list[0].id) : null)
+            .then(newest => newest === text), () => false)
+          if (!kept) {
+            setDialog({
+              title: 'Couldn\u2019t keep a copy', label: 'Try again', description: 'Still couldn\u2019t copy a version of ' + fileName(tab.path) + ' to local history, so nothing changed.',
+              action: () => { void resolveNotebook(tabId, keep) },
+              secondary: { label: 'Discard without a copy', action: () => askWithoutCopy('The copy failed.') },
+            })
+            return
+          }
+        }
+      }
+      let stale = false
+      commitTabs(previous => previous.map(item => {
+        if (item.id !== tabId) return item
+        const next = resolveConflict(item, keep, snapshot)
+        if (!next) { stale = true; return item }
+        return next
+      }))
+      if (stale) notify(fileName(tab.path) + ' changed while you were choosing. Look again, then choose.')
+    } finally { setResolvingNow(tabId, false) }
+  }
+
   /** A pane changed a tab's text. `base` is the text that pane last saw: for a notebook, an edit made
    *  against older text doesn't overwrite newer text but waits as a version to choose from (conflicts.ts). */
-  function edited(tab: Tab, contents: string, base?: string) {
+  function edited(tab: Tab, contents: string, base: string) {
+    // A pane handing over text after its tab closed (it should have been collected first): never
+    // dropped silently. A copy goes to local history where it can be kept.
+    if (!tabsRef.current.some(item => item.id === tab.id)) {
+      if (contents !== base) {
+        if (!remote && !workspace.sample) void history.save(workspace.root, tab.path, contents, tab.everSensitive !== false).catch(() => {})
+        notify('Changes to ' + fileName(tab.path) + ' arrived after its tab closed.' + (!remote && !workspace.sample && tab.everSensitive === false ? ' A copy is in its local history.' : ' They couldn\u2019t be kept.'))
+      }
+      return
+    }
     // Committed at once, so a save in the same moment (a notebook flushing on Ctrl+S) sees the new text.
     commitTabs(previous => previous.map(item => item.id === tab.id ? applyEdit(item, contents, base) : item))
     // One timeline mark per burst of typing: a new mark after a pause or a jump elsewhere in the file.
@@ -2870,7 +2952,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       },
       onCursor: (next: Cursor) => { if (focusedRef.current === pane) setCursor(next) },
       onBlur: () => { if (settings.autoSave === 'blur') void store(tabsRef.current.find(item => item.id === tab.id)).catch(notify) },
-      onEdit: (contents: string) => edited(tab, contents),
+      onEdit: (contents: string, base: string) => edited(tab, contents, base),
       base: !tab.diff && !remote ? heads[tab.path] ?? null : null,
       check: desktop && !remote && !tab.diff && language(tab.path) === 'Python' ? (text: string) => editorSupport.checkPython(workspace.root, text, tab.path, settings.lintWithRuff) : undefined,
       onIssues: (issues: LiveIssue[]) => {
@@ -2923,7 +3005,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     </div>
     if (!kind || view === 'edit') return <Editor {...props} />
     if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
-      why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={text => edited(tab, text)} />
+      why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveNotebook(tab.id, keep) }} />
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
@@ -3442,7 +3525,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       const tab = tabs.find(item => item.id === mergeFor)
       if (!tab) return null
       return <FullView title={'Merge · ' + fileName(tab.path)} project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
-        <MergeEditor rootPath={workspace.root} path={tab.path} text={tab.contents} editorOptions={editorOptions} onChange={text => edited(tab, text)}
+        <MergeEditor rootPath={workspace.root} path={tab.path} text={tab.contents} editorOptions={editorOptions} onChange={text => edited(tab, text, tab.contents)}
           onResolved={() => { void (async () => {
             await store(tabsRef.current.find(item => item.id === tab.id))
             await api.stage(workspace.root, { path: tab.path, index: 'U', worktree: 'U' }, false)

@@ -53,6 +53,29 @@ for (const name of ['closePane', 'setDocView', 'finishMove', 'deleteEntry', 'uns
 }
 check('the window close collects pending pane text first', /onCloseRequested\(async event => \{\s*if \(windowCloseApproved\.current\) return\s*const flush = flushPendingFor\(null\)/.test(source))
 
+// Every edit names the text it was made on, so an edit against older text can't overwrite newer text.
+const editedCalls = []
+for (const match of source.matchAll(/(?<![\w.])edited\(/g)) {
+  if (/function edited\($/.test(source.slice(Math.max(0, match.index - 9), match.index + 7))) continue
+  let depth = 0, commas = 0, at = match.index + 'edited('.length
+  for (; at < source.length; at++) {
+    const char = source[at]
+    if ('([{'.includes(char)) depth++
+    else if (')]}'.includes(char)) { if (depth === 0) break; depth-- }
+    else if (char === ',' && depth === 0) commas++
+  }
+  editedCalls.push({ line: source.slice(0, match.index).split('\n').length, args: commas + 1 })
+}
+check('every edited( call passes a base', editedCalls.length >= 5 && editedCalls.every(call => call.args === 3), JSON.stringify(editedCalls))
+check('edited requires a base', /function edited\(tab: Tab, contents: string, base: string\)/.test(source))
+
+const notebook = readFileSync(root + 'src/Notebook.tsx', 'utf8')
+check('Notebook sends every edit with the text it was made on', /const base = sent\.current\s*\n\s*sent\.current = out\s*\n\s*onChangeRef\.current\(out, base\)/.test(notebook))
+check('Notebook unmount hands over waiting edits, then stops answering, then unregisters', /return \(\) => \{ flushRef\.current\(\); mounted\.current = false; unregister\(\) \}/.test(notebook))
+check('Notebook cells ignore their own sync and keep it out of undo', /if \(!syncing\.current\) latest\.current\.onChange/.test(notebook) && /Transaction\.addToHistory\.of\(false\)/.test(notebook))
+const editor = readFileSync(root + 'src/Editor.tsx', 'utf8')
+check('Editor reads the base before replacing it', /const base = emitted\.current \?\? callbacks\.current\.text\s*\n\s*emitted\.current = text\s*\n\s*callbacks\.current\.onEdit\(text, base\)/.test(editor))
+
 const failed = results.filter(ok => !ok).length
 console.log(`\n${results.length - failed} of ${results.length} checks passed.`)
 process.exit(failed ? 1 : 0)

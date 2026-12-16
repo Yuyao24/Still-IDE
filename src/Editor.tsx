@@ -923,7 +923,8 @@ interface Props {
   readOnly?: boolean
   options: EditorOptions
   diagnostics: Diagnostic[]
-  onEdit: (text: string) => void
+  /** `base`: the text this editor last had from its owner, so an edit made against older text can be told apart. */
+  onEdit: (text: string, base: string) => void
   onCursor: (cursor: Cursor) => void
   onBlur?: () => void
   handle: (value: EditorHandle | null) => void
@@ -1113,11 +1114,16 @@ export default function Editor(props: Props) {
     const current = callbacks.current
     if (!host.current) return
     const source = normalize(current.diff?.after ?? current.text)
+    // A new file (or a restored state) forgets the last file's text: until the text effect below
+    // catches up, an edit's base is this file's text (see onEdit).
+    emitted.current = null
     const listener = EditorView.updateListener.of(update => {
       if (update.docChanged && !current.diff && !update.transactions.every(transaction => transaction.annotation(synced))) {
         const text = update.state.doc.toString()
+        // The base is read before it's replaced: the text this edit was made on.
+        const base = emitted.current ?? callbacks.current.text
         emitted.current = text
-        callbacks.current.onEdit(text)
+        callbacks.current.onEdit(text, base)
       }
       // Edits above a breakpoint move it; tell the owner where it went.
       if (update.docChanged && update.startState.field(breakpointField, false)?.size) {

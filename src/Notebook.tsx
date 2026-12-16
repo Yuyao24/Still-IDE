@@ -4,13 +4,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { EditorState } from '@codemirror/state'
+import { EditorState, Transaction } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import DOMPurify from 'dompurify'
 import { ChevronDown, ChevronUp, CirclePlay, Code2, Eraser, Play, Plus, RotateCcw, Square, Trash2, Type } from 'lucide-react'
 import { cellExtensions } from './Editor'
 import { renderMarkdown } from './Preview'
 import { desktop } from './bridge'
+import type { Theirs } from './conflicts'
 import { Icon, IconButton } from './ui'
 
 type Output =
@@ -55,11 +56,14 @@ function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: stri
   const view = useRef<EditorView | null>(null)
   const latest = useRef({ onChange, keys, onFocus })
   latest.current = { onChange, keys, onFocus }
+  // Set while the cell follows outside text, so that change isn't reported back as the person's edit
+  // (CodeMirror calls update listeners synchronously inside dispatch).
+  const syncing = useRef(false)
   useEffect(() => {
     if (!host.current) return
     const editor = new EditorView({
       parent: host.current,
-      state: EditorState.create({ doc: value, extensions: cellExtensions('cell.py', text => latest.current.onChange(text), ['Shift-Enter', 'Mod-Enter', 'Alt-Enter', 'Escape'].map(key => ({ key, run: () => latest.current.keys.find(item => item.key === key)?.run() ?? false })), () => latest.current.onFocus()) }),
+      state: EditorState.create({ doc: value, extensions: cellExtensions('cell.py', text => { if (!syncing.current) latest.current.onChange(text) }, ['Shift-Enter', 'Mod-Enter', 'Alt-Enter', 'Escape'].map(key => ({ key, run: () => latest.current.keys.find(item => item.key === key)?.run() ?? false })), () => latest.current.onFocus()) }),
     })
     view.current = editor
     if (autoFocus) editor.focus()
@@ -68,7 +72,10 @@ function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: stri
   // Text changed from outside (cleared, undone elsewhere): follow it.
   useEffect(() => {
     const editor = view.current
-    if (editor && editor.state.doc.toString() !== value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } })
+    if (!editor || editor.state.doc.toString() === value) return
+    syncing.current = true
+    try { editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value }, annotations: Transaction.addToHistory.of(false) }) }
+    finally { syncing.current = false }
   }, [value])
   return <div className="nb-editor" ref={host} />
 }
@@ -84,9 +91,18 @@ function OutputView({ output }: { output: Output }) {
   return <pre className="nb-out nb-result">{joined(data['text/plain'])}</pre>
 }
 
-export function Notebook({ text, path, rootPath, canRun, why, onChange }: { text: string; path: string; rootPath: string; canRun: boolean; why?: string; onChange: (text: string) => void }) {
-  const parsed = useMemo(() => parse(text), [])
-  const [book, setBook] = useState<Book | null>(typeof parsed === 'string' ? null : parsed)
+const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk', agent: 'Assistant\u2019s version', pane: 'Version from another view', restored: 'Version brought back from last time' }
+
+/** `onChange(text, base)`: `base` is the text this view last had from the tab, so an edit made against
+ *  older text can't overwrite newer text (see conflicts.ts). `theirs`: other versions waiting for a
+ *  choice, shown in a banner; `onResolve` keeps one (null keeps the text on screen). `registerFlush`
+ *  lets the editor collect edits still waiting for the debounce before it saves, closes or replaces. */
+export function Notebook({ text, path, rootPath, canRun, why, onChange, tabId, theirs, onResolve, registerFlush }: {
+  text: string; path: string; rootPath: string; canRun: boolean; why?: string; onChange: (text: string, base: string) => void
+  tabId?: string; theirs?: Theirs[]; onResolve?: (keep: string | null) => void; registerFlush?: (tabId: string, flush: () => void) => () => void
+}) {
+  const parsed = useMemo(() => parse(text), [text])
+  const [book, setBook] = useState<Book | null>(() => { const first = parse(text); return typeof first === 'string' ? null : first })
   const [current, setCurrent] = useState(0)
   const [editing, setEditing] = useState<string | null>(null)
   const [kernel, setKernel] = useState<'off' | 'starting' | 'idle' | 'busy' | 'dead'>('off')
@@ -107,24 +123,60 @@ export function Notebook({ text, path, rootPath, canRun, why, onChange }: { text
   const pending = useRef<{ timer: ReturnType<typeof setTimeout>; book: Book } | null>(null)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  /** The text last exchanged with the tab: sent by this view, or received from it. Every edit names it
+   *  as its base. */
+  const sent = useRef(text)
+  const emit = (next: Book) => {
+    const out = serialize(next)
+    const base = sent.current
+    sent.current = out
+    onChangeRef.current(out, base)
+  }
+  /** Hands the waiting edit to the tab now. */
+  const flushNow = () => {
+    const waiting = pending.current
+    if (!waiting) return
+    clearTimeout(waiting.timer)
+    pending.current = null
+    emit(waiting.book)
+  }
+  const flushRef = useRef(flushNow)
+  flushRef.current = flushNow
   useEffect(() => {
     if (!book || !changed.current) return
-    const timer = setTimeout(() => { pending.current = null; onChange(serialize(book)) }, 250)
+    const timer = setTimeout(() => { pending.current = null; emit(book) }, 250)
     pending.current = { timer, book }
     return () => clearTimeout(timer)
   }, [book])
+  // The editor asks for waiting edits before it saves, closes, switches view or replaces the text.
+  // Unmounting hands them over first, then stops answering, then unregisters.
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    const unregister = tabId && registerFlush ? registerFlush(tabId, () => { if (mounted.current) flushRef.current() }) : () => {}
+    return () => { flushRef.current(); mounted.current = false; unregister() }
+  }, [tabId, registerFlush])
   // Saving right after a run (or an edit) writes what's on screen: the waiting change goes to the tab first.
   useEffect(() => {
     const flush = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || !pending.current) return
-      clearTimeout(pending.current.timer)
-      const latestBook = pending.current.book
-      pending.current = null
-      onChangeRef.current(serialize(latestBook))
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return
+      flushRef.current()
     }
     addEventListener('keydown', flush, true)
     return () => removeEventListener('keydown', flush, true)
   }, [])
+  // The tab's text changed elsewhere (another pane, the disk, a choice between versions). Our own text
+  // coming back is ignored. A waiting edit goes first, against the text it was made on, so it can't
+  // overwrite the new text (it becomes a version to choose from); then the view shows the new text.
+  // The kernel keeps running.
+  useEffect(() => {
+    if (text === sent.current) return
+    flushRef.current()
+    sent.current = text
+    const next = parse(text)
+    changed.current = false
+    setBook(typeof next === 'string' ? null : next)
+  }, [text])
   function update(next: (book: Book) => Book) { changed.current = true; setBook(previous => previous ? next(previous) : previous) }
   const setCell = (cellId: string, change: (cell: Cell) => Cell) => update(value => ({ ...value, cells: value.cells.map(cell => cell.id === cellId ? change(cell) : cell) }))
 
@@ -205,7 +257,16 @@ export function Notebook({ text, path, rootPath, canRun, why, onChange }: { text
     setCurrent(index + by)
   }
 
-  if (!book) return <div className="nb"><p className="doc-message">{typeof parsed === 'string' ? parsed : ''} Use the Edit view to see the raw file.</p></div>
+  const versions = theirs ?? []
+  const banner = versions.length > 0 && <div className="nb-conflict" role="alert">
+    <p>This notebook changed somewhere else while you had unsaved changes. Both are kept: choose which to keep. The others are copied to local history first.</p>
+    <div className="nb-conflict-actions">
+      <button className="text-btn primary" disabled={!onResolve} onClick={() => { flushNow(); onResolve?.(null) }}>Keep mine</button>
+      {versions.map(item => <button key={item.id} className="text-btn" disabled={!onResolve} title={new Date(item.at).toLocaleTimeString()}
+        onClick={() => { flushNow(); onResolve?.(item.id) }}>Use {sourceNames[item.source].charAt(0).toLowerCase() + sourceNames[item.source].slice(1)}</button>)}
+    </div>
+  </div>
+  if (!book) return <div className="nb">{banner}<p className="doc-message">{typeof parsed === 'string' ? parsed : ''} Use the Edit view to see the raw file.</p></div>
   const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
 
   return <div className="nb">
@@ -216,6 +277,7 @@ export function Notebook({ text, path, rootPath, canRun, why, onChange }: { text
       <IconButton glyph={Eraser} label="Clear all outputs" onClick={() => update(value => ({ ...value, cells: value.cells.map(cell => ({ ...cell, outputs: [], execution_count: null })) }))} />
       <span className={'nb-status is-' + kernel}><i />{status}</span>
     </div>
+    {banner}
     <div className="nb-cells">
       {book.cells.map((cell, index) => {
         const queued = queue.includes(cell.id)
