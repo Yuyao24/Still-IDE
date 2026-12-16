@@ -22,6 +22,7 @@ use crate::{
     sensitive::{self, is_sensitive, is_still_file, relative_text, PathCheck},
     ssh,
     workspace::{self, relative, resolve, root, Result, FILE_LIMIT},
+    write_lock::{self, Held},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -268,7 +269,8 @@ fn write_error(base: &Path, error: WriteError) -> String {
 /// Carries out a write into an approved folder: the folder must still be the same folder (identity
 /// and place), any missing folders are made inside it without following links, and the file is only
 /// replaced if it is still the approved file.
-fn run_write(base: &Path, anchor_real: &Path, anchor_identity: Identity, folders: &[OsString], name: &OsString, expect: &Expect, contents: &[u8]) -> Result<()> {
+/// Replaces the file. Runs under the project-write lock (`_held`), which the caller took.
+fn run_write(_held: &Held, base: &Path, anchor_real: &Path, anchor_identity: Identity, folders: &[OsString], name: &OsString, expect: &Expect, contents: &[u8]) -> Result<()> {
     let anchor = safe_fs::open_dir(anchor_real).map_err(|_| CHANGED.to_string())?;
     if anchor.identity != anchor_identity || anchor.real != anchor_real {
         return Err(CHANGED.into());
@@ -361,6 +363,12 @@ pub struct Committed {
 }
 
 fn commit_local(ops: &Ops, base: &Path, project: &str, id: &str, now: Instant) -> Result<Committed> {
+    // The lock is taken before the operation is used up, so an approval survives a lock that can't
+    // be had. Nothing below takes it again: run_write is handed the proof instead.
+    write_lock::with_project_writes(|held| commit_locked(held, ops, base, project, id, now))
+}
+
+fn commit_locked(held: &Held, ops: &Ops, base: &Path, project: &str, id: &str, now: Instant) -> Result<Committed> {
     let op = ops.take(id, project, now)?;
     match op.kind {
         Kind::Read { asked, real, identity } => {
@@ -371,7 +379,7 @@ fn commit_local(ops: &Ops, base: &Path, project: &str, id: &str, now: Instant) -
             Ok(Committed { contents: Some(normalize(&read_opened(&mut opened)?)) })
         }
         Kind::Write { anchor_real, anchor_identity, folders, name, expect, contents } => {
-            run_write(base, &anchor_real, anchor_identity, &folders, &name, &expect, &contents)?;
+            run_write(held, base, &anchor_real, anchor_identity, &folders, &name, &expect, &contents)?;
             Ok(Committed { contents: None })
         }
         Kind::RemoteRead { .. } | Kind::RemoteWrite { .. } => Err(NO_LONGER_VALID.into()),
@@ -386,7 +394,13 @@ fn read_local(base: &Path, asked: &str) -> Result<String> {
     Ok(normalize(&read_opened(&mut opened)?))
 }
 
+/// The assistant's write. Reading the current text, comparing it with `previous` and writing all
+/// happen under the project-write lock, the same one the editor's save takes.
 fn write_local(base: &Path, asked: &str, contents: String, previous: Option<String>) -> Result<()> {
+    write_lock::with_project_writes(|held| write_locked(held, base, asked, contents, previous))
+}
+
+fn write_locked(held: &Held, base: &Path, asked: &str, contents: String, previous: Option<String>) -> Result<()> {
     let plan = plan_write(base, asked)?;
     if plan.check.sensitive {
         return Err(NEEDS_APPROVAL.into());
@@ -397,7 +411,7 @@ fn write_local(base: &Path, asked: &str, contents: String, previous: Option<Stri
         }
     }
     let bytes = with_line_endings(normalize(&contents), plan.crlf);
-    run_write(base, &plan.anchor.real.clone(), plan.anchor.identity, &plan.folders, &plan.name, &plan.expect, &bytes)
+    run_write(held, base, &plan.anchor.real.clone(), plan.anchor.identity, &plan.folders, &plan.name, &plan.expect, &bytes)
 }
 
 fn search_local(base: &Path, query: &str) -> Result<workspace::SearchResult> {
@@ -1075,5 +1089,93 @@ mod tests {
             Ok(_) => panic!("a file behind a junction leading out of the project was read"),
         }
         assert!(search_local(&base, MARKER).unwrap().matches.is_empty(), "neither .env nor the junction's file is searched");
+    }
+
+    type Racer = fn(&Path, &Ops, Option<&str>) -> Result<()>;
+
+    /// Runs `first` and `second` at the same moment, many times over, starting from "start\n". Each time
+    /// exactly one must succeed, and the file must hold that one's text. `setup` runs before the race
+    /// starts (to prepare an approval against "start\n") and its id is handed to both.
+    fn race(name: &str, setup: fn(&Path, &Ops) -> Option<String>, first: Racer, second: Racer, texts: [&str; 2]) {
+        use std::sync::{Arc, Barrier};
+        let project = Project::new(name);
+        for round in 0..20 {
+            project.file("notes.txt", "start\n");
+            let ops = Ops::default();
+            let base = project.base();
+            let id = setup(&base, &ops);
+            let start = Arc::new(Barrier::new(2));
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let runs: Vec<_> = [first, second]
+                    .into_iter()
+                    .map(|run| {
+                        let (base, ops, id, start) = (&base, &ops, id.as_deref(), start.clone());
+                        scope.spawn(move || { start.wait(); run(base, ops, id) })
+                    })
+                    .collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            let won: Vec<usize> = (0..2).filter(|at| results[*at].is_ok()).collect();
+            assert_eq!(won.len(), 1, "round {round}: {results:?}");
+            assert_eq!(project.read("notes.txt"), texts[won[0]], "round {round}");
+        }
+    }
+
+    fn no_setup(_: &Path, _: &Ops) -> Option<String> { None }
+
+    fn editor_save(base: &Path, _: &Ops, _: Option<&str>) -> Result<()> {
+        workspace::save_file(base.to_string_lossy().into(), "notes.txt".into(), "editor\n".into(), "start\n".into())
+    }
+
+    // R2: the editor's save and the assistant's write race on one file from the same text.
+    #[test]
+    fn an_editor_save_and_an_assistant_write_never_both_land() {
+        race("race-write", no_setup, editor_save, |base, _, _| write_local(base, "notes.txt", "assistant\n".into(), Some("start\n".into())), ["editor\n", "assistant\n"]);
+    }
+
+    // R3: the editor's save races an approved assistant change prepared against the same text.
+    #[test]
+    fn an_editor_save_and_an_approved_change_never_both_land() {
+        fn key(base: &Path) -> String { format!("local:{}", base.display()) }
+        // Approved against "start\n", before the race begins.
+        fn prepared(base: &Path, ops: &Ops) -> Option<String> {
+            prepare_local(ops, base, key(base), "write", "notes.txt", &payload_write("approved\n"), Instant::now()).unwrap().id
+        }
+        fn approved(base: &Path, ops: &Ops, id: Option<&str>) -> Result<()> {
+            commit_local(ops, base, &key(base), id.unwrap(), Instant::now()).map(|_| ())
+        }
+        let project = Project::new("race-commit-check");
+        project.file("notes.txt", "start\n");
+        let ops = Ops::default();
+        // On its own, an approved change still lands: commit_local takes the lock once, and
+        // run_write uses it without asking again.
+        let id = prepared(&project.base(), &ops);
+        approved(&project.base(), &ops, id.as_deref()).unwrap();
+        assert_eq!(project.read("notes.txt"), "approved\n");
+        race("race-commit", prepared, editor_save, approved, ["editor\n", "approved\n"]);
+    }
+
+    #[test]
+    fn an_assistant_write_waits_while_a_save_holds_the_lock() {
+        let project = Project::new("waits");
+        project.file("notes.txt", "start\n");
+        let base = project.base();
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = write_lock::with_project_writes(|_| {
+                let writer = scope.spawn(|| {
+                    let result = write_local(&base, "notes.txt", "assistant\n".into(), Some("start\n".into()));
+                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    result
+                });
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(!entered.load(std::sync::atomic::Ordering::SeqCst), "the write ran while the lock was held");
+                fs::write(project.path("notes.txt"), "someone else\n").unwrap();
+                Ok(writer)
+            })
+            .unwrap();
+            assert_eq!(writer.join().unwrap().unwrap_err(), DISK_CHANGED, "it saw the change made while it waited");
+        });
+        assert_eq!(project.read("notes.txt"), "someone else\n");
     }
 }

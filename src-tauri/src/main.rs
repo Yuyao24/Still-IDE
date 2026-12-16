@@ -31,6 +31,7 @@ mod run_env;
 mod safe_fs;
 mod sensitive;
 mod workspace;
+mod write_lock;
 
 use tauri::Manager;
 

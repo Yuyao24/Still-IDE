@@ -60,8 +60,9 @@ export function textHash(text: string) {
 /** Unsaved edits kept outside the project, so closing Still or a crash loses nothing. */
 /** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in backups from
  *  released versions). `unverified` (only on read): Rust couldn't check it, so it's restored only after
- *  Rust's own check of the file succeeds. */
-export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean }
+ *  Rust's own check of the file succeeds. `theirs`: a notebook's other versions waiting for a choice
+ *  (checked on the way back in; see conflicts.ts keptVersions). */
+export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean; theirs?: unknown }
 /** What a backup write did: entries not kept (`protected`: may hold secrets; `unreadable`) and paths kept
  *  without a check (project folder unavailable, or a check that couldn't run). */
 export interface BackupReport { dropped: { path: string; reason: 'protected' | 'unreadable' }[]; unverified: string[] }
