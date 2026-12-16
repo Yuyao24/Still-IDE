@@ -163,6 +163,8 @@ pub fn read_file(root_path: String, path: String) -> Result<String> {
     Ok(contents)
 }
 
+/// Saves an open file, but only if the disk still holds `previous`. The check and the write happen
+/// under the project-write lock, so a racing save or assistant write can't slip in between them.
 #[tauri::command]
 pub fn save_file(
     root_path: String,
@@ -170,7 +172,11 @@ pub fn save_file(
     contents: String,
     previous: String,
 ) -> Result<()> {
-    let full = resolve(&root(&root_path)?, &path)?;
+    crate::write_lock::with_project_writes(|held| save_locked(held, &root_path, &path, contents, &previous))
+}
+
+fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
+    let full = resolve(&root(root_path)?, path)?;
     let on_disk = fs::read_to_string(&full).map_err(err)?;
     if on_disk.replace("\r\n", "\n").replace('\r', "\n") != previous {
         return Err("The file changed on disk. Reopen it before saving.".into());
