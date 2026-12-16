@@ -300,3 +300,15 @@ jobs:
           ' "$base" "${{ github.run_number }}"
           cd .. && cat latest.json
           gh release upload latest latest.json --repo "$GITHUB_REPOSITORY" --clobber
+      # GitHub shows a release's publish date, which never changes while builds only swap its files.
+      # Turning it into a draft and publishing it again stamps it with this build's date. Downloads are
+      # unavailable for the second or two in between.
+      - name: Date the "Latest build" release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" --jq .id)
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=true > /dev/null
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F prerelease=true -f tag_name=latest --jq '"Published " + .published_at'
