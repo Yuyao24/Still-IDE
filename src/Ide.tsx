@@ -2542,18 +2542,23 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     setResolvingNow(tabId, true)
     try {
       if (!withoutCopy) {
-        for (const text of discarded) {
-          const kept = await history.save(workspace.root, tab.path, text, false).then(saved => saved || history.list(workspace.root, tab.path)
-            .then(list => list.length ? history.read(workspace.root, tab.path, list[0].id) : null)
-            .then(newest => newest === text), () => false)
-          if (!kept) {
-            setDialog({
-              title: 'Couldn\u2019t keep a copy', label: 'Try again', description: 'Still couldn\u2019t copy a version of ' + fileName(tab.path) + ' to local history, so nothing changed.',
-              action: () => { void resolveNotebook(tabId, keep) },
-              secondary: { label: 'Discard without a copy', action: () => askWithoutCopy('The copy failed.') },
-            })
-            return
-          }
+        // Each copy is saved, then all are checked together: a save reports false for a copy equal to
+        // the newest one, and two copies made in the same millisecond can share a name, so only reading
+        // them back shows every version is really there. They're all among the newest few.
+        let kept = true
+        for (const text of discarded) if (!await history.save(workspace.root, tab.path, text, false).then(() => true, () => false)) kept = false
+        if (kept) {
+          const newest = await history.list(workspace.root, tab.path).catch(() => [])
+          const texts = await Promise.all(newest.slice(0, discarded.length).map(item => history.read(workspace.root, tab.path, item.id).catch(() => null)))
+          kept = discarded.every(text => texts.includes(text))
+        }
+        if (!kept) {
+          setDialog({
+            title: 'Couldn\u2019t keep a copy', label: 'Try again', description: 'Still couldn\u2019t copy a version of ' + fileName(tab.path) + ' to local history, so nothing changed.',
+            action: () => { void resolveNotebook(tabId, keep) },
+            secondary: { label: 'Discard without a copy', action: () => askWithoutCopy('The copy failed.') },
+          })
+          return
         }
       }
       let stale = false
