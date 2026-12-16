@@ -187,7 +187,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
     for (let number = 2; ; number++) if (!taken.has((name.trim() + ' ' + number).toLowerCase())) return name.trim() + ' ' + number
   }
   /** Makes `id` the theme in use (in its light or dark slot when following the system). */
-  const use = (id: string, kind: Theme['kind']) => settings.followSystem ? (kind === 'dark' ? { darkTheme: id } : { lightTheme: id }) : { theme: id }
+  const themeSlots = (id: string, kind: Theme['kind']) => settings.followSystem ? (kind === 'dark' ? { darkTheme: id } : { lightTheme: id }) : { theme: id }
   function copyOf(source: Theme, name: string): Theme {
     const full = resolve(source).colors
     return {
@@ -208,12 +208,12 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
     }
     const existing = settings.customThemes.find(item => item.basedOn === theme.id && item.name === editedName(theme))
     if (existing) {
-      update({ customThemes: settings.customThemes.map(item => item.id === existing.id ? { ...item, colors: { ...item.colors, [key]: value } } : item), ...use(existing.id, existing.kind) })
+      update({ customThemes: settings.customThemes.map(item => item.id === existing.id ? { ...item, colors: { ...item.colors, [key]: value } } : item), ...themeSlots(existing.id, existing.kind) })
       return
     }
     const copy = copyOf(theme, editedName(theme))
     copy.colors = { ...copy.colors, [key]: value }
-    update({ customThemes: [...settings.customThemes, copy], ...use(copy.id, copy.kind) })
+    update({ customThemes: [...settings.customThemes, copy], ...themeSlots(copy.id, copy.kind) })
   }
   /** Puts colours back to the preset's; an edited copy with nothing left changed goes away. */
   function resetColors(keys: (keyof ThemeColors)[]) {
@@ -240,7 +240,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
   }
   function duplicate() {
     const copy = copyOf(theme, theme.name + ' copy')
-    update({ customThemes: [...settings.customThemes, copy], ...use(copy.id, copy.kind) })
+    update({ customThemes: [...settings.customThemes, copy], ...themeSlots(copy.id, copy.kind) })
   }
   function removeCustom() {
     const fallback = (kind: Theme['kind']) => base && base.kind === kind ? base.id : kind === 'dark' ? 'still-dark' : 'still-light'
@@ -257,8 +257,8 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       const imported = parseTheme(importText)
       // The same theme imported again is chosen, not added twice.
       const same = settings.customThemes.find(item => item.name === imported.name && item.kind === imported.kind && JSON.stringify(resolve(item).colors) === JSON.stringify(resolve(imported).colors))
-      if (same) update({ ...use(same.id, same.kind) })
-      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name) }], ...use(imported.id, imported.kind) })
+      if (same) update({ ...themeSlots(same.id, same.kind) })
+      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name) }], ...themeSlots(imported.id, imported.kind) })
       setImporting(false); setImportText('')
       notify(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
     } catch (error) { notify(error) }
