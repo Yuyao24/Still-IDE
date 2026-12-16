@@ -22,8 +22,6 @@
 
 /* Fallback tokens; the active theme overrides them on <html> at runtime. */
 :root {
-  /* Fine grey noise laid over soft gradients so they don't show steps (banding) on 8-bit screens. */
-  --dither: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 0 0 0 0 .035'/%3E%3C/filter%3E%3Crect width='128' height='128' filter='url(%23n)'/%3E%3C/svg%3E");
   color-scheme: light;
   --font-sans: "IBM Plex Sans", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
@@ -454,20 +452,14 @@ button.status-item:hover { color: var(--ink); }
 /* ---- Idle screen -------------------------------------------------------------- */
 .idle { position: fixed; inset: 0; z-index: 40; overflow: hidden; background: var(--editor); cursor: none; animation: fade 500ms var(--ease); }
 .idle-drift { position: absolute; inset: 0; overflow: hidden; }
-.idle-drift pre { position: absolute; top: 0; margin: 0; padding: 0; border: 0; background: none; font-family: var(--font-mono); line-height: 1.7; white-space: pre; max-width: 44ch; overflow: hidden; text-overflow: ellipsis; animation: idle-rise linear infinite; backface-visibility: hidden; }
+.idle-drift pre { position: absolute; top: 0; margin: 0; padding: 0; border: 0; background: none; font-family: var(--font-mono); line-height: 1.7; white-space: pre; max-width: 36ch; overflow: hidden; text-overflow: ellipsis; animation-name: idle-rise, idle-fade; animation-timing-function: linear; animation-iteration-count: infinite; backface-visibility: hidden; }
 @keyframes idle-rise { from { transform: translate3d(0, 105vh, 0); } to { transform: translate3d(0, -110%, 0); } }
 @keyframes drift { to { transform: translateY(-50%); } }
-/* Snippets passing behind the main one fade rather than vanish (a mask on the snippets, so the
-   page itself stays one flat colour with no banding); top and bottom soften into the page. */
 .idle-drift { contain: strict; }
-/* The drifting code fades at the top and bottom and behind the excerpt. Done with an overlay in the
-   background colour rather than a mask: masks over moving layers left dark seams on some GPUs. */
-.idle-veil { position: absolute; inset: 0; background:
-  radial-gradient(ellipse 40% 32% at 50% 50%, color-mix(in srgb, var(--editor) 75%, transparent) 35%, color-mix(in srgb, var(--editor) 52%, transparent) 55%, color-mix(in srgb, var(--editor) 24%, transparent) 75%, color-mix(in srgb, var(--editor) 7%, transparent) 90%, transparent 100%),
-  linear-gradient(to bottom, var(--editor) 0%, color-mix(in srgb, var(--editor) 62%, transparent) 5%, color-mix(in srgb, var(--editor) 25%, transparent) 10%, transparent 16%, transparent 58%, color-mix(in srgb, var(--editor) 25%, transparent) 66%, color-mix(in srgb, var(--editor) 62%, transparent) 75%, var(--editor) 84%); }
-/* The grain that hides banding in the veil's gradients: faint, and in the page's own tone. */
-.idle-veil::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: var(--dither); background-size: 128px 128px; }
-.paper::after { content: ''; position: absolute; inset: -90px -150px; z-index: -1; pointer-events: none; background: var(--dither); background-size: 128px 128px; -webkit-mask-image: radial-gradient(closest-side, #000 55%, transparent 100%); mask-image: radial-gradient(closest-side, #000 55%, transparent 100%); }
+/* The drifting code fades in at the bottom, out at the top and, in the middle lanes, while it passes
+   behind the excerpt: each snippet fades itself, so there is no overlay whose gradients could band. */
+@keyframes idle-fade { 0% { opacity: 0; } 14% { opacity: 1; } 86% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes idle-fade-middle { 0% { opacity: 0; } 14% { opacity: 1; } 34% { opacity: 1; } 47%, 55% { opacity: .1; } 68% { opacity: 1; } 86% { opacity: 1; } 100% { opacity: 0; } }
 .idle-hint { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); color: var(--muted); font-size: 12px; }
 .idle-center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 /* Only the code itself is centred: the file label sits above it and closing brackets hang below. */
@@ -671,7 +663,7 @@ select.field { padding-block: 5px; }
 .home { --home-gap: clamp(22px, 4.6vh, 48px); overflow: auto; display: flex; flex-direction: column; padding: clamp(16px, 5vh, 64px) 24px; background-color: var(--editor); background-image: radial-gradient(color-mix(in srgb, var(--muted) 17%, transparent) .9px, transparent 1.1px); background-size: 22px 22px; background-attachment: local; }
 .paper { position: relative; width: 100%; max-width: clamp(620px, 52vw, 760px); margin: auto; padding: clamp(18px, 3vh, 32px) 36px; display: flex; flex-direction: column; gap: var(--home-gap); animation: rise 260ms var(--ease); isolation: isolate; }
 /* The dot grid fades out softly behind the page instead of stopping at an edge. */
-.paper::before { content: ''; position: absolute; inset: -90px -150px; z-index: -1; pointer-events: none; background: radial-gradient(closest-side, var(--editor) 62%, color-mix(in srgb, var(--editor) 86%, transparent) 70%, color-mix(in srgb, var(--editor) 62%, transparent) 80%, color-mix(in srgb, var(--editor) 30%, transparent) 90%, transparent 100%); }
+.paper::before { content: ''; position: absolute; inset: -90px -150px; z-index: -1; pointer-events: none; background: radial-gradient(closest-side, var(--editor) 62%, color-mix(in srgb, var(--editor) 70%, transparent) 80%, transparent 100%); }
 .paper-hero h1 { font-size: clamp(26px, 3.4vh, 32px); font-weight: 600; letter-spacing: -.03em; line-height: 1.1; }
 .paper-hero p { margin-top: 8px; font-size: 14px; color: var(--muted); }
 .paper-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: clamp(14px, 2.4vh, 22px); }
@@ -1914,3 +1906,5 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-foot .paper-btn { min-width: 120px; }
 @media (max-width: 900px) { .intro { grid-template-columns: 1fr; } .intro-side { display: none; } }
 .reduce-motion .intro-sat, .reduce-motion .intro-steps::after { transition: none; }
+
+.idle-drift pre.is-middle { animation-name: idle-rise, idle-fade-middle; }
