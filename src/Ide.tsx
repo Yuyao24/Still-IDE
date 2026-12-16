@@ -3296,7 +3296,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
                 {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
                 <span>{fileName(tab.path)}{tab.diff && (tab.staged ? ' · staged' : ' · diff')}</span>
               </button>
-              <IconButton glyph={dirty(tab) ? Circle : X} className={'tab-close' + (dirty(tab) ? ' dirty' : '')} label={(dirty(tab) ? 'Unsaved. Close ' : 'Close ') + fileName(tab.path)} size={dirty(tab) ? 7 : 12} onClick={() => closeTab(tab)} />
+              {dirty(tab)
+                // Unsaved: a dot that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
+                ? <button type="button" className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
+                    <Icon glyph={Circle} size={7} className="tab-dot" /><Icon glyph={X} size={12} className="tab-x" />
+                  </button>
+                : <IconButton glyph={X} className="tab-close" label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
             </div>)}
             {tabSlider.bar}
             <IconButton glyph={Plus} className="tab-add" label="Find and open a file" onClick={() => openPalette('')} />
