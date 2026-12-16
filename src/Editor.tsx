@@ -386,6 +386,41 @@ const remeasureOnFont = ViewPlugin.fromClass(class {
   destroy() { removeEventListener('still-editor-font', this.refresh) }
 })
 
+/** How wide this file's code is, for centring it when the sidebar is hidden (Settings → Appearance → Layout).
+ *  The width follows the file: most of its lines (the 98th percentile, so one long URL or minified line doesn't
+ *  count), with tabs expanded, between 40 and 120 characters, plus the gutters. It is rounded up to 4 characters
+ *  and only shrinks by 8 or more, so it doesn't shift while typing. */
+const codeWidth = ViewPlugin.fromClass(class {
+  chars = 0
+  timer: ReturnType<typeof setTimeout> | undefined
+  constructor(readonly view: EditorView) { this.measure(); view.requestMeasure({ read: () => null, write: () => this.apply() }) }
+  update(update: ViewUpdate) {
+    if (update.docChanged) { clearTimeout(this.timer); this.timer = setTimeout(() => { this.measure(); this.apply() }, 400) }
+    else if (update.geometryChanged) this.apply()
+  }
+  measure() {
+    const doc = this.view.state.doc, tab = this.view.state.tabSize
+    const step = Math.max(1, Math.floor(doc.lines / 20000))
+    const lengths: number[] = []
+    for (let n = 1; n <= doc.lines; n += step) {
+      const text = doc.line(n).text
+      if (!text.trim()) continue
+      let width = 0
+      for (const ch of text.length > 400 ? text.slice(0, 400) : text) width = ch === '\t' ? width + tab - (width % tab) : width + 1
+      lengths.push(width)
+    }
+    lengths.sort((a, b) => a - b)
+    const typical = lengths.length ? lengths[Math.min(lengths.length - 1, Math.floor(lengths.length * 0.98))] : 80
+    const chars = Math.ceil(Math.min(120, Math.max(40, typical + 2)) / 4) * 4
+    if (chars > this.chars || this.chars - chars >= 8) this.chars = chars
+  }
+  apply() {
+    const gutters = this.view.dom.querySelector<HTMLElement>('.cm-gutters')?.offsetWidth ?? 0
+    this.view.dom.style.setProperty('--code-width', Math.round(gutters + this.chars * this.view.defaultCharacterWidth + 12) + 'px')
+  }
+  destroy() { clearTimeout(this.timer) }
+})
+
 /** With several cursors, or the moment their number changes (Alt+click, Esc back to one), cursors don't glide:
  *  CodeMirror reuses cursor elements in order, so a gliding one would slide across to some other cursor's place. */
 const caretGuard = ViewPlugin.fromClass(class {
@@ -763,7 +798,7 @@ function setup(): Extension {
   return [
     highlightSpecialChars(), history(), dropCursor(), EditorState.allowMultipleSelections.of(true),
     indentOnInput(), syntaxHighlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
-    crosshairCursor(), look, fadingScrollbars, remeasureOnFont, caretGuard,
+    crosshairCursor(), look, fadingScrollbars, remeasureOnFont, caretGuard, codeWidth,
     keymap.of([
       { key: 'F2', run: view => serverCommands.rename(view) || renameOccurrences(view) },
       { key: 'F12', run: view => { const handler = definitionHandlers.get(view); if (!handler) return false; handler(); return true } },

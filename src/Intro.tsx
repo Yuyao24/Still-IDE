@@ -1,7 +1,9 @@
-// The first-run introduction: a split screen. On the left, Still's mark with its satellites in orbit:
-// the dark square steps one corner of the inner square for each setup step (a full circle when
-// you're done) while the grey one keeps circling the frame. On the right, five short steps:
-// profile, import, appearance, editor and Git. Everything is optional and can be changed in Settings.
+// The first-run introduction: a split screen in two tones, the left half always the reverse of the
+// theme (ink on paper becomes paper on ink), so choosing light or dark flips both halves. On the left,
+// Still's mark with its satellites in orbit: the bright square steps one corner of the inner square for
+// each setup step (a full circle when you're done) while the grey one keeps circling the frame. On the
+// right, five short steps joined by a line that fills as you go: profile, import, appearance, editor
+// and Git. Everything is optional and can be changed in Settings.
 import { useEffect, useState } from 'react'
 import { useSettings } from './settings'
 import { presets, resolve } from './themes'
@@ -14,7 +16,7 @@ const STEPPED: [number, number][] = [[227, 73], [227, 227], [73, 227], [73, 73],
 // The grey one: around the outer frame, pausing at each corner and midpoint.
 const AROUND: [number, number][] = [[0, 190], [0, 300], [150, 300], [300, 300], [300, 150], [300, 0], [150, 0], [0, 0], [0, 110]]
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
-const THEMES = ['still-light', 'still-dark', 'github-light', 'one-dark', 'nord', 'catppuccin-latte']
+const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
 export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
   const { settings, update } = useSettings()
@@ -41,12 +43,18 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   const [bx, by] = STEPPED[step]
   const [gx, gy] = AROUND[lap % AROUND.length]
   const themeFor = (id: string) => presets.find(theme => theme.id === id)
+  // Light, dark or the system's choice. Picking a theme also makes it that mode's theme, so switching
+  // modes later (here or in Settings) comes back to it.
+  const mode: 'light' | 'dark' | 'system' = settings.followSystem ? 'system' : themeFor(settings.theme)?.kind === 'dark' ? 'dark' : 'light'
+  const setMode = (to: typeof mode) => update(to === 'system' ? { followSystem: true } : { followSystem: false, theme: to === 'dark' ? settings.darkTheme : settings.lightTheme })
   const pickTheme = (id: string) => {
     const theme = themeFor(id)
     if (!theme) return
-    update(settings.followSystem ? (theme.kind === 'dark' ? { darkTheme: id } : { lightTheme: id }) : { theme: id })
+    const forKind = theme.kind === 'dark' ? { darkTheme: id } : { lightTheme: id }
+    update(settings.followSystem ? forKind : { ...forKind, theme: id })
   }
-  const currentTheme = settings.followSystem ? null : settings.theme
+  const isPicked = (id: string) => settings.followSystem ? id === settings.lightTheme || id === settings.darkTheme : settings.theme === id
+  const shownThemes = mode === 'system' ? [...THEMES.light, ...THEMES.dark] : THEMES[mode]
 
   return <div className={'intro' + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
     <aside className="intro-side">
@@ -56,7 +64,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
         <i className="intro-middle" />
         <i className="intro-core" />
         <i className="intro-sat is-grey" style={{ left: gx, top: gy }} />
-        <i className="intro-sat is-dark" style={{ left: bx, top: by }} />
+        <i className="intro-sat is-bright" style={{ left: bx, top: by }} />
       </div>
       <div className="intro-hello">
         <b>{name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
@@ -65,7 +73,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
     </aside>
 
     <div className="intro-main">
-      <nav className="intro-steps" aria-label="Setup steps">
+      <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1) } as React.CSSProperties}>
         {STEPS.map((label, index) => <button key={label} className={(index === step ? 'is-current' : '') + (index <= reached ? ' is-reached' : '')} aria-current={index === step ? 'step' : undefined} onClick={() => go(index)}>
           <i />{label}
         </button>)}
@@ -101,10 +109,13 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
 
         {step === 2 && <>
           <h1>Appearance</h1>
-          <p>A theme and how roomy the interface is. Settings → Appearance has more themes and lets you make your own.</p>
+          <p>Light or dark, a theme and how roomy the interface is. Settings → Appearance has more themes and lets you make your own.</p>
+          <span className="intro-label intro-label-first">Mode</span>
+          <Choice value={mode} onChange={setMode} options={[['light', 'Light'], ['dark', 'Dark'], ['system', 'Match the system']]} />
+          <span className="intro-label">Theme</span>
           <div className="intro-themes">
-            {THEMES.map(id => { const theme = themeFor(id); if (!theme) return null; const c = resolve(theme).colors
-              return <button key={id} className={'intro-theme' + (currentTheme === id ? ' is-picked' : '')} style={{ background: c.editor, color: c.ink }} onClick={() => pickTheme(id)} aria-pressed={currentTheme === id}>
+            {shownThemes.map(id => { const theme = themeFor(id); if (!theme) return null; const c = resolve(theme).colors
+              return <button key={id} className={'intro-theme' + (isPicked(id) ? ' is-picked' : '')} style={{ background: c.editor, color: c.ink }} onClick={() => pickTheme(id)} aria-pressed={isPicked(id)}>
                 <span className="intro-theme-lines"><i style={{ background: c.keyword, width: 54 }} /><i style={{ background: c.ink, width: 80, opacity: .55 }} /><i style={{ background: c.string, width: 38 }} /></span>
                 <span className="intro-theme-name">{theme.name}</span>
               </button> })}

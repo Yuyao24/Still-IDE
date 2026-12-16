@@ -12,7 +12,6 @@ import { StillMark } from './Mark'
 import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
-import { TaskList, TasksSheet, type Task } from './Tasks'
 import { Icon, IconButton, Menu, Modal, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
 
 export interface OpenOptions { venv?: boolean; file?: string; line?: number }
@@ -47,8 +46,6 @@ export default function Home(props: Props) {
   const { theme, settings } = useSettings()
   const entries = useJournal()
   const [journalOpen, setJournal] = useState(false)
-  const [tasksOpen, setTasksOpen] = useState(false)
-  const openTask = (task: Task) => { if (task.link) void open(task.link.root, { path: task.link.path, line: task.link.line, time: Date.now() }) }
   const [state, setState] = useState<HomeState | null>(null)
   const [servers, setServers] = useState<SshOverview | null>(null)
   const [homeDir, setHomeDir] = useState('')
@@ -116,7 +113,7 @@ export default function Home(props: Props) {
 
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
-      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || tasksOpen || overlayOpen('.modal-backdrop, .intro')) return
+      if (creating || cloning || editingHost || remoteHost || connecting || journalOpen || overlayOpen('.modal-backdrop, .intro')) return
       const meta = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
       if (meta && key === 'n') { event.preventDefault(); setCreating(true) }
@@ -249,11 +246,6 @@ export default function Home(props: Props) {
           </button>
         </section>}
 
-        <section className="home-tasks" aria-label="Tasks">
-          <div className="home-tasks-head"><h2>Tasks</h2><button className="calm-more" onClick={() => setTasksOpen(true)}>All tasks</button></div>
-          <TaskList groups={['Today', 'This week']} folded={['This week']} onOpen={openTask} />
-        </section>
-
         {/* Projects: the line beside the heading is the search box; it drops into place as you type. */}
         <section className="home-projects">
           <div className={'proj-head' + (searching || filter ? ' is-searching' : '')}>
@@ -307,7 +299,6 @@ export default function Home(props: Props) {
         if (settings.journal) journal.add({ kind: 'clone', project: path.split(/[\\/]/).filter(Boolean).at(-1) ?? path, root: path, text: 'Cloned ' + (path.split(/[\\/]/).filter(Boolean).at(-1) ?? path) })
         void open(path)
       }} />}
-    {tasksOpen && <TasksSheet onClose={() => setTasksOpen(false)} onOpen={task => { setTasksOpen(false); openTask(task) }} />}
     {journalOpen && <JournalSheet onClose={() => setJournal(false)} onOpen={entry => { setJournal(false); void open(entry.root, entry.path ? { path: entry.path, line: 1, time: entry.time } : undefined) }} />}
     {editingHost && <HostDialog host={editingHost} onClose={() => setEditingHost(null)} onSaved={host => { void refresh(); setRemoteHost(host) }} />}
     {remoteHost && <OpenRemoteDialog host={remoteHost} onClose={() => setRemoteHost(null)} onOpen={path => props.onOpenRemote(remoteHost, path)} />}
@@ -474,14 +465,17 @@ function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project:
     } catch (error) { notify(error); setBusy(false) }
   }
   return <Modal title={'Delete ' + project.name + '?'} onClose={onClose} className="delete-sheet">
-    <p className="sheet-text">The folder <code>{project.path}</code> and everything in it go to the system trash. You can restore it from there.</p>
-    <label className="field-label" htmlFor="delete-confirm">Type <b>{project.name}</b> to confirm</label>
-    <input id="delete-confirm" className="field field-lg" value={typed} onChange={event => setTyped(event.target.value)} autoFocus spellCheck={false} autoComplete="off"
-      onKeyDown={event => { if (event.key === 'Enter') void remove() }} placeholder={project.name} />
-    {hasLegacy && <label className="sheet-note"><input type="checkbox" checked={deleteLegacy} onChange={event => setDeleteLegacy(event.target.checked)} /> Also delete old shared settings for this folder. {warningDelete({ root: project.path }, 'this folder')}</label>}
-    <div className="sheet-actions">
-      <button className="paper-btn" onClick={onClose}>Cancel</button>
-      <button className="paper-btn danger" disabled={!matches || busy} onClick={() => { void remove() }}>{busy ? 'Deleting…' : 'Delete project'}</button>
+    <div className="sheet-body">
+      <p className="sheet-text">The folder and everything in it go to the system trash. You can restore it from there.</p>
+      <code className="delete-path" title={project.path}>{project.path}</code>
+      <label className="field-label" htmlFor="delete-confirm">Type <b>{project.name}</b> to confirm</label>
+      <input id="delete-confirm" className="field field-lg" value={typed} onChange={event => setTyped(event.target.value)} autoFocus spellCheck={false} autoComplete="off"
+        onKeyDown={event => { if (event.key === 'Enter') void remove() }} placeholder={project.name} />
+      {hasLegacy && <label className="sheet-note"><input type="checkbox" checked={deleteLegacy} onChange={event => setDeleteLegacy(event.target.checked)} /> Also delete old shared settings for this folder. {warningDelete({ root: project.path }, 'this folder')}</label>}
+      <div className="sheet-actions">
+        <button className="text-btn" onClick={onClose}>Cancel</button>
+        <button className="paper-btn danger" disabled={!matches || busy} onClick={() => { void remove() }}>{busy ? 'Moving to trash…' : 'Move to trash'}</button>
+      </div>
     </div>
   </Modal>
 }
