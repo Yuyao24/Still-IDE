@@ -93,7 +93,16 @@ pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, 
             return Ok(false);
         }
     }
-    quarantine::write_private(&dir.join(format!("{}.txt", now_ms())), contents.as_bytes(), false)?;
+    // Copies are named by the millisecond. Two in the same millisecond (or a clock that went back) take
+    // the next free name after the newest, so a copy never replaces another and the newest sorts first.
+    let mut stamp = now_ms().max(existing.first().map_or(0, |(newest, _)| newest + 1));
+    loop {
+        match quarantine::create_private(&dir.join(format!("{stamp}.txt")), contents.as_bytes()) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => stamp += 1,
+            Err(error) => return Err(err(error)),
+        }
+    }
     let cutoff = now_ms().saturating_sub(Duration::from_secs(KEEP_DAYS * 86_400).as_millis());
     for (index, (stamp, file)) in versions(&dir).into_iter().enumerate() {
         if index >= KEEP_PER_FILE || stamp < cutoff {

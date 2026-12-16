@@ -75,6 +75,25 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8], sync: bool) -> Result<()>
     Ok(())
 }
 
+/// Creates a new owner-only file and writes it; fails with `AlreadyExists` instead of replacing a file
+/// already at `path` (0600 on Unix; never through a link).
+pub(crate) fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 /// Writes `temp`, flushes it to disk and moves it over `path`, so `path` is always whole.
 pub(crate) fn write_atomic(path: &Path, temp: &Path, bytes: &[u8]) -> Result<()> {
     write_private(temp, bytes, true)?;
