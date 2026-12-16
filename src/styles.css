@@ -1853,6 +1853,9 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 /* Two tones: the left half is the theme reversed (--a on --b), so light and dark swap sides as you choose. */
 .intro-side { --a: var(--editor); --b: var(--ink); --a-mid: color-mix(in srgb, var(--a) 46%, var(--b)); --a-low: color-mix(in srgb, var(--a) 20%, var(--b)); --a-soft: color-mix(in srgb, var(--a) 62%, var(--b));
   position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; padding: 36px; background: var(--b); color: var(--a); transition: background-color 500ms var(--ease), color 500ms var(--ease); }
+/* In dark themes the reversed half would be the theme's soft grey text colour, which looks dull as a
+   whole panel: it uses a crisp near-white paper instead, with firmer greys for the orbit. */
+.theme-dark .intro-side { --b: color-mix(in srgb, var(--ink) 14%, #fff); --a-mid: color-mix(in srgb, var(--a) 58%, var(--b)); --a-low: color-mix(in srgb, var(--a) 30%, var(--b)); --a-soft: color-mix(in srgb, var(--a) 72%, var(--b)); }
 .intro-brand { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; font: 500 13px var(--font-mono); color: var(--a-soft); }
 .intro-preview { align-self: flex-start; padding: 3px 8px; font: 11px var(--font-sans); color: var(--b); background: var(--a); }
 .intro-orbit { position: absolute; left: 50%; top: 50%; width: 300px; height: 300px; margin: -170px 0 0 -150px; }
@@ -1862,7 +1865,7 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-core { left: 118px; top: 118px; width: 64px; height: 64px; border: 16px solid var(--a); transition: border-color 500ms var(--ease); }
 /* Satellites move like the old ones, corner to corner, but with a softer start and landing. */
 .intro-sat { transition: left 1250ms cubic-bezier(.65, 0, .25, 1), top 1250ms cubic-bezier(.65, 0, .25, 1), background-color 500ms var(--ease), box-shadow 500ms var(--ease); box-shadow: 0 0 0 9px var(--b); }
-.intro-sat.is-grey { width: 30px; height: 30px; margin: -15px 0 0 -15px; background: var(--a-mid); transition-duration: 1600ms; }
+.intro-sat.is-grey { width: 30px; height: 30px; margin: -15px 0 0 -15px; background: var(--a-mid); transition-duration: 1600ms, 1600ms, 500ms, 500ms; }
 .intro-sat.is-bright { width: 40px; height: 40px; margin: -20px 0 0 -20px; background: var(--a); }
 .intro-hello { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; }
 .intro-hello b { font-size: 30px; font-weight: 500; letter-spacing: -.01em; }
