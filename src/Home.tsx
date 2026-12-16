@@ -465,14 +465,17 @@ function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project:
     } catch (error) { notify(error); setBusy(false) }
   }
   return <Modal title={'Delete ' + project.name + '?'} onClose={onClose} className="delete-sheet">
-    <p className="sheet-text">The folder <code>{project.path}</code> and everything in it go to the system trash. You can restore it from there.</p>
-    <label className="field-label" htmlFor="delete-confirm">Type <b>{project.name}</b> to confirm</label>
-    <input id="delete-confirm" className="field field-lg" value={typed} onChange={event => setTyped(event.target.value)} autoFocus spellCheck={false} autoComplete="off"
-      onKeyDown={event => { if (event.key === 'Enter') void remove() }} placeholder={project.name} />
-    {hasLegacy && <label className="sheet-note"><input type="checkbox" checked={deleteLegacy} onChange={event => setDeleteLegacy(event.target.checked)} /> Also delete old shared settings for this folder. {warningDelete({ root: project.path }, 'this folder')}</label>}
-    <div className="sheet-actions">
-      <button className="paper-btn" onClick={onClose}>Cancel</button>
-      <button className="paper-btn danger" disabled={!matches || busy} onClick={() => { void remove() }}>{busy ? 'Deleting…' : 'Delete project'}</button>
+    <div className="sheet-body">
+      <p className="sheet-text">The folder and everything in it go to the system trash. You can restore it from there.</p>
+      <code className="delete-path" title={project.path}>{project.path}</code>
+      <label className="field-label" htmlFor="delete-confirm">Type <b>{project.name}</b> to confirm</label>
+      <input id="delete-confirm" className="field field-lg" value={typed} onChange={event => setTyped(event.target.value)} autoFocus spellCheck={false} autoComplete="off"
+        onKeyDown={event => { if (event.key === 'Enter') void remove() }} placeholder={project.name} />
+      {hasLegacy && <label className="sheet-note"><input type="checkbox" checked={deleteLegacy} onChange={event => setDeleteLegacy(event.target.checked)} /> Also delete old shared settings for this folder. {warningDelete({ root: project.path }, 'this folder')}</label>}
+      <div className="sheet-actions">
+        <button className="text-btn" onClick={onClose}>Cancel</button>
+        <button className="paper-btn danger" disabled={!matches || busy} onClick={() => { void remove() }}>{busy ? 'Moving to trash…' : 'Move to trash'}</button>
+      </div>
     </div>
   </Modal>
 }

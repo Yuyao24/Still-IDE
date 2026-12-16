@@ -572,7 +572,8 @@ select.field { padding-block: 5px; }
 .sheet-wide { width: min(600px, calc(100% - 30px)); }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 12px 0 22px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
 .sheet-head h2 { font-weight: 600; font-size: 13px; }
-.sheet-body { padding: 18px 22px 20px; overflow: auto; }
+/* The scrollbar's room is kept even when nothing scrolls, so lines inside always end exactly under the heading's rule. */
+.sheet-body { padding: 18px 14px 20px 22px; overflow: auto; scrollbar-gutter: stable; }
 .form-grid { display: grid; gap: 12px; }
 .form-grid > label, .form-grid label:not(.choice):not(.setting-row) { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .form-grid label .help { display: inline; font-size: 10px; }
@@ -1293,9 +1294,13 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .paper-btn.danger { background: var(--red); border-color: var(--red); color: #fff; font-weight: 500; }
 .paper-btn.danger:disabled { opacity: .4; cursor: not-allowed; }
 .paper-btn.danger:not(:disabled):hover { opacity: .88; }
-.delete-sheet .sheet-text { color: var(--secondary); line-height: 1.55; margin-bottom: 14px; }
-.delete-sheet code { font: 12px var(--font-mono); overflow-wrap: anywhere; }
+.delete-sheet .sheet-body { padding-top: 20px; }
+.delete-sheet .sheet-text { color: var(--secondary); line-height: 1.55; margin: 0 0 12px; }
+.delete-path { display: block; margin: 0 0 22px; padding: 9px 12px; font: 12px var(--font-mono); color: var(--secondary); background: var(--hover); border-left: 2px solid var(--red); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.delete-sheet .field-label { font-size: 12px; margin-bottom: 7px; }
 .delete-sheet .field-label b { color: var(--ink); font-weight: 600; }
+.delete-sheet .sheet-actions { margin-top: 22px; padding-top: 0; gap: 14px; }
+.delete-sheet .sheet-actions .paper-btn { height: 34px; padding: 0 16px; }
 .run-config .field { width: 100%; margin-bottom: 14px; }
 .run-config .run-env { font: 12.5px/1.6 var(--font-mono); resize: vertical; min-height: 96px; }
 .run-config .field-error { color: var(--red); font-size: 12px; margin: -8px 0 10px; }
