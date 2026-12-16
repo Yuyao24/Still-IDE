@@ -28,6 +28,31 @@ check('tabsRef.current is only assigned inside commitTabs', refWrites.length ===
 check('no latest.current.tabs (the render-time copy is gone)', where(/latest\.current\.tabs/).length === 0, where(/latest\.current\.tabs/).join(' | '))
 check('the render-time latest ref does not carry tabs', !/latest\.current = \{[^}]*\btabs\b/.test(source), where(/latest\.current = \{/).join(' | '))
 
+// Conflict rules (conflicts.ts): every way a tab is saved, closed or replaced goes through the guards.
+const body = name => {
+  const from = lines.findIndex(line => new RegExp('^\\s*(async )?function ' + name + '\\(').test(line))
+  if (from < 0) return ''
+  const indent = lines[from].match(/^\s*/)[0]
+  const to = lines.findIndex((line, index) => index > from && line === indent + '}')
+  return lines.slice(from, to + 1).join('\n')
+}
+const store = body('store')
+check('store collects pending pane text before saving', store.indexOf('flushPendingFor(') >= 0 && store.indexOf('flushPendingFor(') < store.indexOf('fs.save('))
+check('store refuses a tab with versions waiting', /throw new ConflictError/.test(store) && store.indexOf('ConflictError') < store.indexOf('fs.save('))
+check('store marks saved by compare-and-set', /markSavedIf\(item, base,/.test(store))
+check('storeAll is gone (Save all, auto save and stop-on-failure are separate)', where(/\bstoreAll\b/).length === 0, where(/\bstoreAll\b/).join(' | '))
+const closeCalls = lines.flatMap((line, index) => /(?<![.\w])closeTabs\(/.test(line) && !/function closeTabs\(/.test(line) ? [index + 1] : [])
+const allowed = ['closeTabsSafely', 'deleteEntry', 'discard'].map(name => {
+  const from = lines.findIndex(line => new RegExp('function ' + name + '\\(').test(line))
+  const indent = lines[from].match(/^\s*/)[0]
+  return [from + 1, lines.findIndex((line, index) => index > from && line === indent + '}') + 1]
+})
+check('tabs close only through closeTabsSafely (or after a delete that asked first)', closeCalls.every(line => allowed.some(([from, to]) => line > from && line < to)), closeCalls.join(', '))
+for (const name of ['closePane', 'setDocView', 'finishMove', 'deleteEntry', 'unsavedWarning', 'takeExternal']) {
+  check(name + ' collects pending pane text first', /flushPendingFor\(/.test(body(name)))
+}
+check('the window close collects pending pane text first', /onCloseRequested\(async event => \{\s*if \(windowCloseApproved\.current\) return\s*const flush = flushPendingFor\(null\)/.test(source))
+
 const failed = results.filter(ok => !ok).length
 console.log(`\n${results.length - failed} of ${results.length} checks passed.`)
 process.exit(failed ? 1 : 0)
