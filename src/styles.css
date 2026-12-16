@@ -734,9 +734,13 @@ button.journal-line:hover > span { text-decoration: underline; text-underline-of
 /* Journal sheet */
 .journal-sheet section + section { margin-top: 22px; }
 .journal-sheet h3 { font-size: 12px; font-weight: 500; color: var(--muted); padding-bottom: 6px; border-bottom: 1px solid var(--line); }
-.journal-row { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 10px 0; border-bottom: 1px solid var(--line); text-align: left; }
+/* Runs of records close in time: one time above each run, no rule between records. */
+.journal-run { padding: 14px 0 4px; }
+.journal-run-time { display: block; margin: 0 0 4px 52px; font: 11px var(--font-mono); color: var(--muted); }
+.journal-row { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 5px 0; text-align: left; }
 .journal-row:disabled { opacity: 1; cursor: default; }
-.journal-row time { flex: 0 0 40px; font: 11px var(--font-mono); color: var(--muted); }
+.journal-row time { flex: 0 0 40px; font: 11px var(--font-mono); color: var(--muted); opacity: 0; transition: opacity var(--fast) var(--ease); }
+.journal-row:hover time, .journal-row:focus-visible time { opacity: 1; }
 .journal-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .journal-row small { color: var(--muted); font-size: 11px; }
 button.journal-row:not(:disabled):hover span { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
