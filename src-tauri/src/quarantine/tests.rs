@@ -120,6 +120,26 @@ fn history_skips_links_to_protected_files() {
 }
 
 #[test]
+fn history_copies_saved_in_the_same_millisecond_are_all_kept_newest_first() {
+    let s = Scratch::new("hist-burst");
+    let base = s.data().join("history");
+    s.file("n.ipynb", "0");
+    // Far faster than one per millisecond: each copy must still get its own file.
+    let texts: Vec<String> = (0..20).map(|index| format!("version {index}")).collect();
+    for text in &texts {
+        assert!(history::save_in(&base, &s.root(), "n.ipynb", text, false).unwrap());
+    }
+    let listed = history::list_in(&base, &s.root(), "n.ipynb").unwrap();
+    assert_eq!(listed.len(), texts.len());
+    let newest: Vec<String> = listed.iter().map(|version| {
+        let id = serde_json::to_value(version).unwrap()["id"].as_str().unwrap().to_owned();
+        history::read_in(&base, &s.root(), "n.ipynb", &id).unwrap()
+    }).collect();
+    let expected: Vec<String> = texts.iter().rev().cloned().collect();
+    assert_eq!(newest, expected, "newest first, none replaced");
+}
+
+#[test]
 fn history_keeps_ordinary_files_privately_with_meta() {
     let s = Scratch::new("hist-ok");
     let base = s.data().join("history");
