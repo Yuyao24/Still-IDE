@@ -1,11 +1,10 @@
 // The first-run introduction: a split screen in two tones, the left half always the reverse of the
 // theme (ink on paper becomes paper on ink), so choosing light or dark flips both halves. On the left,
 // Still's mark with its satellites in orbit: the bright square steps one corner of the inner square for
-// each setup step, tracing the square as it goes (a full circle when you're done), while the grey one
-// keeps circling the frame. Both leave a short trail, each step sends out a ring, and the whole mark
-// tilts a little toward the pointer. On the right, five short steps: profile, import, appearance,
-// editor and Git. Everything is optional and can be changed in Settings.
-import { useEffect, useRef, useState } from 'react'
+// each setup step (a full circle when you're done) while the grey one keeps circling the frame. On the
+// right, five short steps joined by a line that fills as you go: profile, import, appearance, editor
+// and Git. Everything is optional and can be changed in Settings.
+import { useEffect, useState } from 'react'
 import { useSettings } from './settings'
 import { presets, resolve } from './themes'
 import { desktop } from './bridge'
@@ -18,8 +17,6 @@ const STEPPED: [number, number][] = [[227, 73], [227, 227], [73, 227], [73, 73],
 const AROUND: [number, number][] = [[0, 190], [0, 300], [150, 300], [300, 300], [300, 150], [300, 0], [150, 0], [0, 0], [0, 110]]
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
-// Ghost copies behind each satellite, each a little later along the same eased path: the trail.
-const TRAIL = [0, 1, 2, 3, 4, 5]
 
 export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
   const { settings, update } = useSettings()
@@ -58,27 +55,16 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   }
   const isPicked = (id: string) => settings.followSystem ? id === settings.lightTheme || id === settings.darkTheme : settings.theme === id
   const shownThemes = mode === 'system' ? [...THEMES.light, ...THEMES.dark] : THEMES[mode]
-  // The mark leans a little toward the pointer.
-  const side = useRef<HTMLElement>(null)
-  const tilt = (event: React.PointerEvent) => {
-    const box = side.current?.getBoundingClientRect()
-    if (!box) return
-    side.current!.style.setProperty('--tilt-x', ((event.clientY - box.top) / box.height - 0.5) * -14 + 'deg')
-    side.current!.style.setProperty('--tilt-y', ((event.clientX - box.left) / box.width - 0.5) * 14 + 'deg')
-  }
 
   return <div className={'intro' + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
-    <aside className="intro-side" ref={side} onPointerMove={tilt} onPointerLeave={() => { side.current?.style.removeProperty('--tilt-x'); side.current?.style.removeProperty('--tilt-y') }}>
+    <aside className="intro-side">
       <div className="intro-brand">still{preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}</div>
-      <div className={'intro-orbit' + (left === 0 ? ' is-full' : '')} aria-hidden="true">
+      <div className="intro-orbit" aria-hidden="true">
         <i className="intro-frame" />
         <i className="intro-middle" />
-        {/* The part of the inner square the bright satellite has travelled so far. */}
-        <svg className="intro-trace" viewBox="0 0 300 300"><path d="M225.5 74.5 L225.5 225.5 L74.5 225.5 L74.5 74.5 Z" pathLength={4} style={{ strokeDashoffset: 4 - step }} /></svg>
         <i className="intro-core" />
-        <i key={'ring' + step} className="intro-ring" style={{ left: bx, top: by }} />
-        {TRAIL.map(index => <i key={'g' + index} className={'intro-sat is-grey' + (index ? ' is-ghost' : ' is-lead')} style={{ left: gx, top: gy, transitionDelay: index * 45 + 'ms', opacity: index ? 0.42 - index * 0.07 : 1, scale: String(1 - index * 0.09), zIndex: 10 - index }} />)}
-        {TRAIL.map(index => <i key={'b' + index} className={'intro-sat is-bright' + (index ? ' is-ghost' : ' is-lead')} style={{ left: bx, top: by, transitionDelay: index * 40 + 'ms', opacity: index ? 0.5 - index * 0.08 : 1, scale: String(1 - index * 0.08), zIndex: 20 - index }} />)}
+        <i className="intro-sat is-grey" style={{ left: gx, top: gy }} />
+        <i className="intro-sat is-bright" style={{ left: bx, top: by }} />
       </div>
       <div className="intro-hello">
         <b>{name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
@@ -87,7 +73,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
     </aside>
 
     <div className="intro-main">
-      <nav className="intro-steps" aria-label="Setup steps">
+      <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1) } as React.CSSProperties}>
         {STEPS.map((label, index) => <button key={label} className={(index === step ? 'is-current' : '') + (index <= reached ? ' is-reached' : '')} aria-current={index === step ? 'step' : undefined} onClick={() => go(index)}>
           <i />{label}
         </button>)}

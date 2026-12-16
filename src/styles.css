@@ -1853,35 +1853,29 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 /* Two tones: the left half is the theme reversed (--a on --b), so light and dark swap sides as you choose. */
 .intro-side { --a: var(--editor); --b: var(--ink); --a-mid: color-mix(in srgb, var(--a) 46%, var(--b)); --a-low: color-mix(in srgb, var(--a) 20%, var(--b)); --a-soft: color-mix(in srgb, var(--a) 62%, var(--b));
   position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; padding: 36px; background: var(--b); color: var(--a); transition: background-color 500ms var(--ease), color 500ms var(--ease); }
-/* A faint dot grid that drifts the other way when the mark tilts, for depth. */
-.intro-side::before { content: ''; position: absolute; inset: -40px; background-image: radial-gradient(var(--a-low) 1px, transparent 1.3px); background-size: 26px 26px; transform: translate(calc(var(--tilt-y, 0deg) / 1deg * -1.4px), calc(var(--tilt-x, 0deg) / 1deg * 1.4px)); transition: transform 700ms var(--ease); }
 .intro-brand { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; font: 500 13px var(--font-mono); color: var(--a-soft); }
 .intro-preview { align-self: flex-start; padding: 3px 8px; font: 11px var(--font-sans); color: var(--b); background: var(--a); }
-.intro-orbit { position: absolute; left: 50%; top: 50%; width: 300px; height: 300px; margin: -170px 0 0 -150px; transform-style: preserve-3d; transform: perspective(900px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)); transition: transform 700ms var(--ease); }
+.intro-orbit { position: absolute; left: 50%; top: 50%; width: 300px; height: 300px; margin: -170px 0 0 -150px; }
 .intro-orbit i { position: absolute; display: block; box-sizing: border-box; }
 .intro-frame { inset: 0; border: 2px solid var(--a-low); }
 .intro-middle { left: 73px; top: 73px; width: 154px; height: 154px; border: 3px solid var(--a-low); }
-.intro-trace { position: absolute; inset: 0; width: 300px; height: 300px; overflow: visible; }
-.intro-trace path { fill: none; stroke: var(--a-mid); stroke-width: 3; stroke-linejoin: miter; stroke-dasharray: 4; transition: stroke-dashoffset 900ms cubic-bezier(.7, 0, .3, 1), stroke 600ms var(--ease); }
-.intro-orbit.is-full .intro-trace path { stroke: var(--a); animation: intro-glow 2.4s var(--ease) 900ms infinite; }
-@keyframes intro-glow { 50% { stroke-width: 5; } }
-.intro-core { left: 118px; top: 118px; width: 64px; height: 64px; border: 16px solid var(--a); transform: translateZ(18px); transition: border-color 500ms var(--ease); }
-.intro-orbit.is-full .intro-core { animation: intro-breathe 2.4s var(--ease) 900ms infinite; }
-@keyframes intro-breathe { 50% { transform: translateZ(18px) scale(1.06); } }
-/* Each step sends a ring out from the corner the bright satellite lands on. */
-.intro-ring { width: 40px; height: 40px; margin: -20px 0 0 -20px; border: 2px solid var(--a); opacity: 0; animation: intro-ring 1.3s cubic-bezier(.2, .7, .3, 1) 700ms; }
-@keyframes intro-ring { from { opacity: .7; transform: scale(1); } to { opacity: 0; transform: scale(3.2); } }
-.intro-sat { transition: left 900ms cubic-bezier(.7, 0, .3, 1), top 900ms cubic-bezier(.7, 0, .3, 1); }
-.intro-sat.is-grey { width: 30px; height: 30px; margin: -15px 0 0 -15px; background: var(--a-mid); transform: translateZ(30px); }
-.intro-sat.is-bright { width: 40px; height: 40px; margin: -20px 0 0 -20px; background: var(--a); transform: translateZ(44px); }
-.intro-sat.is-lead { box-shadow: 0 0 0 9px var(--b); }
+.intro-core { left: 118px; top: 118px; width: 64px; height: 64px; border: 16px solid var(--a); transition: border-color 500ms var(--ease); }
+/* Satellites move like the old ones, corner to corner, but with a softer start and landing. */
+.intro-sat { transition: left 1250ms cubic-bezier(.65, 0, .25, 1), top 1250ms cubic-bezier(.65, 0, .25, 1), background-color 500ms var(--ease), box-shadow 500ms var(--ease); box-shadow: 0 0 0 9px var(--b); }
+.intro-sat.is-grey { width: 30px; height: 30px; margin: -15px 0 0 -15px; background: var(--a-mid); transition-duration: 1600ms; }
+.intro-sat.is-bright { width: 40px; height: 40px; margin: -20px 0 0 -20px; background: var(--a); }
 .intro-hello { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; }
 .intro-hello b { font-size: 30px; font-weight: 500; letter-spacing: -.01em; }
 .intro-hello span { font: 13px var(--font-mono); color: var(--a-soft); }
 .intro-main { display: grid; grid-template-columns: 190px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; min-height: 0; }
 .intro-steps { grid-row: 1 / 3; display: flex; flex-direction: column; gap: 2px; padding: 96px 0 0 40px; }
 .intro-steps button { display: flex; align-items: center; gap: 12px; height: 42px; padding: 0; border: 0; background: none; color: var(--muted); font-size: 14px; text-align: left; }
-.intro-steps button i { width: 10px; height: 10px; border: 1.5px solid currentColor; }
+.intro-steps { position: relative; }
+.intro-steps button { position: relative; z-index: 1; }
+.intro-steps button i { width: 10px; height: 10px; border: 1.5px solid currentColor; background: var(--editor); transition: background-color 300ms var(--ease); }
+/* A line joins the five step markers and fills down to the current one. */
+.intro-steps::before, .intro-steps::after { content: ''; position: absolute; left: 44.5px; top: calc(96px + 21px); width: 1px; height: calc(42px * 4 + 2px * 4); background: var(--line); }
+.intro-steps::after { background: var(--ink); transform-origin: top; transform: scaleY(var(--progress, 0)); transition: transform 600ms cubic-bezier(.65, 0, .25, 1); }
 .intro-steps button.is-reached { color: var(--secondary); }
 .intro-steps button.is-reached:not(.is-current) i { background: currentColor; }
 .intro-steps button.is-current { color: var(--ink); font-weight: 600; }
@@ -1916,6 +1910,4 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-foot { display: flex; justify-content: space-between; align-items: center; padding: 18px 64px 36px 32px; }
 .intro-foot .paper-btn { min-width: 120px; }
 @media (max-width: 900px) { .intro { grid-template-columns: 1fr; } .intro-side { display: none; } }
-.reduce-motion .intro-sat, .reduce-motion .intro-trace path, .reduce-motion .intro-orbit, .reduce-motion .intro-side::before { transition: none; }
-.reduce-motion .intro-ring, .reduce-motion .intro-core, .reduce-motion .intro-trace path { animation: none !important; }
-.reduce-motion .intro-sat.is-ghost { display: none; }
+.reduce-motion .intro-sat, .reduce-motion .intro-steps::after { transition: none; }
