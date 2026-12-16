@@ -202,6 +202,9 @@ button.chrome-branch:hover { color: var(--ink); }
 .tab-close { width: 18px; height: 20px; opacity: 0; transition: opacity var(--fast) var(--ease); }
 .tab.is-active .tab-close, .tab:hover .tab-close, .tab:focus-within .tab-close, .tab .tab-close.dirty { opacity: 1; }
 .tab .tab-close.dirty { color: var(--ink); }
+.tab-close.dirty .tab-x { display: none; }
+.tab-close.dirty:hover .tab-dot, .tab-close.dirty:focus-visible .tab-dot { display: none; }
+.tab-close.dirty:hover .tab-x, .tab-close.dirty:focus-visible .tab-x { display: block; }
 .tab-add { align-self: center; flex-shrink: 0; color: var(--faint); }
 .slider { position: absolute; left: 0; bottom: 0; height: 1px; background: var(--ink); pointer-events: none; transition: transform var(--base) var(--ease), width var(--base) var(--ease); }
 .slider.no-motion { transition: none; }
