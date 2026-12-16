@@ -164,9 +164,8 @@ export function Idle({ sources, onWake, sessionStats, leaving }: { sources: Idle
 
   return <div className={'idle' + (leaving ? ' is-leaving' : '')} role="dialog" aria-label="Idle screen. Press any key to return." aria-hidden={leaving || undefined}>
     <div className="idle-drift" aria-hidden="true">
-      {floaters.map(item => <pre key={item.key} style={{ left: item.x + '%', fontSize: item.size + 'px', color: `color-mix(in srgb, var(--ink) ${item.alpha.toFixed(1)}%, var(--editor))`, animationDuration: item.duration + 's', animationDelay: item.delay + 's' }}>{item.lines.join('\n')}</pre>)}
+      {floaters.map(item => <pre key={item.key} className={item.x > 18 && item.x < 72 ? 'is-middle' : undefined} style={{ left: item.x + '%', fontSize: item.size + 'px', color: `color-mix(in srgb, var(--ink) ${item.alpha.toFixed(1)}%, var(--editor))`, animationDuration: item.duration + 's', animationDelay: item.delay + 's' }}>{item.lines.join('\n')}</pre>)}
     </div>
-    <div className="idle-veil" aria-hidden="true" />
     <span className="idle-hint">Press any key to resume</span>
     {source && shown && <div className="idle-center"><section key={turn} className="idle-excerpt">
       <span className="idle-meta">{source.project} · {source.path} · lines {shown.from}–{shown.from + shown.lines.length - 1}{source.edited ? ' · ' + ago(source.edited) : ''}</span>
