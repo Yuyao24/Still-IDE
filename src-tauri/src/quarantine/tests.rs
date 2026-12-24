@@ -376,6 +376,35 @@ fn a_rename_leaves_history_alone_when_it_should() {
 }
 
 #[test]
+fn old_copies_of_protected_files_do_not_follow_a_rename() {
+    let s = Scratch::new("hist-rename-secret");
+    let now = now_ms();
+    for name in [".env", "id_rsa", ".ssh/config", "settings/a.txt"] { s.file(name, "x") }
+    #[cfg(unix)]
+    {
+        link(Path::new(".env"), &s.project().join("link.txt"));
+        shared_history(&s, "link.txt", &[(now - 1000, "SECRET")], None);
+    }
+    shared_history(&s, ".env", &[(now - 1000, "SECRET")], None);
+    shared_history(&s, "id_rsa", &[(now - 1000, "SECRET")], Some((now - 2000, &["id_rsa"])));
+    shared_history(&s, ".ssh~config", &[(now - 1000, "SECRET")], Some((now - 2000, &[".ssh/config"])));
+    #[cfg(unix)]
+    {
+        rename(&s, "link.txt", "plain.txt").unwrap();
+        assert!(offered(&s, "plain.txt").is_empty());
+        // Renaming a link renames what it leads to, so put .env back.
+        s.file(".env", "x");
+    }
+    for (from, to, file) in [(".env", "env.txt", "env.txt"), ("id_rsa", "key.txt", "key.txt"), (".ssh", "ssh", "ssh/config")] {
+        rename(&s, from, to).unwrap();
+        assert!(offered(&s, file).is_empty(), "{file}");
+    }
+    for folder in [".env", "id_rsa", ".ssh~config"] { assert_eq!(version_texts(&s.history_dir(folder)), ["SECRET"], "still where the clean-up looks") }
+    let plan = scan(&s.env()).unwrap();
+    assert_eq!(plan.exact.iter().chain(&plan.others).filter(|found| found.versions == 1 && !found.id.ends_with("link.txt")).count(), 3);
+}
+
+#[test]
 fn history_is_the_same_however_the_project_is_written() {
     let s = Scratch::new("hist-root");
     let base = s.data().join("history");

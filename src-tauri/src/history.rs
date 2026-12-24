@@ -228,13 +228,15 @@ fn recorded(base: &Path, root_path: &str, from: &str) -> Vec<String> {
 }
 
 /// Renames or moves a project file or folder with `rename`, and its history with it. A file that is
-/// protected under its new name leaves its history behind. Trouble with the history never stops the
+/// protected under its old or its new name leaves its history behind: copies an older Still made of a
+/// protected file must stay where nothing offers them and the clean-up finds them. Trouble with the history never stops the
 /// rename: copies that couldn't be moved stay under the old path.
 pub(crate) fn rename_in(base: &Path, root_path: &str, from: &str, to: &str, rename: impl FnOnce() -> Result<()>) -> Result<()> {
     let _turn = turn();
-    // Whose the older copies are depends on what's in the project, so that's settled before the move.
+    // Whose the older copies are, and what's protected, depend on what's in the project now.
     let from = tidy(root_path, from)?;
     let found: Vec<_> = recorded(base, root_path, &from).into_iter()
+        .filter(|path| !protected(root_path, path))
         .map(|path| { let list = copies(base, root_path, &path); (path, list) })
         .filter(|(_, list)| !list.is_empty()).collect();
     rename()?;
