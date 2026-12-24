@@ -2,7 +2,7 @@
 //! version can be restored even without Git. Stored in Still's own data folder, never in
 //! the project. Also the Git history pieces the editor shows: blame and a file's commits.
 use crate::{
-    git::{background_git, git},
+    git::{background_git_reading_files, git},
     quarantine, sensitive,
     workspace::{err, relative, root, Result},
 };
@@ -169,7 +169,7 @@ pub async fn git_blame(root_path: String, path: String, contents: Option<String>
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         relative(&path)?;
-        let mut cmd = background_git(&cwd);
+        let mut cmd = background_git_reading_files(&cwd, false)?;
         cmd.args(["blame", "--porcelain", "--no-textconv"]);
         // Blame the text in the editor (unsaved edits show as not committed yet).
         if contents.is_some() { cmd.args(["--contents", "-"]); }

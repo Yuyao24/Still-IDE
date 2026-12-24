@@ -3,7 +3,7 @@ use crate::{
     workspace::{err, relative, resolve, root, Result},
 };
 use serde::Serialize;
-use std::{collections::HashMap, path::Path, process::Command};
+use std::{collections::{BTreeSet, HashMap, HashSet}, path::Path, process::Command};
 use tauri::{AppHandle, State};
 
 /// Git in a project's folder. The project's own Git settings can name programs. Two of them would
@@ -25,6 +25,77 @@ pub(crate) fn background_git(cwd: &Path) -> Command {
     let mut command = git(cwd);
     command.args(["-c", "core.hooksPath=/dev/null"]).env("GIT_ALLOW_PROTOCOL", "");
     command
+}
+
+/// `background_git` for calls that read files in the project folder. Git passes those through the
+/// filters `.gitattributes` asks for (`filter.<name>.clean` or `.process`), so a filter named in the
+/// project's own settings is replaced by the person's own of that name, or else left out. Files that
+/// need it can then show as changed when they aren't. `submodules`: the call also looks inside
+/// submodules, which have settings of their own.
+pub(crate) fn background_git_reading_files(cwd: &Path, submodules: bool) -> Result<Command> {
+    let mut filters = Filters::default();
+    let mut folders = vec![cwd.to_owned()];
+    let mut seen = HashSet::new();
+    while let Some(folder) = folders.pop() {
+        filters.read(check(background_git(&folder).args(["config", "--list", "--show-scope", "-z"]).output().map_err(err)?)?.stdout)?;
+        if !submodules { break }
+        let top = text(background_git(&folder).args(["rev-parse", "--show-toplevel"]))?;
+        let top = Path::new(top.trim_end_matches(['\r', '\n'])).to_owned();
+        if !seen.insert(top.clone()) { continue }
+        let index = check(background_git(&folder).args(["--no-literal-pathspecs", "ls-files", "--stage", "--full-name", "-z", "--", ":/"]).output().map_err(err)?)?.stdout;
+        for entry in index.split(|byte| *byte == 0).filter(|entry| entry.starts_with(b"160000 ")) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else { continue };
+            let path = top.join(std::str::from_utf8(&entry[tab + 1..]).map_err(|_| UNREADABLE_SETTINGS)?);
+            if path.join(".git").exists() { folders.push(path) }
+        }
+    }
+    let mut command = background_git(cwd);
+    command.args(filters.replacements()?);
+    Ok(command)
+}
+
+const UNREADABLE_SETTINGS: &str = "Still can't read this project's Git settings.";
+
+#[derive(Default)]
+struct Filters {
+    /// The person's own filter settings, by key.
+    own: HashMap<String, String>,
+    /// The filters named in a project's settings.
+    project: BTreeSet<String>,
+}
+
+impl Filters {
+    /// Adds what `git config --list --show-scope -z` printed.
+    fn read(&mut self, listing: Vec<u8>) -> Result<()> {
+        // Refused rather than guessed: a name that doesn't come back exactly wouldn't be replaced.
+        let listing = String::from_utf8(listing).map_err(|_| UNREADABLE_SETTINGS)?;
+        let mut fields = listing.split_terminator('\0');
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            let Some((name, _)) = key.strip_prefix("filter.").and_then(|rest| rest.rsplit_once('.')) else { continue };
+            if matches!(scope, "system" | "global" | "command") {
+                self.own.insert(key.to_owned(), value.to_owned());
+            } else {
+                self.project.insert(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Options for `git` that put the person's own settings, or none, over the project's.
+    fn replacements(&self) -> Result<Vec<String>> {
+        let mut options = Vec::new();
+        for name in &self.project {
+            // `git -c` ends the name at the first `=`, so this one couldn't be replaced.
+            if name.contains('=') { return Err(UNREADABLE_SETTINGS.into()) }
+            for (setting, none) in [("clean", ""), ("process", ""), ("required", "false")] {
+                let key = format!("filter.{name}.{setting}");
+                let value = self.own.get(&key).map_or(none, String::as_str);
+                options.extend(["-c".to_owned(), format!("{key}={value}")]);
+            }
+        }
+        Ok(options)
+    }
 }
 
 fn text(cmd: &mut Command) -> Result<String> {
@@ -113,7 +184,7 @@ pub async fn git_status(root_path: String) -> Result<GitStatus> {
             .trim()
             .to_owned();
         let entries =
-            text(background_git(&cwd).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?;
+            text(background_git_reading_files(&cwd, true)?.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?;
         let mut fields = entries.split_terminator('\0');
         let mut changes = Vec::new();
         while let Some(entry) = fields.next() {
@@ -2218,5 +2289,81 @@ mod project_program_tests {
         assert_eq!(wait(git_commit_detail(repo.root(), hash)).unwrap().message, "first");
         assert_eq!(wait(crate::history::git_file_log(repo.root(), "a.txt".into())).unwrap().len(), 1);
         assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    /// Files are read through filters: `git lfs`, or any command the project names.
+    #[test]
+    fn filters_named_by_the_project_do_not_run() {
+        let repo = Repo::new("filters");
+        std::fs::write(repo.dir.join(".gitattributes"), "a.txt filter=one\nb.txt filter=two.Part\n").unwrap();
+        set_up(&repo.dir, &["add", "-A"]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "attributes"]);
+        set_up(&repo.dir, &["config", "filter.one.clean", &format!("{}; cat", repo.records("clean"))]);
+        set_up(&repo.dir, &["config", "filter.one.required", "true"]);
+        set_up(&repo.dir, &["config", "filter.two.Part.process", &repo.records("process")]);
+        let edit = || {
+            std::fs::write(repo.dir.join("a.txt"), "ONE\n").unwrap();
+            std::fs::write(repo.dir.join("b.txt"), "TWO\n").unwrap();
+        };
+        edit();
+        repo.control(&["status"], "clean");
+        edit();
+        repo.control(&["status"], "process");
+        edit();
+        assert_eq!(changed(&repo.root()), ["a.txt", "b.txt"]);
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+        // Staging is the person's own action: the filter still does its work.
+        let _ = wait(git_stage(repo.root(), "a.txt".into(), None, false));
+        assert_eq!(repo.ran(), ["clean"]);
+        // A name that can't be replaced: refused, not run.
+        std::fs::write(repo.dir.join(".gitattributes"), "a.txt filter=x=y\n").unwrap();
+        set_up(&repo.dir, &["config", "filter.x=y.clean", &format!("{}; cat", repo.records("clean"))]);
+        edit();
+        repo.control(&["status"], "clean");
+        edit();
+        assert!(wait(git_status(repo.root())).is_err());
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    #[test]
+    fn a_submodules_settings_do_not_run_programs_either() {
+        let repo = Repo::new("submodule");
+        let origin = repo.ran.with_file_name("origin");
+        make(&origin);
+        set_up(&repo.dir, &["submodule", "--quiet", "add", &origin.to_string_lossy().replace('\\', "/"), "inner"]);
+        std::fs::create_dir(repo.dir.join("folder")).unwrap();
+        std::fs::write(repo.dir.join("folder/c.txt"), "three\n").unwrap();
+        set_up(&repo.dir, &["add", "-A"]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "submodule"]);
+        let inner = repo.dir.join("inner");
+        std::fs::write(inner.join(".gitattributes"), "a.txt filter=one\n").unwrap();
+        set_up(&inner, &["config", "filter.one.clean", &format!("{}; cat", repo.records("clean"))]);
+        set_up(&inner, &["config", "core.fsmonitor", &repo.records("fsmonitor")]);
+        std::fs::write(inner.join("a.txt"), "ONE\n").unwrap();
+        repo.control(&["status"], "clean");
+        std::fs::write(inner.join("a.txt"), "TWO\n").unwrap();
+        repo.control(&["status"], "fsmonitor");
+        std::fs::write(inner.join("a.txt"), "ONE\n").unwrap();
+        assert_eq!(changed(&repo.root()), ["inner"]);
+        // Git looks at the whole repository, also when a folder in it is the project.
+        std::fs::write(inner.join("a.txt"), "TWO\n").unwrap();
+        assert_eq!(changed(&repo.dir.join("folder").to_string_lossy()), [""; 0]);
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    #[test]
+    fn the_persons_own_filter_of_the_same_name_is_kept() {
+        let listing = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0global\0filter.lfs.required\ntrue\0global\0filter.mine.clean\nmine\0\
+            local\0core.bare\nfalse\0local\0filter.lfs.clean\nevil\0worktree\0filter.lfs.process\nevil\0local\0filter.Other.required\0";
+        let mut filters = Filters::default();
+        filters.read(listing.to_vec()).unwrap();
+        let options: Vec<String> = filters.replacements().unwrap().into_iter().filter(|option| option != "-c").collect();
+        assert_eq!(options, [
+            "filter.Other.clean=", "filter.Other.process=", "filter.Other.required=false",
+            "filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.process=", "filter.lfs.required=true",
+        ]);
+        assert!(Filters::default().read(b"local\0filter.\xff.clean\nevil\0".to_vec()).is_err());
     }
 }
