@@ -1,5 +1,5 @@
-import { type Extension, Annotation, Compartment, EditorSelection, EditorState, Prec, RangeSet, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state'
-import { cursorDocEnd, defaultKeymap, history, historyKeymap, indentWithTab, redo, selectAll, toggleComment, undo } from '@codemirror/commands'
+import { type Extension, type TransactionSpec, Annotation, Compartment, EditorSelection, EditorState, Prec, RangeSet, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state'
+import { cursorDocEnd, defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, selectAll, toggleComment, undo } from '@codemirror/commands'
 import {
   Decoration, type DecorationSet, EditorView, GutterMarker, ViewPlugin, type ViewUpdate, crosshairCursor, drawSelection, dropCursor, gutter, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, highlightTrailingWhitespace, highlightWhitespace, keymap, lineNumbers, rectangularSelection, scrollPastEnd,
@@ -706,6 +706,24 @@ function breakpointGutter(toggle: (line: number) => void, menu: (line: number, e
 /** Marks a change copied in from the same file open in another pane. */
 const synced = Annotation.define<boolean>()
 
+const minimalChanges = (current: string, next: string) => textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+/** Brings an editor up to `text` without a step in its undo history. */
+const syncTo = (state: EditorState, text: string): TransactionSpec => ({ changes: minimalChanges(state.doc.toString(), normalize(text)), annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
+/** An outside change as transactions: first anything the editor hadn't caught up with, then the change
+ *  as an undo step apart from the typing around it. Marked synced: the tab already has the text. */
+function outsideTransactions(state: EditorState, { from, to }: OutsideChange) {
+  const sync = state.update(syncTo(state, from))
+  return [sync, sync.state.update({ changes: minimalChanges(sync.state.doc.toString(), normalize(to)), annotations: [synced.of(true), isolateHistory.of('full')] })]
+}
+/** Records an outside change for a tab no editor is showing, so it can be undone when the tab is back. */
+export function rememberOutside(memory: EditorMemory, change: OutsideChange) {
+  if (!memory.state) { memory.pending = [...(memory.pending ?? []), change]; return }
+  for (const transaction of outsideTransactions(memory.state, change)) {
+    memory.state = transaction.state
+    memory.scroll = memory.scroll?.map(transaction.changes)
+  }
+}
+
 // ---- Coverage: a thin bar beside lines the tests ran (green) and didn't (red) ----
 const setCoverage = StateEffect.define<{ covered: number[]; missed: number[] } | null>()
 class CoverageMarker extends GutterMarker {
@@ -910,10 +928,17 @@ export interface EditorHandle {
   /** Where the caret is on screen, for a menu beside it. */
   caretPoint: () => { x: number; y: number } | null
   text: () => string
+  /** The file this editor changes; null when it only shows text (a diff, an old version). */
+  file: string | null
+  /** Makes a change that came from outside (the assistant) as one undo step of its own. */
+  applyOutside: (change: OutsideChange) => void
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
-export interface EditorMemory { state?: EditorState; top?: number; left?: number; scroll?: StateEffect<unknown> }
+/** A tab's text before and after a change made outside the editor. */
+export interface OutsideChange { from: string; to: string }
+/** `pending`: outside changes to a file no editor has shown yet, for its first one to make undoable. */
+export interface EditorMemory { state?: EditorState; top?: number; left?: number; scroll?: StateEffect<unknown>; pending?: OutsideChange[] }
 interface Props {
   path: string
   text: string
@@ -996,10 +1021,12 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
       }
     },
     text: () => editor.state.doc.toString(),
+    file: editor.state.readOnly ? null : path,
+    applyOutside: change => editor.dispatch(outsideTransactions(editor.state, change)),
     replaceAll: next => {
       const current = editor.state.doc.toString()
       if (current === next || editor.state.readOnly) return
-      const changes = textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+      const changes = minimalChanges(current, next)
       editor.dispatch({ changes, userEvent: 'input.format' })
     },
     tidy: ({ trim, finalNewline }) => {
@@ -1183,9 +1210,19 @@ export default function Editor(props: Props) {
     const line = current.initialLine ?? 1
     const initialPosition = source.split('\n').slice(0, line - 1).reduce((sum, item) => sum + item.length + 1, 0)
     const memory = current.memory
+    const selection = { anchor: Math.min(initialPosition, source.length) }
+    const freshState = () => {
+      if (!memory?.pending) return EditorState.create({ doc: source, extensions, selection })
+      // Changed by the assistant before it was first shown: start from the earlier text, so undo works.
+      let state = EditorState.create({ doc: normalize(memory.pending[0].from), extensions })
+      for (const change of memory.pending) for (const transaction of outsideTransactions(state, change)) state = transaction.state
+      memory.pending = undefined
+      state = state.update(syncTo(state, source)).state
+      return state.update({ selection }).state
+    }
     const editor = new EditorView({
       parent: host.current,
-      state: memory?.state ?? EditorState.create({ doc: source, extensions, selection: { anchor: Math.min(initialPosition, source.length) } }),
+      state: memory?.state ?? freshState(),
       // Come back to the exact line that was at the top, not to the caret (or the end of the file).
       scrollTo: memory?.state ? memory.scroll : undefined,
     })
@@ -1263,11 +1300,8 @@ export default function Editor(props: Props) {
     // Remember it as the text in step, so the same text coming back later (a stash brought back,
     // an undo elsewhere) is applied rather than mistaken for this editor's own last edit.
     emitted.current = props.text
-    const next = normalize(props.text)
-    const current = editor.state.doc.toString()
-    if (next === current) return
-    const changes = textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
-    editor.dispatch({ changes, annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
+    if (normalize(props.text) === editor.state.doc.toString()) return
+    editor.dispatch(syncTo(editor.state, props.text))
   }, [props.text, props.diff, props.path])
 
   const options = props.options

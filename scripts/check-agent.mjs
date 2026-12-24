@@ -117,7 +117,7 @@ function makeHost(options = {}) {
     check: async path => { log.push(['check', path]); if (options.checkFails) throw new Error('check failed'); return { sensitive: (options.sensitive ?? sensitiveName)(path) } },
     read: async path => { if (sensitiveName(path)) throw new Error('This file may hold secrets, so the assistant needs your approval first.'); if (!(path in files)) throw new Error('The file couldn\'t be read.'); return files[path] },
     search: async query => Object.entries(files).filter(([path]) => !sensitiveName(path)).flatMap(([path, text]) => text.split('\n').map((line, index) => [path, index + 1, line]).filter(([, , line]) => line.toLowerCase().includes(query.toLowerCase())).map(([p, n, line]) => `${p}:${n}: ${line}`)).join('\n') || 'No matches.',
-    write: async (path, contents) => { if (sensitiveName(path)) throw new Error('needs approval'); files[path] = contents },
+    write: async (path, contents) => { if (sensitiveName(path)) throw new Error('needs approval'); if (options.unsaved) return 'unsaved'; files[path] = contents; return 'saved' },
     prepare: async (op, path, payload = {}) => {
       log.push(['prepare', op, path])
       const before = files[path] ?? null
@@ -301,6 +301,17 @@ for (const provider of providers) {
     expect(requests[1].raw.includes(ai.NOT_CLEAN.slice(10, 40)) && !requests[1].raw.includes(ai.NOT_APPLIED), 'the model was told the wrong outcome')
     expect(!requests[1].raw.includes('still-backup') && !requests[1].raw.includes('setuid'), 'the model saw the failure detail')
     expect(shown.tools.some(tool => tool.detail?.includes('kept a backup')), 'the person was not told')
+  })
+
+  await test(`${provider}: an edit or write left unsaved in the editor isn't reported as saved`, async () => {
+    for (const tool of [{ name: 'edit_file', input: { path: 'notes.txt', old_text: 'notes', new_text: 'more' } }, { name: 'write_file', input: { path: 'notes.txt', contents: 'more\n' } }]) {
+      for (const unsaved of [true, false]) {
+        requests = []
+        queue = [{ tools: [tool] }, { text: 'ok' }]
+        await ask(provider, { host: makeHost({ unsaved }), redactor: new ai.Redactor() })
+        expect(requests[1].raw.includes('Saved notes.txt.') === !unsaved && requests[1].raw.includes('in the editor but not saved') === unsaved, tool.name + ': the model was told the wrong outcome')
+      }
+    }
   })
 
   await test(`${provider}: the attached file is checked through Rust on every send`, async () => {
