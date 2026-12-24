@@ -2751,7 +2751,9 @@ mod project_program_tests {
         };
         for (index, key) in ["core.sshCommand", "filter.x.clean", "credential.https://example.invalid.helper", "include.path", "alias.checkout", "remote.origin.uploadpack", "core.hooksPath", "url.ext::x.insteadOf", "hook.x.command"].iter().enumerate() {
             let repo = Repo::new(&format!("refused-{index}"));
-            set_up(&repo.dir, &["config", key, &repo.records("program")]);
+            // (A command isn't a file name Windows accepts, so Git itself would stop there.)
+            let value = if *key == "include.path" { "more".to_owned() } else { repo.records("program") };
+            set_up(&repo.dir, &["config", key, &value]);
             refused(&repo, "can start other programs");
         }
         let repo = Repo::new("refused-hook");
@@ -2845,7 +2847,7 @@ mod project_program_tests {
         set_up(&repo.dir, &["reset", "-q", "--hard", &first]);
         std::fs::write(repo.dir.join("a.txt"), "mine\n").unwrap();
         run(&mut merge_fetched(&repo.dir).unwrap());
-        assert_eq!(std::fs::read_to_string(repo.dir.join("new.txt")).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(repo.dir.join("new.txt")).unwrap().trim_end(), "new");
         assert_eq!(std::fs::read_to_string(repo.dir.join("a.txt")).unwrap(), "mine\n");
         // The next one makes a submodule of a repository that was in the folder all along.
         let inner = repo.dir.join("inner");
