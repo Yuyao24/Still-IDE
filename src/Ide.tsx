@@ -3135,13 +3135,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const drawerSlider = useSlider(drawer + drawerOpen + sidebar)
   const projectEntries = journalEntries.filter(entry => entry.root === workspace.root).slice(-5).reverse()
-  const codeOf = (path: string, text: string) => highlightToHtml(text.split('\n').slice(0, 34).join('\n'), path.split('.').at(-1) ?? '')
+  // The open files in colour, for the overview. Only while it's open: colouring them all takes far too long to
+  // do on each keystroke. Lines are drawn up to 1,000 characters, far past a card's edge.
+  const cardCode = useMemo(() => new Map(!overview ? [] : tabs.map(tab => [tab.id,
+    highlightToHtml((tab.diff ? tab.diff.after : tab.contents).split('\n', 34).join('\n'), tab.path.split('.').at(-1) ?? '', 1000)])), [overview, tabs])
   const excerpt = (text: string, count: number) => <pre>{text.split('\n').slice(0, count).join('\n')}</pre>
-  const cards: OverviewCard[] = [
+  const cards: OverviewCard[] = !overview ? [] : [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
       key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
-      wide: tab.id === selected, current: tab.id === selected, code: codeOf(tab.path, tab.diff ? tab.diff.after : tab.contents), body: null,
+      wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
     { key: 'explorer', kind: 'tool', title: 'Files', note: 'fullscreen', fullLabel: 'Open files', full: false, body: <span className="ov-list">{(directories[''] ?? []).slice(0, 7).map(entry => <span key={entry.path}>{entry.name}{entry.directory ? '/' : ''}</span>)}</span> },
