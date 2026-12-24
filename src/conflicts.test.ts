@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addTheirs, applyEdit, applyExternal, ConflictError, discardedBy, FlushError, hasConflict, isDirty, keptVersions,
-  markSaved, resolveConflict, restoreDraft, type ConflictTab,
+  addTheirs, applyEdit, applyExternal, ConflictError, discardedBy, draftOver, FlushError, hasConflict, isDirty, keptVersions,
+  markGone, markSaved, onDisk, resolveConflict, restoreDraft, type ConflictTab,
 } from './conflicts'
 
 const nb = (contents: string, saved = contents, theirs?: ConflictTab['theirs']): ConflictTab => ({ id: 'a.ipynb', path: 'a.ipynb', contents, saved, theirs })
@@ -82,16 +82,26 @@ describe('applyExternal', () => {
     const { tab, outcome } = applyExternal(nb('looks clean'), 'new', 'disk', true)
     expect(outcome).toBe('conflict')
     expect(tab.contents).toBe('looks clean')
-    expect(applyExternal(py('looks clean'), 'new', 'disk', true).outcome).toBe('unchanged')
+    expect(applyExternal(py('looks clean'), 'new', 'disk', true).outcome).toBe('conflict')
   })
   it('a tab with only versions waiting is not clean, so it is not replaced', () => {
     const { tab } = applyExternal(nb('a', 'a', [v('1', 'x')]), 'b', 'disk', false, 1, '2')
     expect(tab.contents).toBe('a')
     expect(tab.theirs?.map(item => item.text)).toEqual(['x', 'b'])
   })
-  it('other files with unsaved work keep their earlier behaviour', () => {
-    const tab = py('mine', 'old')
-    expect(applyExternal(tab, 'theirs', 'disk')).toEqual({ tab, outcome: 'unchanged' })
+  it('another file with unsaved work keeps it, beside the one version on disk now', () => {
+    let { tab, outcome } = applyExternal(py('mine', 'old'), 'one', 'disk', false, 1, '1', 500)
+    expect(outcome).toBe('conflict')
+    expect(tab).toMatchObject({ contents: 'mine', saved: 'one', theirs: [{ id: '1', text: 'one', at: 1, source: 'disk', modified: 500 }] })
+    ;({ tab, outcome } = applyExternal(tab, 'two', 'disk', false, 2, '2'))
+    expect(outcome).toBe('conflict')
+    expect(tab.theirs).toEqual([{ id: '2', text: 'two', at: 2, source: 'disk' }])
+    expect(isDirty(tab)).toBe(true)
+  })
+  it('another file has nothing left to choose once the disk holds its text', () => {
+    const { tab } = applyExternal(applyExternal(py('mine', 'old'), 'theirs', 'disk').tab, 'mine', 'disk')
+    expect(tab).toMatchObject({ contents: 'mine', saved: 'mine', theirs: undefined })
+    expect(isDirty(tab)).toBe(false)
   })
   it('no outcome clears versions waiting', () => {
     const waiting = [v('1', 'x')]
@@ -162,5 +172,52 @@ describe('errors', () => {
   it('say what happened by file name', () => {
     expect(new ConflictError('nb/a.ipynb').message).toContain('a.ipynb has other versions waiting')
     expect(new FlushError([{ path: 'x/b.ipynb', error: 'boom' }]).message).toContain('b.ipynb')
+  })
+})
+
+describe('files other than notebooks', () => {
+  const waiting = () => applyExternal(py('mine', 'old'), 'theirs', 'disk', false, 1, 'd').tab
+  it('keep the choice while typing goes on, until the text is the one on disk', () => {
+    expect(onDisk(applyEdit(waiting(), 'mine too', 'mine'))?.text).toBe('theirs')
+    const same = applyEdit(waiting(), 'theirs', 'mine')
+    expect([hasConflict(same), isDirty(same)]).toEqual([false, false])
+  })
+  it('keeping mine leaves it unsaved over the new disk text; using the disk leaves nothing unsaved', () => {
+    const snapshot = { contents: 'mine', theirs: ['d'] }
+    const mine = resolveConflict(waiting(), null, snapshot)!
+    expect([mine.contents, mine.saved, isDirty(mine)]).toEqual(['mine', 'theirs', true])
+    const disk = resolveConflict(waiting(), 'd', snapshot)!
+    expect([disk.contents, isDirty(disk)]).toEqual(['theirs', false])
+  })
+  it('say what to do when a save is refused', () => {
+    expect(new ConflictError('src/a.py').message).toBe('a.py changed outside Still. Choose which version to keep before saving.')
+  })
+})
+
+describe('deleted files', () => {
+  it('keep their text; there is no other version to choose', () => {
+    const tab = markGone(applyExternal(py('mine', 'old'), 'theirs', 'disk').tab)
+    expect(tab).toMatchObject({ contents: 'mine', gone: true, theirs: undefined })
+    expect(isDirty(markGone(py('same')))).toBe(false)
+    expect(markGone(nb('mine', 'disk', [v('1', 'x')])).theirs).toHaveLength(1)
+  })
+  it('are ordinary again when the file is back', () => {
+    expect(applyExternal(markGone(py('a')), 'a', 'disk').tab.gone).toBeUndefined()
+    expect(applyExternal(markGone(py('a')), 'b', 'disk')).toMatchObject({ outcome: 'replaced', tab: { contents: 'b', gone: undefined } })
+    expect(applyExternal(markGone(py('mine', 'old')), 'b', 'disk')).toMatchObject({ outcome: 'conflict', tab: { contents: 'mine', gone: undefined } })
+  })
+})
+
+describe('draftOver', () => {
+  it('brings a draft back as unsaved text', () => {
+    expect(draftOver(py('disk'), 'draft', false, undefined)).toEqual({ ...py('disk'), contents: 'draft' })
+  })
+  it('offers the choice when the disk changed meanwhile, or it was still waiting', () => {
+    expect(draftOver(py('disk'), 'draft', true, undefined, 1, 'd').theirs).toEqual([v('d', 'disk')])
+    expect(draftOver(py('disk'), 'draft', false, [v('k', 'older')], 1, 'd').theirs).toEqual([v('d', 'disk')])
+    expect(draftOver(nb('disk'), 'draft', true, [v('k', 'older')], 1, 'd').theirs?.map(item => item.text)).toEqual(['older', 'disk'])
+  })
+  it('has no other version for a deleted file', () => {
+    expect(draftOver(markGone(py('')), 'draft', true, undefined)).toMatchObject({ contents: 'draft', gone: true })
   })
 })

@@ -971,3 +971,68 @@ fn grep_excludes_protected_names_where_grep_allows_it() {
         }
     }
 }
+
+// ---- Saving over a file someone else may have changed --------------------------------------------
+
+#[test]
+fn a_save_never_replaces_a_change_made_on_the_server() {
+    for v in variants() {
+        let c = Case::new("save", &v);
+        let (r, root) = (c.runner(), c.root());
+        let file = c.file("notes.txt", "one\n");
+        save(&r, &root, "notes.txt", "two\n", "one\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\n", "{}", v.name);
+        fs::write(&file, "a teammate's edit\n").unwrap();
+        assert_eq!(save(&r, &root, "notes.txt", "mine\n", "two\n").unwrap_err(), DISK_CHANGED, "{}", v.name);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a teammate's edit\n", "{}", v.name);
+        assert!(backups(&c).is_empty(), "{}", v.name);
+    }
+}
+
+#[test]
+fn a_save_keeps_the_line_endings_on_the_server() {
+    for v in variants() {
+        let c = Case::new("crlf", &v);
+        let file = c.file("notes.txt", "one\r\ntwo\r\n");
+        save(&c.runner(), &c.root(), "notes.txt", "one\nthree\n", "one\ntwo\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\r\nthree\r\n", "{}", v.name);
+    }
+}
+
+#[test]
+fn a_save_works_without_a_hash_tool_and_still_checks_the_text() {
+    for v in variants() {
+        let c = Case::new("nosha", &v);
+        c.flag("no-sha");
+        let file = c.file("notes.txt", "one\n");
+        save(&c.runner(), &c.root(), "notes.txt", "two\n", "one\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\n", "{}", v.name);
+        assert_eq!(save(&c.runner(), &c.root(), "notes.txt", "three\n", "one\n").unwrap_err(), DISK_CHANGED, "{}", v.name);
+    }
+}
+
+#[test]
+fn a_deleted_file_is_reported_and_not_brought_back() {
+    for v in variants() {
+        let c = Case::new("deleted", &v);
+        for path in ["notes.txt", "gone/deep/notes.txt"] {
+            assert_eq!(save(&c.runner(), &c.root(), path, "mine\n", "one\n").unwrap_err(), DISK_DELETED, "{}: {path}", v.name);
+        }
+        assert!(!c.root.join("notes.txt").exists());
+    }
+}
+
+#[test]
+fn stamps_tell_files_missing_files_and_the_rest_apart() {
+    for v in variants() {
+        let c = Case::new("stamps", &v);
+        let file = c.file("it's here.txt", "four");
+        c.file("sub/a.txt", "x");
+        std::os::unix::fs::symlink("nowhere", c.root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("/", c.root.join("out")).unwrap();
+        let found = stamps(&c.runner(), &c.root(), &["it's here.txt", "b.txt", "gone/deep/b.txt", "sub", "dangling", "out/no-such-file", "sub/a.txt/b"]).unwrap();
+        assert_eq!(found.iter().map(|item| item.state).collect::<Vec<_>>(), ["file", "missing", "missing", "unknown", "unknown", "unknown", "unknown"], "{}", v.name);
+        assert_eq!((found[0].size, found[0].modified), (4, Some(fs::metadata(&file).unwrap().mtime() as u64 * 1000)), "{}", v.name);
+        assert!(stamps(&c.runner(), &format!("{}/unplugged", c.root()), &["a.txt"]).is_err(), "{}", v.name);
+    }
+}

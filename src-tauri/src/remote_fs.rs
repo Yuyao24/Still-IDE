@@ -20,7 +20,7 @@
 use crate::{
     config::SshHost,
     sensitive::{is_sensitive, PathCheck},
-    workspace::Result,
+    workspace::{Result, Stamp, DISK_CHANGED, DISK_DELETED},
 };
 use std::collections::HashMap;
 use tauri::AppHandle;
@@ -145,6 +145,28 @@ for rel do
     if ! resolve "$pp" || [ ! -d "$RES" ]; then out "u$i" -
     elif ! inside "$RES"; then out "x$i" -
     else out "n$i" "$RES"; fi
+  fi
+done
+finish OK
+"#;
+
+/// Args: root, then relative paths. One answer per path: f<i> (seconds since 1970 it was last changed, and
+/// its size), m<i> (certainly missing: the nearest folder that exists is inside the project), u<i> (can't tell).
+const STAMPS: &str = r#"
+base=$1; shift
+i=0
+for rel do
+  i=$((i + 1)); p="$base/$rel"
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    if resolve "$p" && inside "$RES" && [ -f "$RES" ] && s=$(stat -c '%Y %s' "$RES" 2>/dev/null || stat -f '%m %z' "$RES" 2>/dev/null); then out "f$i" "$s"
+    else out "u$i" -; fi
+  else
+    near=$rel
+    while :; do
+      case $near in */*) near=${near%/*}; pp="$base/$near" ;; *) near=''; pp=$base ;; esac
+      if [ -z "$near" ] || [ -e "$pp" ] || [ -L "$pp" ]; then break; fi
+    done
+    if resolve "$pp" && inside "$RES" && [ -x "$RES" ]; then out "m$i" -; else out "u$i" -; fi
   fi
 done
 finish OK
@@ -656,6 +678,59 @@ pub struct Expect<'a> {
     pub sha256: &'a str,
     pub resolved: &'a str,
     pub ident: &'a str,
+}
+
+/// Looks at several files in one round trip, without reading them.
+pub fn stamps(runner: &dyn Runner, root: &str, rels: &[&str]) -> Result<Vec<Stamp>> {
+    check_root(root)?;
+    for rel in rels {
+        check_rel(rel, false)?;
+    }
+    let mut args = vec![root];
+    args.extend(rels);
+    let answer = parse(&runner.run(&command_line(runner.shell(), STAMPS, &args)?, None, 25)?)?;
+    if answer.status() != "OK" {
+        return Err(message(answer.status()));
+    }
+    Ok((1..=rels.len())
+        .map(|i| {
+            if answer.get(&format!("m{i}")).is_some() {
+                return Stamp::no_file("missing");
+            }
+            let found = answer.get(&format!("f{i}")).and_then(|text| text.split_once(' ')).and_then(|(time, size)| Some((time.parse::<u64>().ok()?, size.parse().ok()?)));
+            found.map_or(Stamp::no_file("unknown"), |(time, size)| Stamp { state: "file", modified: Some(time * 1000), size })
+        })
+        .collect())
+}
+
+/// Saves a file that was read earlier as `previous` (with plain line endings), only if the server still
+/// has that text: checked here, and again on the server just before the write. The file's own line
+/// endings are kept.
+pub fn save(runner: &dyn Runner, root: &str, rel: &str, contents: &str, previous: &str) -> Result<()> {
+    let (bytes, resolved) = match read(runner, root, rel, false, None) {
+        Ok(found) => found,
+        Err(error) => {
+            let missing = stamps(runner, root, &[rel]).is_ok_and(|found| found[0].state == "missing");
+            return Err(if missing { DISK_DELETED.into() } else { error });
+        }
+    };
+    let current = std::str::from_utf8(&bytes).map_err(|_| DISK_CHANGED.to_string())?;
+    if plain(current) != plain(previous) {
+        return Err(DISK_CHANGED.into());
+    }
+    let contents = if current.contains("\r\n") { plain(contents).replace('\n', "\r\n") } else { contents.to_owned() };
+    let sha: String = crate::safe_fs::sha256(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let expect = |sha256| Some(Expect { sha256, resolved: &resolved.path, ident: &resolved.ident });
+    let saved = match write(runner, root, rel, contents.as_bytes(), expect(&sha)) {
+        // No SHA-256 tool on this server: the check above and the file's identity have to do.
+        Err(error) if error == message("NOHASH") => write(runner, root, rel, contents.as_bytes(), expect("-")),
+        other => other,
+    };
+    saved.map_err(|error| if error == message("CHANGED") { DISK_CHANGED.into() } else { error })
+}
+
+fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// POSIX `cksum`: CRC-32 (polynomial 0x04C11DB7, most significant bit first) over the bytes and

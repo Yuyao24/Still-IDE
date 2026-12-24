@@ -1842,15 +1842,23 @@ pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".into())
 }
 
+/// Saves a remote text file only if the server still has `previous`: in place, with a protected backup
+/// (remote_fs.rs).
 #[tauri::command]
-pub async fn ssh_write(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String, contents: String) -> Result<()> {
+pub async fn ssh_write(app: AppHandle, store: State<'_, Store>, id: String, root: String, path: String, contents: String, previous: String) -> Result<()> {
     let host = find_host(&store, &id)?;
-    blocking(move || write_remote(&app, &host, &root, &path, contents)).await
+    blocking(move || crate::remote_fs::save(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &path, &contents, &previous)).await
 }
 
-/// Writes a remote text file inside the project: in place, with a protected backup (remote_fs.rs).
-pub(crate) fn write_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str, contents: String) -> Result<()> {
-    crate::remote_fs::write(&crate::remote_fs::Ssh { app, host }, root, path, contents.as_bytes(), None)
+/// Looks at open remote files, to notice changes made on the server.
+#[tauri::command]
+pub async fn ssh_stamps(app: AppHandle, store: State<'_, Store>, id: String, root: String, paths: Vec<String>) -> Result<Vec<crate::workspace::Stamp>> {
+    let host = find_host(&store, &id)?;
+    blocking(move || {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        crate::remote_fs::stamps(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &paths)
+    })
+    .await
 }
 
 #[tauri::command]

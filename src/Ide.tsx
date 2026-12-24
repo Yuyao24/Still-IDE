@@ -12,7 +12,7 @@ import {
 } from 'lucide-react'
 import {
   agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
-  type Branches, type Change, type Commit, type Diagnostic, type Diff, type Entry, type GitStatus, type JobEvent, type Packages, type Runtimes,
+  type Branches, type Change, type Commit, type Diagnostic, type Diff, type Entry, type FileStamp, type GitStatus, type JobEvent, type Packages, type Runtimes,
   type SshHost, type SshOverview, type Workspace,
   tex, type TexResult,
 } from './bridge'
@@ -59,19 +59,21 @@ const Terminal = lazy(() => import('./Terminal'))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
 import { rebaseEdit } from './agentEdits'
-import { applyEdit, applyExternal, ConflictError, discardedBy, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markSaved as markSavedIf, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
+import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, draftOver, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markGone, markSaved as markSavedIf, onDisk, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
+import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
 type DocView = 'edit' | 'split' | 'preview'
-/** `theirs`: other versions of a notebook waiting for a choice (see conflicts.ts); while any wait, the
- *  tab counts as unsaved and can't be saved.
+/** `theirs`: other versions of the file waiting for a choice (see conflicts.ts); while any wait, the
+ *  tab counts as unsaved and can't be saved. `gone`: the file was deleted outside Still.
+ *  `compare`: a diff tab showing the disk's version beside the unsaved one of the file at `path`.
  *  `everSensitive`: Rust judged this tab's file as possibly holding secrets at some point. It never
  *  goes back to false for the tab's lifetime (rename and move included), so the assistant never gets its
  *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
-type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[] }
+type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean }
 type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
@@ -98,10 +100,18 @@ const initialOutput: OutputEntry[] = [
 ]
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 const dirty = (tab: Tab) => isDirty(tab)
+/** Versions that exist only in the tab: a notebook's. (Another file's other version is on disk.) */
+const holdsVersions = (tab: Tab) => hasConflict(tab) && isNotebookPath(tab.path)
+/** Whether a save was refused because the disk had changed (the words come from Rust, workspace.rs). */
+const changedOutside = (error: unknown) => /changed on disk|deleted on disk/.test(errorText(error))
+/** Waiting quietly for the person: auto save leaves these alone. */
+const waiting = (error: unknown) => error instanceof ConflictError || error instanceof DeletedError || error instanceof FlushError
 const fileTab = (path: string, contents: string, line: number | undefined, everSensitive: boolean): Tab => ({ id: path, path, contents, saved: contents, memory: {}, line, everSensitive })
 /** Replaces a tab with new contents while keeping what belongs to the tab itself, including the flag:
  *  once sensitive, always sensitive for this tab. */
 const nextTab = (previous: Tab, changes: Partial<Tab>): Tab => ({ ...previous, ...changes, everSensitive: Boolean(previous.everSensitive || changes.everSensitive) })
+/** The largest version local history keeps. */
+const historyLimit = 2 * 1024 * 1024
 const localRunnable = ['Python', 'Java', 'JavaScript', 'Go', ...(navigator.userAgent.includes('Windows') ? [] : ['Shell'])]
 const remoteRunnable = ['Python', 'Java', 'JavaScript', 'Go', 'Shell', 'Ruby']
 
@@ -483,7 +493,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const back = () => {
       if (Date.now() - last < 4000) return
       last = Date.now()
-      void refreshFiles(); void refreshGit(); void refreshCleanTabs()
+      void refreshFiles(); void refreshGit()
     }
     addEventListener('focus', back)
     return () => removeEventListener('focus', back)
@@ -563,44 +573,78 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     } catch (error) { if (generation.current === id) notify(error) }
   }
 
-  /** Picks up outside changes: clean tabs take the disk's text; a notebook with unsaved work keeps it
-   *  and gets the disk's text as a version to choose from (see takeExternal). */
-  async function refreshCleanTabs(id = generation.current) {
-    const originals = tabsRef.current.filter(tab => !tab.diff && !tab.binary && (!dirty(tab) || isNotebookPath(tab.path)))
-    const reads = await Promise.allSettled(originals.map(tab => fs.readChecked(tab.path)))
-    if (generation.current !== id) return
-    const replacements = new Map<string, { original: Tab; contents: string; sensitive: boolean }>()
-    reads.forEach((result, index) => {
-      const original = originals[index]
-      if (result.status === 'fulfilled' && result.value.contents !== original.saved) replacements.set(original.id, { original, contents: result.value.contents, sensitive: result.value.sensitive })
-    })
-    if (!replacements.size) return
-    for (const replacement of replacements.values()) {
-      if (isNotebookPath(replacement.original.path)) takeExternal(replacement.original.path, replacement.contents, 'disk', replacement.sensitive)
-    }
-    commitTabs(previous => previous.map(tab => {
-      const replacement = replacements.get(tab.id)
-      // Text read during a save may be that save's own; the save updates its tab itself.
-      return replacement && !saving.current.has(tab.id) && !isNotebookPath(tab.path) && tab.memory === replacement.original.memory && !dirty(tab) && tab.saved === replacement.original.saved
-        ? nextTab(tab, { contents: replacement.contents, saved: replacement.contents, memory: {}, everSensitive: replacement.sensitive }) : tab
+  /** What the disk looked like when each open tab was last compared with it. */
+  const seenStamps = useRef(new Map<string, string>())
+  /** Picks up what other programs did to the open files. A tab with nothing unsaved takes the new text; one
+   *  with unsaved work keeps it, and the disk's text waits as a version to choose from; a tab whose file is
+   *  gone says so. `quick` reads only the files that look different from last time. */
+  async function refreshOpenTabs(quick = false, id = generation.current) {
+    const open = tabsRef.current.filter(tab => !tab.diff && !tab.binary && !saving.current.has(tab.id))
+    if (!open.length) return
+    const stamps = await fs.stamps(open.map(tab => tab.path)).catch(() => null)
+    if (generation.current !== id || !stamps) return
+    await Promise.all(open.map(async (tab, index) => {
+      const key = JSON.stringify(stamps[index])
+      if (quick && seenStamps.current.get(tab.id) === key) return
+      if (await lookAt(tab, stamps[index], id)) seenStamps.current.set(tab.id, key)
     }))
+  }
+  /** Compares one tab with its file; `stamp` was taken just before. True once the tab matches what was
+   *  found, false to look again next time. */
+  async function lookAt(tab: Tab, stamp: FileStamp, id: number, duringSave = false): Promise<boolean> {
+    if (stamp.state === 'unknown') return false
+    // A save of Still's own since the look started makes what was read out of date.
+    const current = () => {
+      if (generation.current !== id || (!duringSave && saving.current.has(tab.id))) return undefined
+      return tabsRef.current.find(item => item.id === tab.id && item.saved === tab.saved)
+    }
+    const read = () => fs.readChecked(tab.path).catch(() => null)
+    const pause = () => new Promise(resolve => setTimeout(resolve, 250))
+    if (stamp.state === 'missing') {
+      if (tab.gone) return true
+      // Many programs save by replacing the file, so for a moment there is none.
+      await pause()
+      const [again] = await fs.stamps([tab.path]).catch(() => [])
+      if (again?.state !== 'missing' || !current()) return false
+      commitTabs(previous => previous.map(item => item.id === tab.id ? markGone(item) : item))
+      return true
+    }
+    let file = await read()
+    let now = current()
+    if (!file || !now) return false
+    if (file.contents !== now.saved && (dirty(now) || !file.contents)) {
+      // Before asking the person, make sure it isn't a file another program is still writing.
+      await pause()
+      const again = await read()
+      now = current()
+      if (!again || !now || again.contents !== file.contents) return false
+      file = again
+    }
+    takeExternal(tab.path, file.contents, 'disk', file.sensitive, stamp.modified ?? undefined)
+    return true
   }
 
   /** The disk now holds `disk` for `path` (read back, or written by the assistant). Pending pane text is
-   *  collected first. Notebooks follow conflicts.ts: a clean tab takes the text, a tab with unsaved work
+   *  collected first. Tabs follow conflicts.ts: a clean tab takes the text, a tab with unsaved work
    *  keeps it and gets the disk's text as a version to choose from; nothing is replaced if a pane
-   *  couldn't hand over its text. Other files with unsaved work are left alone, as before. */
-  function takeExternal(path: string, disk: string, source: TheirsSource, sensitive?: boolean) {
+   *  couldn't hand over its text. */
+  function takeExternal(path: string, disk: string, source: TheirsSource, sensitive?: boolean, modified?: number) {
     const flush = flushPendingFor([path])
     let conflicts = 0
-    commitTabs(previous => previous.map(tab => {
-      if (tab.path !== path || tab.diff || tab.binary) return tab
-      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok)
-      if (outcome === 'replaced') return nextTab(next, { memory: {}, everSensitive: sensitive })
-      if (outcome === 'conflict') { conflicts++; return nextTab(next, { everSensitive: sensitive }) }
-      return next === tab ? tab : nextTab(next, { everSensitive: sensitive })
-    }))
-    if (conflicts) notify(fileName(path) + (source === 'agent' ? ' was changed by the assistant' : ' changed on disk') + ' while it had unsaved changes. Both versions are kept: choose one in the notebook.')
+    for (const tab of tabsRef.current) {
+      if (tab.path !== path || tab.diff || tab.binary) continue
+      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok, undefined, undefined, modified)
+      if (outcome === 'conflict') conflicts++
+      if (outcome === 'replaced') showDisk(tab, disk, { saved: disk, gone: undefined, everSensitive: sensitive })
+      else if (next !== tab) commitTabs(previous => previous.map(item => item === tab ? nextTab(next, { everSensitive: sensitive }) : item))
+    }
+    if (conflicts && isNotebookPath(path)) notify(fileName(path) + (source === 'agent' ? ' was changed by the assistant' : ' changed on disk') + ' while it had unsaved changes. Both versions are kept: choose one in the notebook.')
+  }
+  /** Replaces a tab's text with the disk's. The editor keeps its place and can undo it, except in a
+   *  notebook or where working out the difference would take long. */
+  function showDisk(tab: Tab, disk: string, changes: Partial<Tab>) {
+    if (!isNotebookPath(tab.path) && disk.length + tab.contents.length < 400_000) putInTab(tab, disk, changes)
+    else commitTabs(previous => previous.map(item => item.id === tab.id ? nextTab(item, { ...changes, contents: disk, memory: {} }) : item))
   }
 
   useEffect(() => {
@@ -672,11 +716,13 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       const checked = file ?? { contents: '', sensitive: true }
       const disk = checked.contents
       const theirs = keptVersions(entry.theirs)
+      const gone = !file && (await fs.stamps([entry.path]).catch(() => []))[0]?.state === 'missing'
       // A draft equal to the disk has nothing to bring back, unless it carries versions still waiting.
-      if (normalize(disk) === normalize(entry.contents) && !theirs) continue
-      if (textHash(normalize(disk)) !== entry.base) changed++
+      if (normalize(disk) === normalize(entry.contents) && !gone && !(theirs && isNotebookPath(entry.path))) continue
+      const outside = Boolean(file) && textHash(normalize(disk)) !== entry.base
+      if (outside) changed++
       // Released versions don't write the flag: Rust's check of the file decides (a failed check counts).
-      restored.push({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || checked.sensitive), contents: entry.contents, ...(theirs ? { theirs } : {}) })
+      restored.push(draftOver({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || checked.sensitive), ...(gone ? { gone } : {}) }, entry.contents, outside, theirs))
     }
     if (generation.current !== id) return
     backupsReady.current = true
@@ -689,7 +735,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     commitTabs(previous => [...previous.map(tab => { const item = restored.find(entry => entry.id === tab.id); return item ? restoreDraft(tab, item, unflushed.has(tab.path)) : tab }), ...restored.filter(item => !previous.some(tab => tab.id === item.id))])
     setSelected(previous => previous && !restored.some(item => item.id === previous) ? previous : restored[0].id)
     notify('Brought back unsaved changes in ' + (restored.length === 1 ? fileName(restored[0].path) : restored.length + ' files') + '.'
-      + (changed ? ' ' + (changed === 1 ? 'One file' : changed + ' files') + ' changed on disk since; compare before saving.' : ''))
+      + (changed ? ' ' + (changed === 1 ? 'One file' : changed + ' files') + ' changed on disk since: choose which version to keep.' : ''))
   }
   useEffect(() => {
     if (!desktop || workspace.sample || !backupsReady.current) return
@@ -723,7 +769,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (!flush.ok) return new FlushError(flush.failed).message.replace(/ Nothing was lost; try again\.$/, ' Leaving now loses them.')
     const unsaved = tabsRef.current.filter(dirty)
     if (!unsaved.length) return null
-    const conflicted = unsaved.filter(hasConflict)
+    const conflicted = unsaved.filter(holdsVersions)
     return 'Open files have unsaved changes.' + (conflicted.length ? ' Other versions waiting in ' + conflicted.map(tab => fileName(tab.path)).join(', ') + ' are lost too.' : '')
   }
 
@@ -768,7 +814,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       list: [...paths.map(path => path + ' \u2014 may hold secrets, not kept'), ...unchecked.map(path => path + ' \u2014 kept, checked before it comes back')], label: 'Save and close',
       action: () => {
         void (async () => {
-          for (const tab of tabsRef.current.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab).catch(notify)
+          for (const tab of tabsRef.current.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab, true).catch(notify)
           if (tabsRef.current.some(item => paths.includes(item.path) && dirty(item))) { notify('Some files weren’t saved, so Still stayed open.'); return }
           approvalAndClose()
         })()
@@ -838,7 +884,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (current.kind === 'git') {
         void refreshGit()
         if (['pull', 'fetch'].includes(current.action)) void refreshLog()
-        if (current.action === 'pull' && payload.code === 0) { void refreshFiles(); void refreshCleanTabs() }
+        if (current.action === 'pull' && payload.code === 0) { void refreshFiles(); void refreshOpenTabs() }
         if (current.action === 'commit' && payload.code === 0) {
           setCommit(''); void refreshLog()
           if (latestRecord.current) journal.add({ kind: 'commit', project: workspace.name, root: workspace.root, text: 'Committed “' + (current.detail ?? '').split('\n')[0].slice(0, 80) + '”' })
@@ -1111,7 +1157,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const unsaved = chosen.filter(dirty)
     if (!unsaved.length) { closeTabs(chosen); return }
     const ids = new Set(chosen.map(tab => tab.id))
-    const conflicted = unsaved.filter(hasConflict)
+    const conflicted = unsaved.filter(holdsVersions)
     askDiscard(title, (chosen.length === 1 ? 'This file has unsaved changes.' : 'Some have unsaved changes.')
       + (conflicted.length ? ' Other versions waiting in ' + conflicted.map(tab => fileName(tab.path)).join(', ') + ' are lost too.' : ''),
       () => closeTabs(tabsRef.current.filter(tab => ids.has(tab.id))))
@@ -1122,17 +1168,30 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   const closeSavedTabs = () => closeTabsSafely(() => tabsRef.current.filter(tab => !dirty(tab)), 'Close saved tabs?')
 
-  async function store(tab?: Tab) {
+  /** Creates an empty file; it must not exist yet. Missing folders are made too (on a server one by one). */
+  async function createFile(path: string) {
+    try { await fs.create(path) } catch (error) {
+      if (!remote || !parentPath(path)) throw error
+      const parts = parentPath(path).split('/')
+      for (let count = 1; count <= parts.length; count++) await fs.createFolder(parts.slice(0, count).join('/')).catch(() => {})
+      await fs.create(path)
+    }
+  }
+
+  /** Saves one tab. `bringBack`: the person asked to save, so a file deleted outside Still is made again;
+   *  otherwise that waits for them. */
+  async function store(tab?: Tab, bringBack = false): Promise<void> {
     if (!tab || tab.diff || tab.binary) return
     const id = generation.current
     const key = tab.id
     const previousSave = saving.current.get(key)
-    if (previousSave) { await previousSave; return store(tab) }
+    if (previousSave) { await previousSave; return store(tab, bringBack) }
     // The latest text first: a notebook may still hold keystrokes it hasn't handed over.
     const flush = flushPendingFor([tab.path])
     if (!flush.ok) throw new FlushError(flush.failed)
     let current = tabsRef.current.find(item => item.id === tab.id)
     if (current && hasConflict(current)) throw new ConflictError(current.path)
+    if (current?.gone && !bringBack) throw new DeletedError(current.path)
     /** Formatting and tidying replace the text only if it's still what they started from. */
     const replaceText = (text: string) => {
       const base = current!.contents
@@ -1145,7 +1204,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         if (text !== undefined) replaceText(text)
       }
       // While the formatter ran, the assistant may have changed the file (or be saving it now).
-      if (saving.current.has(key)) return store(tab)
+      if (saving.current.has(key)) return store(tab, bringBack)
       current = tabsRef.current.find(item => item.id === key)
     }
     if (current && (settings.trimOnSave || settings.finalNewline) && current.id === latest.current.selected && editor.current?.file === current.path) {
@@ -1153,10 +1212,12 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (tidied !== null && tidied !== current.contents) replaceText(tidied)
     }
     if (current && hasConflict(current)) throw new ConflictError(current.path)
-    if (!current || !dirty(current)) return
+    if (!current || (!dirty(current) && !current.gone)) return
+    if (current.gone && !bringBack) throw new DeletedError(current.path)
     const target = current
     const base = target.saved
-    const task = fs.save(target.path, target.contents, base).then(() => {
+    // A deleted file is made anew, which fails if something else made it meanwhile.
+    const task = (target.gone ? createFile(target.path).then(() => fs.save(target.path, target.contents, '')) : fs.save(target.path, target.contents, base)).then(() => {
       if (generation.current !== id) return
       const { added, removed } = lineChanges(target.saved, target.contents)
       if (added || removed) {
@@ -1168,13 +1229,17 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (docKind(target.path) === 'tex') compileTex(target.path)
       testsAfterSave(target.path)
       // Marked saved only if no outside change arrived meanwhile (that one is newer than what we wrote).
-      commitTabs(items => items.map(item => item.id === target.id ? markSavedIf(item, base, target.contents) : item))
+      commitTabs(items => items.map(item => item.id === target.id ? { ...markSavedIf(item, base, target.contents), ...(target.gone ? { gone: undefined } : {}) } : item))
+      if (target.gone) void refreshFiles(undefined, id)
       void refreshGit(id)
     }, async (error: unknown) => {
-      // Refused (usually: the file changed on disk). A notebook keeps both versions to choose from.
-      if (generation.current === id && isNotebookPath(target.path)) {
-        const disk = await fs.readChecked(target.path).catch(() => null)
-        if (disk && generation.current === id && disk.contents !== base) takeExternal(target.path, disk.contents, 'disk', disk.sensitive)
+      // Refused (usually: the file changed on disk). Both versions are kept to choose from.
+      const [stamp] = generation.current === id ? await fs.stamps([target.path]).catch(() => []) : []
+      if (stamp) await lookAt(target, stamp, id, true)
+      const now = tabsRef.current.find(item => item.id === key)
+      if (now && generation.current === id && (changedOutside(error) || target.gone)) {
+        if (hasConflict(now)) throw new ConflictError(now.path)
+        if (now.gone && !target.gone) throw new DeletedError(now.path)
       }
       throw error
     })
@@ -1185,26 +1250,34 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const storeRef = useRef(store)
   storeRef.current = store
 
+  /** Save, as the person asked for it. If the file changed outside Still, ask what to do. */
+  async function saveNow(tab?: Tab) {
+    try { await store(tab, true) } catch (error) {
+      if (tab && error instanceof ConflictError && !isNotebookPath(error.path)) { setSaveAsk(tab.id); return }
+      notify(error)
+    }
+  }
+
   /** Saves every file with unsaved changes; returns those that weren't saved and why. */
-  async function saveEach(skipConflicts: boolean) {
+  async function saveEach(quiet: boolean, bringBack = false) {
     const failed: { tab: Tab; error: unknown }[] = []
     for (const tab of tabsRef.current.filter(dirty)) {
       if (tab.diff || tab.binary) continue
-      if (skipConflicts && hasConflict(tab)) continue
-      try { await store(tab) } catch (error) { failed.push({ tab, error }) }
+      if (quiet && (hasConflict(tab) || tab.gone)) continue
+      try { await store(tab, bringBack) } catch (error) { failed.push({ tab, error }) }
     }
     return failed
   }
   /** Save all (menu, palette, shortcut): says which files weren't saved. */
   async function saveAllCommand() {
-    const failed = await saveEach(false)
+    const failed = await saveEach(false, true)
     if (failed.length === 1) notify(failed[0].error)
-    else if (failed.length) notify(failed.length + ' files weren\u2019t saved: ' + failed.map(item => fileName(item.tab.path) + (item.error instanceof ConflictError ? ' (versions waiting)' : '')).join(', ') + '.')
+    else if (failed.length) notify(failed.length + ' files weren\u2019t saved: ' + failed.map(item => fileName(item.tab.path) + (item.error instanceof ConflictError ? isNotebookPath(item.tab.path) ? ' (versions waiting)' : ' (changed outside Still)' : '')).join(', ') + '.')
   }
-  /** Auto save: files with versions waiting, or whose pane couldn't hand over its text, wait quietly
-   *  for the person; other failures are shown. */
+  /** Auto save: files with versions waiting, deleted ones, and those whose pane couldn't hand over its
+   *  text, wait quietly for the person; other failures are shown. */
   async function autoSaveAll() {
-    for (const item of await saveEach(true)) if (!(item.error instanceof FlushError) && !(item.error instanceof ConflictError)) notify(item.error)
+    for (const item of await saveEach(true)) if (!waiting(item.error)) notify(item.error)
   }
   /** Before something that needs every file on disk (stash, tests): true only if everything is saved. */
   async function saveAllOrStop() {
@@ -1215,7 +1288,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
 
   // Auto save after a pause in typing.
-  const dirtySignature = tabs.filter(dirty).map(tab => tab.id + ':' + tab.contents.length).join('|')
+  // (A file waiting for a choice counts again once one is made.)
+  const dirtySignature = tabs.filter(tab => dirty(tab) && !hasConflict(tab) && !tab.gone).map(tab => tab.id + ':' + tab.contents.length).join('|')
   useEffect(() => {
     if (settings.autoSave !== 'delay' || !dirtySignature) return
     const timer = setTimeout(() => { void autoSaveAll() }, 1200)
@@ -1336,7 +1410,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (settings.confirmDelete || remote || unsaved.length) setDialog({
       title: 'Delete ' + entry.name + '?', label: remote ? 'Delete permanently' : 'Move to trash', danger: true, action: run,
       description: (remote ? 'This permanently deletes it on the server. It cannot be undone.' : (entry.directory ? 'The folder and everything in it' : 'The file') + ' will be moved to the system trash.')
-        + (unsaved.length ? ' Unsaved changes in ' + unsaved.map(tab => fileName(tab.path)).join(', ') + (unsaved.some(hasConflict) ? ', and the other versions waiting there,' : '') + ' will be lost.' : ''),
+        + (unsaved.length ? ' Unsaved changes in ' + unsaved.map(tab => fileName(tab.path)).join(', ') + (unsaved.some(holdsVersions) ? ', and the other versions waiting there,' : '') + ' will be lost.' : ''),
     })
     else run()
   }
@@ -1536,7 +1610,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         item('Open file…', chooseFile, mod + '+Shift+O'),
         { label: 'Open recent', disabled: !recent.length, items: recent.length ? recent.map(project => item(project.name, () => leave(() => { void home.open(project.path).then(onSwitch).catch(notify) }, 'Switch project?'))) : [item('Nothing yet', () => {}, undefined, { disabled: true })] },
         'separator',
-        item('Save', () => { void store(active).catch(notify) }, mod + '+S', { disabled: !active || !dirty(active) }),
+        item('Save', () => { void saveNow(active) }, mod + '+S', { disabled: !active || !(dirty(active) || active.gone) }),
         item('Save all', () => { void saveAllCommand() }, mod + '+Shift+S', { disabled: !tabs.some(dirty) }),
         'separator',
         item('Local history of this file…', () => { if (active) openHistory(active.path, 'local') }, undefined, { disabled: !active || Boolean(active.diff) || remote }),
@@ -1653,30 +1727,30 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       reloadFromDisk()
     } catch (error) { notify(error) }
   }
-  // Files changed on disk under the open tabs (another program, a script, Git): reload the tabs
-  // with no unsaved edits. Tabs you have edited keep your version.
-  function reloadFromDisk() {
-    for (const tab of tabsRef.current) {
-      // Notebooks with unsaved work are read too: an outside change becomes a version to choose from.
-      if (tab.diff || tab.binary || (dirty(tab) && !isNotebookPath(tab.path))) continue
-      void fs.read(tab.path).then(contents => {
-        if (contents === tab.saved) return
-        if (isNotebookPath(tab.path)) takeExternal(tab.path, contents, 'disk')
-        else commitTabs(previous => previous.map(item => item.id === tab.id && item.saved === tab.saved && !dirty(item) && !saving.current.has(item.id) ? { ...item, contents, saved: contents } : item))
-      }).catch(() => {})
-    }
+  // Files changed on disk under the open tabs (another program, a script, Git).
+  const looking = useRef(false)
+  function reloadFromDisk(quick = false) {
+    if (quick && looking.current) return
+    if (quick) looking.current = true
+    void refreshOpenTabs(quick).finally(() => { if (quick) looking.current = false })
   }
   const reloadRef = useRef(reloadFromDisk)
   reloadRef.current = reloadFromDisk
   useEffect(() => {
-    // Coming back to Still after editing elsewhere picks up the changes (local projects; a remote
-    // one would mean a round trip per tab, so Refresh in Files does it there): the files open in
-    // tabs, and files and folders added or removed in File Explorer or another program.
-    if (remote) return
+    // Coming back to Still after editing elsewhere picks up the changes: the files open in tabs, and
+    // files and folders added or removed in File Explorer or another program. For a remote project
+    // that's one quick look at the open files, and not on every switch between windows.
+    if (remote) {
+      let last = 0
+      const onFocus = () => { if (Date.now() - last > 10_000) { last = Date.now(); reloadRef.current(true) } }
+      window.addEventListener('focus', onFocus)
+      return () => window.removeEventListener('focus', onFocus)
+    }
     const onFocus = () => { reloadRef.current(); treeRef.current() }
     window.addEventListener('focus', onFocus)
-    // While Still is in front, the tree also checks for changes every few seconds.
-    const timer = setInterval(() => { if (document.visibilityState === 'visible' && document.hasFocus()) treeRef.current() }, 3000)
+    // While Still is in front, the tree and the open files are also checked every few seconds (a
+    // command in the terminal, a sync program).
+    const timer = setInterval(() => { if (document.visibilityState === 'visible' && document.hasFocus()) { treeRef.current(); reloadRef.current(true) } }, 3000)
     return () => { window.removeEventListener('focus', onFocus); clearInterval(timer) }
   }, [])
   const treeRef = useRef(() => {})
@@ -1734,7 +1808,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // ---- Shortcuts from the keymap (a preset and your own); checked before everything else ----
   const keyHandlers: Record<string, () => void> = {
     'palette.files': () => openPalette(''), 'palette.commands': () => openPalette('>'), 'palette.symbols': () => openPalette('#'),
-    save: () => { void store(active).catch(notify) }, close: () => { if (active) closeTab(active) },
+    save: () => { void saveNow(active) }, close: () => { if (active) closeTab(active) },
     'next-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index + 1) % tabs.length].id) },
     'prev-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index - 1 + tabs.length) % tabs.length].id) },
     split: () => splitRight(), run: () => { void run() }, debug: () => { void startDebug() }, tests: () => { void runTests(null) },
@@ -2382,7 +2456,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const unsaved = untracked && openTabs().some(dirty)
     setDialog({
       title: (untracked ? 'Move ' : 'Discard changes to ') + fileName(change.path) + (untracked ? ' to the trash?' : '?'), danger: true,
-      description: untracked ? 'This file is not tracked by Git. It will be moved to the system trash.' + (unsaved ? ' Its unsaved changes' + (openTabs().some(hasConflict) ? ' and the other versions waiting' : '') + ' will be lost.' : '') : 'Your unstaged edits to this file will be lost. Staged changes are kept.',
+      description: untracked ? 'This file is not tracked by Git. It will be moved to the system trash.' + (unsaved ? ' Its unsaved changes' + (openTabs().some(holdsVersions) ? ' and the other versions waiting' : '') + ' will be lost.' : '') : 'Your unstaged edits to this file will be lost. Staged changes are kept.',
       label: untracked ? 'Move to trash' : 'Discard changes',
       action: () => {
         if (!desktop) { notify('Discarding is available in the Still desktop app.'); return }
@@ -2391,8 +2465,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
           await refreshGit()
           void refreshFiles()
           if (untracked) closeTabs(openTabs())
-          commitTabs(previous => previous.filter(tab => !(tab.diff && tab.path === change.path && !tab.staged)))
-          await refreshCleanTabs()
+          commitTabs(previous => previous.filter(tab => !(tab.diff && !tab.compare && tab.path === change.path && !tab.staged)))
+          await refreshOpenTabs()
         }).catch(notify).finally(() => setGitBusy(false))
       },
     })
@@ -2406,7 +2480,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (tabsRef.current.some(dirty)) { notify('Save or close modified files before switching branches.'); return }
       setGitBusy(true)
       void api.checkout(workspace.root, branch, create).then(async () => {
-        await refreshGit(); void refreshLog(); void refreshFiles(); await refreshCleanTabs()
+        await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs()
       }).catch(notify).finally(() => setGitBusy(false))
     }
     const items: MenuEntry[] = [
@@ -2517,7 +2591,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   const cursorLine = useRef(1)
   cursorLine.current = cursor.line
-  // ---- Choosing between versions of a notebook (conflicts.ts) ----
+  // ---- Choosing between versions of a file (conflicts.ts) ----
   const resolvingRef = useRef(new Set<string>())
   const [resolving, setResolving] = useState<ReadonlySet<string>>(new Set())
   const setResolvingNow = (id: string, on: boolean) => {
@@ -2529,8 +2603,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   /** Keeps one version (`keep`: a version's id, or null for the tab's own text). Every version thrown
    *  away is first copied to local history, and the copy is checked; if any copy fails, nothing
    *  changes and the person can try again or discard without a copy. The tab must still look as it did
-   *  when the choice started. The result isn't saved: `saved` stays as it was. */
-  async function resolveNotebook(tabId: string, keep: string | null, withoutCopy = false) {
+   *  when the choice started. The result isn't saved: `saved` stays as it was. `then` runs once it's done. */
+  async function resolveVersions(tabId: string, keep: string | null, withoutCopy = false, then?: () => void) {
     if (resolvingRef.current.has(tabId)) return
     const flush = flushPendingFor(tabsRef.current.filter(tab => tab.id === tabId).map(tab => tab.path))
     if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
@@ -2539,11 +2613,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const snapshot = { contents: tab.contents, theirs: (tab.theirs ?? []).map(item => item.id) }
     const discarded = discardedBy(tab, keep)
     const sensitive = tab.everSensitive !== false
-    const tooBig = discarded.some(text => new TextEncoder().encode(text).length > 2 * 1024 * 1024)
+    const tooBig = discarded.some(text => new TextEncoder().encode(text).length > historyLimit)
     const askWithoutCopy = (why: string) => setDialog({
       title: 'Discard without a copy?', danger: true, label: 'Discard for good',
       description: why + ' The other version' + (discarded.length === 1 ? '' : 's') + ' of ' + fileName(tab.path) + ' would be gone for good.',
-      action: () => { void resolveNotebook(tabId, keep, true) },
+      action: () => { void resolveVersions(tabId, keep, true, then) },
     })
     if (!withoutCopy && discarded.length) {
       // Copies that can't be kept are known up front: ask before anything changes.
@@ -2567,21 +2641,90 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         if (!kept) {
           setDialog({
             title: 'Couldn\u2019t keep a copy', label: 'Try again', description: 'Still couldn\u2019t copy a version of ' + fileName(tab.path) + ' to local history, so nothing changed.',
-            action: () => { void resolveNotebook(tabId, keep) },
+            action: () => { void resolveVersions(tabId, keep, false, then) },
             secondary: { label: 'Discard without a copy', action: () => askWithoutCopy('The copy failed.') },
           })
           return
         }
       }
-      let stale = false
-      commitTabs(previous => previous.map(item => {
-        if (item.id !== tabId) return item
-        const next = resolveConflict(item, keep, snapshot)
-        if (!next) { stale = true; return item }
-        return next
-      }))
-      if (stale) notify(fileName(tab.path) + ' changed while you were choosing. Look again, then choose.')
+      const now = tabsRef.current.find(item => item.id === tabId)
+      const next = now && resolveConflict(now, keep, snapshot)
+      if (!now || !next) { notify(fileName(tab.path) + ' changed while you were choosing. Look again, then choose.'); return }
+      if (next.contents !== now.contents) showDisk(now, next.contents, { theirs: undefined })
+      else commitTabs(previous => previous.map(item => item.id === tabId ? next : item))
     } finally { setResolvingNow(tabId, false) }
+    then?.()
+  }
+
+  // ---- Files changed or deleted outside Still (OutsideChange.tsx) ----
+  /** The tab whose Save is waiting for an answer, and the one being saved under another name. */
+  const [saveAsk, setSaveAsk] = useState('')
+  const [saveAsFor, setSaveAsFor] = useState('')
+  /** Whether local history can keep every version a choice would discard. */
+  const historyKeeps = (tab: Tab) => desktop && !remote && !workspace.sample && tab.everSensitive === false
+    && [tab.contents, ...(tab.theirs ?? []).map(item => item.text)].every(text => new TextEncoder().encode(text).length <= historyLimit)
+  function openCompare(tab: Tab) {
+    const theirs = onDisk(tab)
+    if (!theirs) return
+    const id = 'compare:' + tab.path
+    const compare: Tab = { id, path: tab.path, contents: '', saved: '', compare: true, diff: { before: theirs.text, after: tab.contents } }
+    commitTabs(previous => previous.some(item => item.id === id) ? previous.map(item => item.id === id ? compare : item) : [...previous, compare])
+    activate(id)
+  }
+  // A comparison follows its file: it shows the latest of both versions, and closes once one is chosen.
+  useEffect(() => {
+    for (const tab of tabs.filter(item => item.compare)) {
+      const file = tabs.find(item => item.id === tab.path)
+      const theirs = file && onDisk(file)
+      if (!theirs) {
+        const shown = latest.current.selected === tab.id
+        closeTabs([tab])
+        if (shown && file) activate(file.id)
+      } else if (tab.diff!.before !== theirs.text || tab.diff!.after !== file.contents) {
+        commitTabs(previous => previous.map(item => item.id === tab.id ? { ...item, diff: { before: theirs.text, after: file.contents } } : item))
+      }
+    }
+  }, [tabs])
+  /** Saves a tab's text as a new file. The tab then shows the version on disk, or closes if its file is
+   *  gone. Returns what went wrong, or null. */
+  async function saveAs(tabId: string, path: string): Promise<string | null> {
+    const flush = flushPendingFor(tabsRef.current.filter(tab => tab.id === tabId).map(tab => tab.path))
+    if (!flush.ok) return new FlushError(flush.failed).message
+    const tab = tabsRef.current.find(item => item.id === tabId)
+    if (!tab) return 'This tab was closed.'
+    const id = generation.current
+    try {
+      await createFile(path)
+      await fs.save(path, tab.contents, '')
+      const file = await fs.readChecked(path)
+      if (generation.current !== id) return null
+      // The text keeps its verdict: what might hold a secret in one file might in the other.
+      const copy = fileTab(path, file.contents, undefined, file.sensitive || tab.everSensitive !== false)
+      commitTabs(previous => previous.some(item => item.id === path) ? previous : [...previous, copy])
+    } catch (error) { return errorText(error) }
+    expandParents(path)
+    void refreshFiles(new Set([...latest.current.expanded, parentPath(path)].filter(Boolean)), id)
+    void refreshGit(id)
+    tellServers([{ path, type: 'created' }])
+    const now = tabsRef.current.find(item => item.id === tabId)
+    // Typed on during the save: that text is only in the tab, so it stays as it is.
+    if (now && now.contents !== tab.contents) { notify('Saved ' + fileName(path) + '. ' + fileName(tab.path) + ' has newer edits, so its tab stays as it is.'); return null }
+    const theirs = now && onDisk(now)
+    if (now?.gone) closeTabs([now])
+    else if (now && theirs) showDisk(now, theirs.text, { theirs: undefined })
+    activate(path)
+    return null
+  }
+  /** The bar above a pane whose file changed or was deleted outside Still. */
+  function outsideBar(tab: Tab) {
+    const file = tab.compare ? tabs.find(item => item.id === tab.path) : tab
+    if (!file || (tab.diff && !tab.compare)) return null
+    if (file.gone) return <DeletedBar path={file.path} onSave={() => { void saveNow(file) }} onSaveAs={() => setSaveAsFor(file.id)} onClose={() => closeTab(file)} />
+    const theirs = onDisk(file)
+    if (!theirs) return null
+    const choices = { path: file.path, busy: resolving.has(file.id), onMine: () => { void resolveVersions(file.id, null) }, onDisk: () => { void resolveVersions(file.id, theirs.id) } }
+    return tab.compare ? <CompareBar {...choices} theirs={theirs} history={historyKeeps(file)} onBoth={() => setSaveAsFor(file.id)} />
+      : <ChangedBar {...choices} onCompare={() => openCompare(file)} />
   }
 
   /** A pane changed a tab's text. `base` is the text that pane last saw: for a notebook, an edit made
@@ -2659,7 +2802,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (key === 'h' && event.shiftKey) goHome()
       if (key === '`' || key === '~') { setDrawer('terminal'); setDrawerOpen(true); if (desktop) { remote ? remoteSession() : newSession() } }
       if (key === ',') onSettings()
-      if (key === 's') void (event.shiftKey ? saveAllCommand() : store(active)).catch(notify)
+      if (key === 's') void (event.shiftKey ? saveAllCommand() : saveNow(active)).catch(notify)
       if (key === 'o') { if (event.shiftKey) chooseFile(); else chooseFolder() }
       if (key === 'enter') void run(event.shiftKey)
       if (key === 'b') { if (focusMode) setFocusMode(false); setSidebar(value => value ? null : lastSide) }
@@ -2886,7 +3029,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     ...layouts.filter(item => item.islands).map(item => ({ id: 'layout-' + item.id, label: 'Layout: ' + item.label, icon: LayoutGrid, action: () => applyLayout(item.id) })),
     { id: 'new', label: 'New file', icon: FilePlus2, action: () => newFile() },
     ...(desktop || remote ? [{ id: 'new-folder', label: 'New folder', icon: FolderPlus, action: () => newFolder() }] : []),
-    { id: 'save', label: 'Save active file', shortcut: mod + '+S', icon: Files, action: () => { void store(active).catch(notify) } },
+    { id: 'save', label: 'Save active file', shortcut: mod + '+S', icon: Files, action: () => { void saveNow(active) } },
     { id: 'save-all', label: 'Save all files', shortcut: mod + '+Shift+S', icon: Files, action: () => { void saveAllCommand() } },
     { id: 'search', label: 'Find in files', shortcut: mod + '+Shift+F', icon: Search, action: () => showSide('search') },
     ...(runnable ? [
@@ -2968,7 +3111,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         viewports.set(pane, next)
       },
       onCursor: (next: Cursor) => { if (focusedRef.current === pane) setCursor(next) },
-      onBlur: () => { if (settings.autoSave === 'blur') void store(tabsRef.current.find(item => item.id === tab.id)).catch(notify) },
+      onBlur: () => { if (settings.autoSave === 'blur') void store(tabsRef.current.find(item => item.id === tab.id)).catch(error => { if (!waiting(error)) notify(error) }) },
       onEdit: (contents: string, base: string) => edited(tab, contents, base),
       base: !tab.diff && !remote ? heads[tab.path] ?? null : null,
       check: desktop && !remote && !tab.diff && language(tab.path) === 'Python' ? (text: string) => editorSupport.checkPython(workspace.root, text, tab.path, settings.lintWithRuff) : undefined,
@@ -3023,7 +3166,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     if (!kind || view === 'edit') return <Editor {...props} />
     if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
-      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveNotebook(tab.id, keep) }} />
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} />
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
@@ -3051,9 +3194,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     const mapped = mappable && mapWanted
     return <div key={pane} data-pane={pane} className={'pane' + (pane === focused ? ' is-current' : '') + (many ? ' has-head' : '')} onMouseDown={() => focusPane(pane)}>
       {many && <div className="pane-head">
-        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
+        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
+      {tab && outsideBar(tab)}
       {/* The editor makes room at once and the map slides into it; leaving, the editor fills back in at once
           (the current line's highlight with it) and the map slides away over it. */}
       <div className={'pane-body' + (mappable && mapped ? ' with-map' : '')}>{mappable && tab && (mapped || mapLeaving) && <div className={'pane-map' + (mapped && mapEntered ? ' is-shown' : '')} aria-hidden={!mapped}>
@@ -3093,7 +3237,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const cards: OverviewCard[] = [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
-      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
+      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
       wide: tab.id === selected, current: tab.id === selected, code: codeOf(tab.path, tab.diff ? tab.diff.after : tab.contents), body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
@@ -3145,6 +3289,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     saving.current.set(path, settled)
     try { return await task } finally { if (saving.current.get(path) === settled) saving.current.delete(path) }
   }
+  /** The assistant leaves a file alone while the person has a choice to make about it. */
+  function refuseWhileWaiting(tab: Tab) {
+    if (hasConflict(tab) || tab.gone) throw new Error(tab.path + (tab.gone ? ' was deleted' : ' changed') + ' outside Still, and the person hasn’t decided what to do with it yet, so nothing was applied.')
+  }
   /** The assistant's approved change from `before` to `after`. The person may have typed, saved or closed
    *  the file since it was worked out, so the change is made to the file as it is now. The disk gets
    *  only the assistant's change: the person's own unsaved edits stay in the tab, unsaved. */
@@ -3154,6 +3302,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (disk !== normalize(before) && !openTab(path)) throw new Error(path + ' changed while this edit was waiting, so nothing was applied. Read the file again.')
     }
     const tab = openTab(path)
+    if (tab) refuseWhileWaiting(tab)
     if (!tab) {
       await agentSave(path, after, before)
       agentSaved(path, before, after, after, false)
@@ -3250,6 +3399,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       const { path, before, after } = planned
       return oneSave(path, async () => {
         const open = openTab(path)
+        try { if (open) refuseWhileWaiting(open) } catch (error) { await agentHost.drop(id).catch(() => {}); throw error }
         if (open && rebaseEdit(before, after, open.contents) === null) {
           await agentHost.drop(id).catch(() => {})
           throw new Error('You changed the same lines while this was waiting, so nothing was applied.')
@@ -3371,7 +3521,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       <main className="island main">
         <div className="tab-strip" onDoubleClick={event => { if (event.target === event.currentTarget || (event.target as Element).classList.contains('tab-scroll')) toggleMaximize('editor') }}>
           <div className="tab-scroll" role="tablist" aria-label="Open files" ref={tabSlider.ref}>
-            {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
+            {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
               onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, items: [
@@ -3394,7 +3544,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
                   activate(tabs[next].id)
                 }}>
                 {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
-                <span>{fileName(tab.path)}{tab.diff && (tab.staged ? ' · staged' : ' · diff')}</span>
+                <span>{fileName(tab.path)}{tab.diff && (tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff')}</span>
               </button>
               {dirty(tab)
                 // Unsaved: a dot that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
@@ -3410,7 +3560,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
             {!active.diff && conflictCount(active.contents) > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
             {remote && <span className="crumb-host" title={workspace.hostName + ':' + workspace.root + '/' + active.path}><Icon glyph={Server} size={12} />{workspace.hostName}</span>}
             {currentSymbol && !active.diff && <button className="crumb-symbol" onClick={() => editor.current?.jump(currentSymbol.line)} title="Jump to the start of this symbol">{currentSymbol.name}</button>}
-            {active.diff && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
+            {active.diff && !active.compare && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
             {!active.diff && (cursor.selected ?? 0) > 0 && docView !== 'preview' && <IconButton glyph={Camera} label="Create image of selected code" onClick={captureCode} />}
             {doc && <div className="doc-switch" role="radiogroup" aria-label="Document view">
               <IconButton glyph={PenLine} label="Edit" role="radio" aria-checked={docView === 'edit'} className={docView === 'edit' ? 'is-on' : ''} onClick={() => setDocView('edit')} />
@@ -3664,6 +3814,17 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
     {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}
+    {(() => {
+      const asked = tabs.find(tab => tab.id === saveAsk), theirs = asked && onDisk(asked)
+      if (!asked || !theirs) return null
+      const kept = historyKeeps(asked)
+      return <SaveChanged path={asked.path} theirs={theirs} history={kept} onClose={() => setSaveAsk('')} onSaveAs={() => setSaveAsFor(asked.id)} onCompare={() => openCompare(asked)}
+        onReplace={() => { void resolveVersions(asked.id, null, !kept, () => { void saveNow(tabsRef.current.find(tab => tab.id === asked.id)) }) }} />
+    })()}
+    {(() => {
+      const tab = tabs.find(item => item.id === saveAsFor)
+      return tab && <SaveAs path={tab.path} project={workspace.name} deleted={Boolean(tab.gone)} onClose={() => setSaveAsFor('')} onSave={path => saveAs(tab.id, path)} />
+    })()}
     {runConfig && <RunConfigDialog file={fileName(runConfig.path)} path={runConfig.path} project={runProject} args={runArgs[runConfig.path] ?? ''} preview={!desktop} previewEnv={previewEnv.current[runConfig.path] ?? ''} onClose={() => setRunConfig(null)}
       onSave={(args, env, andRun) => {
         const path = runConfig.path
