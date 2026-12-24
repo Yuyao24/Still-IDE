@@ -308,6 +308,89 @@ fn older_history_without_a_record_is_kept_when_only_one_file_fits() {
     assert!(offered(&s, "src/app.py").is_empty(), "now two files fit");
 }
 
+fn rename(s: &Scratch, from: &str, to: &str) -> Result<()> {
+    history::rename_in(&s.data().join("history"), &s.root(), from, to, || crate::workspace::rename_item(&s.root(), from, to))
+}
+
+#[test]
+fn history_follows_a_renamed_or_moved_file() {
+    let s = Scratch::new("hist-rename");
+    let base = s.data().join("history");
+    let now = now_ms();
+    s.file("笔记.md", "x");
+    fs::create_dir_all(s.project().join("sub")).unwrap();
+    shared_history(&s, "~~.md", &[(now - 1000, "older")], Some((now - 2000, &["笔记.md"])));
+    assert!(history::save_in(&base, &s.root(), "笔记.md", "one", false).unwrap());
+    rename(&s, "笔记.md", "日记.md").unwrap();
+    assert!(offered(&s, "笔记.md").is_empty());
+    assert_eq!(offered(&s, "日记.md"), ["one", "older"]);
+    assert!(!s.history_dir(&history::key("笔记.md")).exists(), "nothing left behind");
+    rename(&s, "日记.md", "sub/d.md").unwrap();
+    assert!(history::save_in(&base, &s.root(), "sub/d.md", "two", false).unwrap());
+    assert_eq!(offered(&s, "sub/d.md"), ["two", "one", "older"]);
+    assert_eq!(read_meta(&s.history_dir(&history::key("sub/d.md"))), Some((s.root(), vec!["sub/d.md".to_owned()])));
+    // Two files that swap names swap histories.
+    s.file("a.txt", "x");
+    s.file("b.txt", "x");
+    for name in ["a.txt", "b.txt"] { assert!(history::save_in(&base, &s.root(), name, name, false).unwrap()) }
+    for (from, to) in [("a.txt", "c.txt"), ("b.txt", "a.txt"), ("c.txt", "b.txt")] { rename(&s, from, to).unwrap() }
+    assert_eq!(offered(&s, "a.txt"), ["b.txt"]);
+    assert_eq!(offered(&s, "b.txt"), ["a.txt"]);
+}
+
+#[test]
+fn history_follows_files_in_a_renamed_folder() {
+    let s = Scratch::new("hist-rename-dir");
+    let base = s.data().join("history");
+    let names = ["src/app.py", "src/deep/é.py", "src2/app.py", "src.py"];
+    for name in names {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, name, false).unwrap());
+    }
+    let now = now_ms();
+    s.file("src/old.py", "x");
+    shared_history(&s, "src~old.py", &[(now - 1000, "older")], Some((now - 2000, &["src/old.py"])));
+    rename(&s, "src", "lib").unwrap();
+    assert_eq!(offered(&s, "lib/app.py"), ["src/app.py"]);
+    assert_eq!(offered(&s, "lib/deep/é.py"), ["src/deep/é.py"]);
+    assert_eq!(offered(&s, "lib/old.py"), ["older"]);
+    for name in ["src2/app.py", "src.py"] { assert_eq!(offered(&s, name), [name], "not in the folder") }
+}
+
+#[test]
+fn a_rename_leaves_history_alone_when_it_should() {
+    let s = Scratch::new("hist-rename-not");
+    let base = s.data().join("history");
+    for name in ["a.txt", "b.txt"] {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, name, false).unwrap());
+    }
+    // A rename that fails.
+    assert!(rename(&s, "a.txt", "b.txt").is_err());
+    assert_eq!(offered(&s, "a.txt"), ["a.txt"]);
+    assert_eq!(offered(&s, "b.txt"), ["b.txt"]);
+    // A new name that is protected: no history is kept for it.
+    rename(&s, "a.txt", ".env").unwrap();
+    assert!(offered(&s, ".env").is_empty());
+    assert!(!s.history_dir(&history::key(".env")).exists());
+}
+
+#[test]
+fn history_is_the_same_however_the_project_is_written() {
+    let s = Scratch::new("hist-root");
+    let base = s.data().join("history");
+    let slash = format!("{}/", s.root());
+    s.file("a.txt", "x");
+    // Kept by an older version under the path with a slash.
+    let dir = base.join(history::hash_root(&slash)).join("a.txt");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{}.txt", now_ms() - 1000)), "older").unwrap();
+    assert!(history::save_in(&base, &slash, "a.txt", "one", false).unwrap());
+    assert!(history::save_in(&base, &s.root(), "a.txt", "two", false).unwrap());
+    assert_eq!(offered(&s, "a.txt"), ["two", "one"]);
+    assert_eq!(history::list_in(&base, &slash, "a.txt").unwrap().len(), 3);
+}
+
 #[test]
 fn the_clean_up_reads_new_history_folder_names() {
     let s = Scratch::new("scan-key");
