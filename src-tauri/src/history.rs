@@ -264,7 +264,7 @@ pub async fn git_show_at(root_path: String, rev: String, path: String) -> Result
             return Err("Unknown commit.".into());
         }
         let prefix = git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
-        let output = git(&cwd).args(["show", &format!("{rev}:{prefix}{path}")]).output().map_err(err)?;
+        let output = git(&cwd).args(["cat-file", "blob", &format!("{rev}:{prefix}{path}")]).output().map_err(err)?;
         Ok(if output.status.success() { String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n") } else { String::new() })
     })
     .await

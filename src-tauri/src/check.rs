@@ -27,7 +27,7 @@ pub async fn git_head_text(root_path: String, path: String) -> Result<Option<Str
         }
         let prefix = String::from_utf8_lossy(&prefix.stdout).trim_end_matches(['\r', '\n']).to_owned();
         let output = background_git(&cwd)
-            .args(["show", &format!("HEAD:{prefix}{path}")])
+            .args(["cat-file", "blob", &format!("HEAD:{prefix}{path}")])
             .output()
             .map_err(err)?;
         if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 || output.stdout.contains(&0) {

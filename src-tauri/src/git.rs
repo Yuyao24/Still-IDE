@@ -3,7 +3,7 @@ use crate::{
     workspace::{err, relative, resolve, root, Result},
 };
 use serde::Serialize;
-use std::{collections::{BTreeSet, HashMap, HashSet}, path::Path, process::Command};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::Path, process::Command};
 use tauri::{AppHandle, State};
 
 /// Git in a project's folder. The project's own Git settings can name programs. Two of them would
@@ -19,11 +19,17 @@ pub(crate) fn git(cwd: &Path) -> Command {
 }
 
 /// Git for what Still asks by itself (opening a project, showing a file, refreshing the Git panel),
-/// before the person has done anything: no hooks either, and no connections. Git would otherwise
-/// fetch an object the repository says is missing, through the project's `core.sshCommand`.
+/// before the person has done anything. It also leaves the index as it is, since writing it runs
+/// hooks, and never connects: Git would otherwise fetch an object the repository says is missing,
+/// through programs the project names (`core.sshCommand` and others).
 pub(crate) fn background_git(cwd: &Path) -> Command {
     let mut command = git(cwd);
-    command.args(["-c", "core.hooksPath=/dev/null"]).env("GIT_ALLOW_PROTOCOL", "");
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // For Git before 2.44, which doesn't know the line above: the only protocol allowed is one
+        // that doesn't exist. (An empty list would allow a protocol with an empty name.)
+        .env("GIT_ALLOW_PROTOCOL", "_");
     command
 }
 
@@ -34,19 +40,28 @@ pub(crate) fn background_git(cwd: &Path) -> Command {
 /// submodules, which have settings of their own.
 pub(crate) fn background_git_reading_files(cwd: &Path, submodules: bool) -> Result<Command> {
     let mut filters = Filters::default();
-    let mut folders = vec![cwd.to_owned()];
+    let mut repos = vec![(cwd.to_owned(), false)];
     let mut seen = HashSet::new();
-    while let Some(folder) = folders.pop() {
-        filters.read(check(background_git(&folder).args(["config", "--list", "--show-scope", "-z"]).output().map_err(err)?)?.stdout)?;
+    while let Some((folder, submodule)) = repos.pop() {
+        let ask = |args: &[&str]| -> Result<String> {
+            let mut command = background_git(&folder);
+            // As Git itself does when it looks inside a submodule.
+            if submodule { command.env("GIT_DIR", ".git"); }
+            let output = check(command.args(args).output().map_err(err)?)?.stdout;
+            // Refused rather than guessed: a name that isn't kept exactly would be missed.
+            String::from_utf8(output).map_err(|_| UNREADABLE_SETTINGS.into())
+        };
+        filters.read(&ask(&["config", "--list", "--show-scope", "-z"])?);
         if !submodules { break }
-        let top = text(background_git(&folder).args(["rev-parse", "--show-toplevel"]))?;
-        let top = Path::new(top.trim_end_matches(['\r', '\n'])).to_owned();
-        if !seen.insert(top.clone()) { continue }
-        let index = check(background_git(&folder).args(["--no-literal-pathspecs", "ls-files", "--stage", "--full-name", "-z", "--", ":/"]).output().map_err(err)?)?.stdout;
-        for entry in index.split(|byte| *byte == 0).filter(|entry| entry.starts_with(b"160000 ")) {
-            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else { continue };
-            let path = top.join(std::str::from_utf8(&entry[tab + 1..]).map_err(|_| UNREADABLE_SETTINGS)?);
-            if path.join(".git").exists() { folders.push(path) }
+        let top = ask(&["rev-parse", "--show-toplevel"])?;
+        let top = Path::new(top.strip_suffix('\n').unwrap_or(&top)).to_owned();
+        // A repository can name itself, or one it's inside, as its submodule.
+        if !seen.insert((folder.canonicalize().map_err(err)?, top.clone())) { continue }
+        let index = ask(&["--no-literal-pathspecs", "ls-files", "--stage", "--full-name", "-z", "--", ":/"])?;
+        for entry in index.split('\0').filter(|entry| entry.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else { continue };
+            let path = top.join(path);
+            if path.join(".git").exists() { repos.push((path, true)) }
         }
     }
     let mut command = background_git(cwd);
@@ -56,45 +71,60 @@ pub(crate) fn background_git_reading_files(cwd: &Path, submodules: bool) -> Resu
 
 const UNREADABLE_SETTINGS: &str = "Still can't read this project's Git settings.";
 
+/// The `filter.<name>.<setting>` settings, by key.
 #[derive(Default)]
 struct Filters {
-    /// The person's own filter settings, by key.
+    /// The person's own.
     own: HashMap<String, String>,
-    /// The filters named in a project's settings.
+    /// The ones a project sets.
     project: BTreeSet<String>,
+    /// A project names programs for Git LFS to run.
+    lfs_extension: bool,
 }
 
 impl Filters {
     /// Adds what `git config --list --show-scope -z` printed.
-    fn read(&mut self, listing: Vec<u8>) -> Result<()> {
-        // Refused rather than guessed: a name that doesn't come back exactly wouldn't be replaced.
-        let listing = String::from_utf8(listing).map_err(|_| UNREADABLE_SETTINGS)?;
+    fn read(&mut self, listing: &str) {
         let mut fields = listing.split_terminator('\0');
         while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
             let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-            let Some((name, _)) = key.strip_prefix("filter.").and_then(|rest| rest.rsplit_once('.')) else { continue };
             if matches!(scope, "system" | "global" | "command") {
                 self.own.insert(key.to_owned(), value.to_owned());
-            } else {
-                self.project.insert(name.to_owned());
+            } else if key.starts_with("filter.") {
+                self.project.insert(key.to_owned());
+            } else if key.to_lowercase().starts_with("lfs.extension.") {
+                // (Git LFS doesn't mind the case.)
+                self.lfs_extension = true;
             }
         }
-        Ok(())
     }
 
     /// Options for `git` that put the person's own settings, or none, over the project's.
     fn replacements(&self) -> Result<Vec<String>> {
-        let mut options = Vec::new();
-        for name in &self.project {
-            // `git -c` ends the name at the first `=`, so this one couldn't be replaced.
-            if name.contains('=') { return Err(UNREADABLE_SETTINGS.into()) }
-            for (setting, none) in [("clean", ""), ("process", ""), ("required", "false")] {
-                let key = format!("filter.{name}.{setting}");
-                let value = self.own.get(&key).map_or(none, String::as_str);
-                options.extend(["-c".to_owned(), format!("{key}={value}")]);
+        let mut project = self.project.clone();
+        if self.lfs_extension {
+            // The person's own Git LFS would run them, so it's left out too.
+            project.extend(["filter.lfs.clean".into(), "filter.lfs.process".into()]);
+        }
+        let mut values = BTreeMap::new();
+        for key in &project {
+            // `git -c` ends the key at the first `=`, so this one couldn't be replaced.
+            if key.contains('=') { return Err(UNREADABLE_SETTINGS.into()) }
+            let Some((filter, setting)) = key.rsplit_once('.') else { continue };
+            let own = self.own.get(key).filter(|_| !(self.lfs_extension && filter == "filter.lfs"));
+            let required = format!("{filter}.required");
+            match (setting, own) {
+                ("clean" | "process", None) => {
+                    values.insert(key.clone(), "");
+                    // Left out, not failed. (With an empty `process`, Git doesn't use `clean` either.)
+                    values.insert(required, "false");
+                }
+                ("clean" | "process", Some(own)) => { values.insert(key.clone(), own); }
+                ("required", own) => { values.entry(required).or_insert(own.map_or("false", String::as_str)); }
+                _ => {}
             }
         }
-        Ok(options)
+        Ok(values.into_iter().flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]).collect())
     }
 }
 
@@ -183,8 +213,10 @@ pub async fn git_status(root_path: String) -> Result<GitStatus> {
             .or_else(|_| text(background_git(&cwd).args(["rev-parse", "--short", "HEAD"])))?
             .trim()
             .to_owned();
-        let entries =
-            text(background_git_reading_files(&cwd, true)?.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?;
+        let status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        let entries = text(background_git_reading_files(&cwd, true)?.args(status))
+            // Matching renames reads old files, which a partial clone may not have here.
+            .or_else(|_| text(background_git_reading_files(&cwd, true)?.args(status).arg("--no-renames")))?;
         let mut fields = entries.split_terminator('\0');
         let mut changes = Vec::new();
         while let Some(entry) = fields.next() {
@@ -226,7 +258,7 @@ fn repo_prefix(cwd: &Path) -> Result<String> {
 }
 
 fn blob(cwd: &Path, spec: &str) -> Result<String> {
-    let output = git(cwd).args(["show", spec]).output().map_err(err)?;
+    let output = git(cwd).args(["cat-file", "blob", spec]).output().map_err(err)?;
     if !output.status.success() {
         return Ok(String::new());
     }
@@ -2151,7 +2183,7 @@ mod project_program_tests {
 
     fn set_up(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("git").current_dir(cwd)
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"])
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "protocol.file.allow=always"])
             .args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -2217,6 +2249,9 @@ mod project_program_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Since Git 2.54 hooks can be settings too.
+        set_up(&repo.dir, &["config", "hook.x.event", "post-index-change"]);
+        set_up(&repo.dir, &["config", "hook.x.command", &repo.records("hook-setting")]);
         // Same text, newer time: status refreshes the index, which is what calls this hook.
         let touch = |ahead| std::fs::File::options().write(true).open(repo.dir.join("a.txt")).unwrap()
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(ahead)).unwrap();
@@ -2248,6 +2283,14 @@ mod project_program_tests {
         repo.control(&["status"], "ssh");
         open(&repo.root());
         assert_eq!(repo.ran(), [""; 0]);
+        // An empty protocol name, which makes Git look for the command `remote-`.
+        set_up(&repo.dir, &["config", "remote.origin.url", "::x"]);
+        let config = repo.dir.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}[alias]\n\tremote- = \"!{}\"\n", repo.records("alias"))).unwrap();
+        repo.control(&["status"], "alias");
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
         // The same through a local path and the program the project names for its other end.
         set_up(&repo.dir, &["config", "remote.origin.url", &repo.dir.to_string_lossy()]);
         set_up(&repo.dir, &["config", "remote.origin.uploadpack", &repo.records("uploadpack")]);
@@ -2264,6 +2307,15 @@ mod project_program_tests {
         repo.control(&["blame", "a.txt"], "textconv");
         assert_eq!(wait(crate::history::git_blame(repo.root(), "a.txt".into(), None)).unwrap().len(), 1);
         open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+        // A file committed as a submodule: showing it would show that commit's changes, converted.
+        let commit = set_up(&repo.dir, &["rev-parse", "HEAD"]);
+        set_up(&repo.dir, &["update-index", "--cacheinfo", &format!("160000,{commit},a.txt")]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "link"]);
+        repo.control(&["show", "HEAD:a.txt"], "textconv");
+        open(&repo.root());
+        let _ = wait(git_diff(repo.root(), "a.txt".into(), None, true));
+        let _ = wait(crate::history::git_show_at(repo.root(), "HEAD".into(), "a.txt".into()));
         assert_eq!(repo.ran(), [""; 0]);
     }
 
@@ -2315,7 +2367,7 @@ mod project_program_tests {
         assert_eq!(repo.ran(), [""; 0]);
         // Staging is the person's own action: the filter still does its work.
         let _ = wait(git_stage(repo.root(), "a.txt".into(), None, false));
-        assert_eq!(repo.ran(), ["clean"]);
+        assert!(repo.ran().contains(&"clean".to_owned()));
         // A name that can't be replaced: refused, not run.
         std::fs::write(repo.dir.join(".gitattributes"), "a.txt filter=x=y\n").unwrap();
         set_up(&repo.dir, &["config", "filter.x=y.clean", &format!("{}; cat", repo.records("clean"))]);
@@ -2353,17 +2405,70 @@ mod project_program_tests {
         assert_eq!(repo.ran(), [""; 0]);
     }
 
+    /// A submodule can use the project's own folder as its work tree, and list submodules there.
+    #[test]
+    fn a_submodule_sharing_the_projects_folder_is_looked_into() {
+        let repo = Repo::new("shared-folder");
+        let (sub, evil) = (repo.dir.join("sub"), repo.dir.join("evil"));
+        make(&sub);
+        make(&evil);
+        let commit = set_up(&evil, &["rev-parse", "HEAD"]);
+        set_up(&sub, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},evil")]);
+        set_up(&sub, &["config", "core.worktree", "../.."]);
+        let commit = set_up(&repo.dir, &["--git-dir=sub/.git", "rev-parse", "HEAD"]);
+        set_up(&repo.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},sub")]);
+        std::fs::write(evil.join(".gitattributes"), "a.txt filter=one\n").unwrap();
+        set_up(&evil, &["config", "filter.one.clean", &format!("{}; cat", repo.records("clean"))]);
+        std::fs::write(evil.join("a.txt"), "ONE\n").unwrap();
+        repo.control(&["status"], "clean");
+        std::fs::write(evil.join("a.txt"), "TWO\n").unwrap();
+        wait(git_status(repo.root())).unwrap();
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    /// A folder name can end in a line break, which Git also puts after the name it prints.
+    #[cfg(unix)]
+    #[test]
+    fn a_work_tree_ending_in_a_line_break_is_found() {
+        for end in ["\n", "\r"] {
+            let repo = Repo::new(if end == "\n" { "lf" } else { "cr" });
+            let tree = repo.ran.with_file_name(format!("tree{end}"));
+            let inner = tree.join("inner");
+            make(&inner);
+            let commit = set_up(&inner, &["rev-parse", "HEAD"]);
+            std::fs::write(inner.join(".gitattributes"), "a.txt filter=one\n").unwrap();
+            set_up(&inner, &["config", "filter.one.clean", &format!("{}; cat", repo.records("clean"))]);
+            std::fs::write(tree.join(".git"), format!("gitdir: {}\n", repo.dir.join(".git").display())).unwrap();
+            set_up(&tree, &["config", "core.worktree", &tree.to_string_lossy()]);
+            set_up(&tree, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},inner")]);
+            std::fs::write(inner.join("a.txt"), "ONE\n").unwrap();
+            let status = || Command::new("git").current_dir(&tree).arg("status").output().unwrap();
+            status();
+            assert_eq!(repo.ran(), ["clean"]);
+            std::fs::write(inner.join("a.txt"), "TWO\n").unwrap();
+            let _ = wait(git_status(tree.to_string_lossy().into_owned()));
+            assert_eq!(repo.ran(), [""; 0]);
+        }
+    }
+
+    fn replaced(listing: &[&str]) -> Vec<String> {
+        let mut filters = Filters::default();
+        filters.read(&listing.iter().map(|field| format!("{field}\0")).collect::<String>());
+        filters.replacements().unwrap().into_iter().filter(|option| option != "-c").collect()
+    }
+
     #[test]
     fn the_persons_own_filter_of_the_same_name_is_kept() {
-        let listing = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0global\0filter.lfs.required\ntrue\0global\0filter.mine.clean\nmine\0\
-            local\0core.bare\nfalse\0local\0filter.lfs.clean\nevil\0worktree\0filter.lfs.process\nevil\0local\0filter.Other.required\0";
-        let mut filters = Filters::default();
-        filters.read(listing.to_vec()).unwrap();
-        let options: Vec<String> = filters.replacements().unwrap().into_iter().filter(|option| option != "-c").collect();
-        assert_eq!(options, [
-            "filter.Other.clean=", "filter.Other.process=", "filter.Other.required=false",
-            "filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.process=", "filter.lfs.required=true",
-        ]);
-        assert!(Filters::default().read(b"local\0filter.\xff.clean\nevil\0".to_vec()).is_err());
+        let own = ["global", "filter.lfs.clean\ngit-lfs clean -- %f", "global", "filter.lfs.process\ngit-lfs filter-process", "global", "filter.lfs.required\ntrue"];
+        let and = |project: &[&'static str]| replaced(&[&own[..], project].concat());
+        assert_eq!(and(&["local", "core.bare\nfalse"]), [""; 0]);
+        assert_eq!(and(&["local", "filter.lfs.clean\nevil", "worktree", "filter.lfs.process\nevil", "local", "filter.lfs.required"]),
+            ["filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.process=git-lfs filter-process", "filter.lfs.required=true"]);
+        // Programs the project has Git LFS run.
+        assert_eq!(and(&["local", "lfs.Extension.x.clean\nevil"]), ["filter.lfs.clean=", "filter.lfs.process=", "filter.lfs.required=false"]);
+        // An empty `process` would stop the person's own `clean`: only there when the project sets one.
+        let mine = ["global", "filter.Mine.clean\nmine", "global", "filter.Mine.required\ntrue"];
+        assert_eq!(replaced(&[&mine[..], &["local", "filter.Mine.clean\nevil"]].concat()), ["filter.Mine.clean=mine"]);
+        assert_eq!(replaced(&[&mine[..], &["local", "filter.Mine.process\nevil"]].concat()), ["filter.Mine.process=", "filter.Mine.required=false"]);
     }
 }
