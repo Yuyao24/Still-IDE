@@ -80,8 +80,8 @@ export function mineName(path: string) {
   return (folder ? folder + '/' : '') + (dot > 0 ? name.slice(0, dot) + '-mine' + name.slice(dot) : name + '-mine')
 }
 
-/** `onSave` reports what went wrong, so the name can be corrected without typing it again. */
-export function SaveAs({ path, project, deleted, onClose, onSave }: { path: string; project: string; deleted: boolean; onClose: () => void; onSave: (path: string) => Promise<string | null> }) {
+/** `replaced`: the tab takes the disk's version afterwards. `onSave` reports what went wrong, so the name can be corrected without typing it again. */
+export function SaveAs({ path, project, replaced, onClose, onSave }: { path: string; project: string; replaced: boolean; onClose: () => void; onSave: (path: string) => Promise<string | null> }) {
   const [value, setValue] = useState(() => mineName(path))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -97,7 +97,7 @@ export function SaveAs({ path, project, deleted, onClose, onSave }: { path: stri
   return <Modal title="Save as" onClose={onClose}>
     <form className="sheet-body form-grid" onSubmit={event => { void submit(event) }}>
       <label>File name and folder<input className="field field-lg" value={value} spellCheck={false} onChange={event => { setValue(event.target.value); setError('') }} /></label>
-      <p className="help">In {project}. Folders that don’t exist yet are created.{deleted ? '' : ' ' + fileName(path) + ' then shows the version on disk.'}</p>
+      <p className="help">In {project}. Folders that don’t exist yet are created.{replaced ? ' ' + fileName(path) + ' then shows the version on disk.' : ''}</p>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="sheet-actions">
         <button type="button" className="text-btn" onClick={onClose}>Cancel</button>

@@ -21,7 +21,7 @@ use crate::{
     safe_fs::{self, Dir, Expect, Identity, WriteError},
     sensitive::{self, is_sensitive, is_still_file, relative_text, PathCheck},
     ssh,
-    workspace::{self, relative, resolve, root, Result, DISK_CHANGED, FILE_LIMIT},
+    workspace::{self, relative, resolve, root, Result, DISK_CHANGED, DISK_DELETED, FILE_LIMIT},
     write_lock::{self, Held},
 };
 use serde::{Deserialize, Serialize};
@@ -409,6 +409,10 @@ fn write_locked(held: &Held, base: &Path, asked: &str, contents: String, previou
             return Err(DISK_CHANGED.into());
         }
     }
+    // The assistant changed a file that was there; if it's gone, that's not a reason to make it again.
+    if plan.current.is_none() && previous.as_deref().is_some_and(|text| !text.is_empty()) {
+        return Err(DISK_DELETED.into());
+    }
     let bytes = with_line_endings(normalize(&contents), plan.crlf);
     run_write(held, base, &plan.anchor.real.clone(), plan.anchor.identity, &plan.folders, &plan.name, &plan.expect, &bytes)
 }
@@ -503,6 +507,9 @@ fn remote_write(runner: &dyn Runner, root: &str, path: &str, contents: String, p
     // A file that's already there is replaced only if it still holds what the assistant saw.
     if let (Some(previous), remote_fs::Place::File(_)) = (&previous, &place) {
         return remote_fs::save(runner, root, path, &contents, previous);
+    }
+    if matches!(place, remote_fs::Place::New(_)) && previous.as_deref().is_some_and(|text| !text.is_empty()) {
+        return Err(DISK_DELETED.into());
     }
     remote_fs::write(runner, root, path, contents.as_bytes(), None)
 }
@@ -1053,6 +1060,9 @@ mod tests {
             assert_eq!(remote_read(&runner, &root, "passwd").unwrap_err(), "The path points outside the workspace.", "{}", v.name);
             assert_eq!(remote_read(&runner, &root, "src/app.py").unwrap(), "x = 1\n");
             assert_eq!(remote_write(&runner, &root, "notes.txt", "X=1\n".into(), None).unwrap_err(), NEEDS_APPROVAL);
+            assert_eq!(remote_write(&runner, &root, "src/gone.py", "y\n".into(), Some("x\n".into())).unwrap_err(), DISK_DELETED, "{}", v.name);
+            assert!(!c.root.join("src/gone.py").exists());
+            remote_write(&runner, &root, "src/new.py", "y\n".into(), Some(String::new())).unwrap();
             assert!(remote_search(&runner, &root, MARKER).unwrap().matches.is_empty(), "{}: search", v.name);
             // An approved read and write of .env, once each.
             let ops = Ops::default();
@@ -1180,5 +1190,15 @@ mod tests {
             assert_eq!(writer.join().unwrap().unwrap_err(), DISK_CHANGED, "it saw the change made while it waited");
         });
         assert_eq!(project.read("notes.txt"), "someone else\n");
+    }
+
+    #[test]
+    fn an_assistant_write_does_not_bring_back_a_deleted_file() {
+        let project = Project::new("deleted");
+        let base = project.base();
+        assert_eq!(write_local(&base, "notes.txt", "changed\n".into(), Some("start\n".into())).unwrap_err(), DISK_DELETED);
+        assert!(!project.path("notes.txt").exists());
+        write_local(&base, "notes.txt", "new\n".into(), Some(String::new())).unwrap();
+        assert_eq!(project.read("notes.txt"), "new\n");
     }
 }

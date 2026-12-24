@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addTheirs, applyEdit, applyExternal, ConflictError, discardedBy, draftOver, FlushError, hasConflict, isDirty, keptVersions,
+  addTheirs, applyEdit, applyExternal, ConflictError, discardedBy, draftOver, FlushError, hasConflict, isDirty, isEdited, keptVersions,
   markGone, markSaved, onDisk, resolveConflict, restoreDraft, type ConflictTab,
 } from './conflicts'
 
@@ -198,7 +198,8 @@ describe('deleted files', () => {
   it('keep their text; there is no other version to choose', () => {
     const tab = markGone(applyExternal(py('mine', 'old'), 'theirs', 'disk').tab)
     expect(tab).toMatchObject({ contents: 'mine', gone: true, theirs: undefined })
-    expect(isDirty(markGone(py('same')))).toBe(false)
+    // Its text is only in the tab now, so closing it has to ask.
+    expect([isDirty(markGone(py('same'))), isEdited(markGone(py('same')))]).toEqual([true, false])
     expect(markGone(nb('mine', 'disk', [v('1', 'x')])).theirs).toHaveLength(1)
   })
   it('are ordinary again when the file is back', () => {
@@ -216,6 +217,10 @@ describe('draftOver', () => {
     expect(draftOver(py('disk'), 'draft', true, undefined, 1, 'd').theirs).toEqual([v('d', 'disk')])
     expect(draftOver(py('disk'), 'draft', false, [v('k', 'older')], 1, 'd').theirs).toEqual([v('d', 'disk')])
     expect(draftOver(nb('disk'), 'draft', true, [v('k', 'older')], 1, 'd').theirs?.map(item => item.text)).toEqual(['older', 'disk'])
+  })
+  it('keeps the versions a deleted notebook was waiting with', () => {
+    const kept = [v('k', 'older')]
+    expect(draftOver({ ...nb(''), gone: true }, 'draft', false, kept)).toMatchObject({ contents: 'draft', gone: true, theirs: kept })
   })
   it('has no other version for a deleted file', () => {
     expect(draftOver(markGone(py('')), 'draft', true, undefined)).toMatchObject({ contents: 'draft', gone: true })

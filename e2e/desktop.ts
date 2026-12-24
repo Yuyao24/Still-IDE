@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test'
 // memory, and a command can be held (window.hold) and let go (window.release), so a test can act while
 // it runs. What the real commands do is tested in src-tauri.
 
-declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
+declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
 
 export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string) {
   const selected = Object.keys(files).at(-1)!
@@ -20,10 +20,16 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     window.hold = command => { let open = () => {}; const promise = new Promise<void>(resolve => { open = resolve }); gates.set(command, { promise, open, waiting: false }) }
     window.release = command => { gates.get(command)?.open(); gates.delete(command) }
     window.held = command => Boolean(gates.get(command)?.waiting)
+    const failing = new Map<string, string>()
+    window.fail = (command, error) => { if (error === null) failing.delete(command); else failing.set(command, error) }
+    window.branch = null
+    // A path whose file isn't text any more.
+    window.notText = ''
     const entries = () => Object.keys(window.disk).map(path => ({ path, name: path, directory: false }))
     const project = { name: 'Test', root: '/test' }
     const write = ({ path, contents, previous }: Record<string, string>) => {
-      if (previous !== null && window.disk[path] !== undefined && window.disk[path] !== previous) throw new Error('The file changed on disk since you opened it, so it wasn’t saved.')
+      if (previous && window.disk[path] === undefined) throw new Error('The file was deleted on disk, so it wasn’t saved.')
+      if (path === window.notText || (previous !== null && window.disk[path] !== undefined && window.disk[path] !== previous)) throw new Error('The file changed on disk since you opened it, so it wasn’t saved.')
       window.disk[path] = contents
     }
     let calls = 0
@@ -37,10 +43,14 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       open_project: () => project,
       list_directory: entries, list_files: entries,
       read_file: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return window.disk[path] },
-      read_file_checked: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },
+      read_file_checked: ({ path }) => { if (!(path in window.disk) || path === window.notText) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },
       agent_check: () => ({ sensitive: Boolean(window.protect), matched: '' }),
       agent_read: ({ path }) => window.disk[path],
       save_file: args => { if (!(args.path in window.disk)) throw new Error('The file was deleted on disk, so it wasn’t saved.'); write(args) },
+      rename_path: ({ from, to }) => { window.disk[to] = window.disk[from]; delete window.disk[from] },
+      // Switching to another branch: only a.py is different there, by not being there at all.
+      git_checkout: ({ branch }) => { window.branch = branch; delete window.disk['a.py'] },
+      git_branches: () => ({ current: window.branch, local: ['main', 'other'], remote: [] }),
       agent_write: write,
       create_file: ({ path }) => { if (path in window.disk) throw new Error('File exists'); window.disk[path] = '' },
       file_stamps: ({ paths }) => [...paths].map(path => path in window.disk ? { state: 'file', modified: window.modified, size: window.disk[path].length } : { state: 'missing', modified: null, size: 0 }),
@@ -54,7 +64,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       },
       agent_commit: () => { write(approved!); return { contents: null } },
       format_code: ({ path, source }) => path.endsWith('.md') ? { text: '# formatted as Markdown', tool: 'fake', hint: null } : ({ text: source.replace(/ +=/g, ' ='), tool: 'fake', hint: null }),
-      git_status: () => ({ branch: null, changes: [] }),
+      git_status: () => ({ branch: window.branch, changes: [] }),
       detect_runtimes: () => ({ python: null, pythonVenv: false, java: null, shell: 'Shell' }),
       git_log: () => [], ssh_forward_list: () => [], detect_shells: () => [],
       package_state: () => ({ manifests: [], installed: [], environment: null, warning: null }),
@@ -75,6 +85,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
         metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
         transformCallback: () => ++calls, unregisterCallback: () => {}, convertFileSrc: (path: string) => path,
         invoke: async (command: string, args: Args) => {
+          if (failing.has(command)) throw new Error(failing.get(command))
           const result = commands[command]?.(args) ?? null
           const gate = gates.get(command)
           if (gate) { gate.waiting = true; await gate.promise }

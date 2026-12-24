@@ -23,8 +23,11 @@ export const isNotebookPath = (path: string) => /\.ipynb$/i.test(path)
 
 export const hasConflict = (tab: Pick<ConflictTab, 'theirs'>) => (tab.theirs?.length ?? 0) > 0
 
-/** Unsaved: text that differs from what's on disk, or versions still waiting for a choice. */
-export const isDirty = (tab: ConflictTab) => (!tab.diff && tab.contents !== tab.saved) || hasConflict(tab)
+/** Edited: text that differs from what was last on disk, or versions still waiting for a choice. */
+export const isEdited = (tab: ConflictTab) => (!tab.diff && tab.contents !== tab.saved) || hasConflict(tab)
+
+/** Unsaved: edited, or the file was deleted, so the text is only in the tab. */
+export const isDirty = (tab: ConflictTab) => isEdited(tab) || Boolean(tab.gone)
 
 /** The version on disk that a file other than a notebook is waiting for a choice about. */
 export const onDisk = (tab: ConflictTab) => isNotebookPath(tab.path) ? undefined : tab.theirs?.at(-1)
@@ -119,7 +122,7 @@ export function markSaved<T extends ConflictTab>(tab: T, base: string, written: 
  *  (`changed`), or a choice was still waiting, the disk's text waits as a version to choose from. */
 export function draftOver<T extends ConflictTab>(tab: T, draft: string, changed: boolean, kept: Theirs[] | undefined, at = Date.now(), id = versionId()): T {
   const next = { ...tab, contents: draft }
-  if (tab.gone) return next
+  if (tab.gone) return isNotebookPath(tab.path) && kept ? { ...next, theirs: kept } : next
   if (isNotebookPath(tab.path)) {
     const theirs = changed ? addTheirs({ ...next, theirs: kept }, tab.saved, 'disk', at, id) : kept
     return theirs?.length ? { ...next, theirs } : next

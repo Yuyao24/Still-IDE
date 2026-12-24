@@ -1000,6 +1000,17 @@ fn a_save_keeps_the_line_endings_on_the_server() {
 }
 
 #[test]
+fn a_file_that_grew_past_what_the_editor_opens_still_saves() {
+    let v = &variants()[0];
+    let c = Case::new("grown", v);
+    let before = "line\n".repeat(TEXT_LIMIT as usize / 5 + 10);
+    let file = c.file("big.txt", &before);
+    let after = format!("{before}more\n");
+    save(&c.runner(), &c.root(), "big.txt", &after, &before).unwrap();
+    assert!(fs::read_to_string(&file).unwrap() == after);
+}
+
+#[test]
 fn a_save_works_without_a_hash_tool_and_still_checks_the_text() {
     for v in variants() {
         let c = Case::new("nosha", &v);

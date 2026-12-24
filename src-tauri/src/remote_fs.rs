@@ -598,9 +598,12 @@ pub fn check(runner: &dyn Runner, root: &str, rel: &str) -> Result<PathCheck> {
 /// Reads a file inside the project. With `expect`, only the file that was checked earlier
 /// (same resolved path and identity) is read.
 pub fn read(runner: &dyn Runner, root: &str, rel: &str, base64: bool, expect: Option<&Resolved>) -> Result<(Vec<u8>, Resolved)> {
+    read_up_to(runner, root, rel, base64, expect, if base64 { BINARY_LIMIT } else { TEXT_LIMIT })
+}
+
+fn read_up_to(runner: &dyn Runner, root: &str, rel: &str, base64: bool, expect: Option<&Resolved>, limit: u64) -> Result<(Vec<u8>, Resolved)> {
     check_root(root)?;
     check_rel(rel, false)?;
-    let limit = if base64 { BINARY_LIMIT } else { TEXT_LIMIT };
     let (path, ident) = expect.map(|e| (e.path.as_str(), e.ident.as_str())).unwrap_or(("-", "-"));
     let limit_text = limit.to_string();
     let args = [root, rel, if base64 { "base64" } else { "text" }, path, ident, limit_text.as_str()];
@@ -707,7 +710,8 @@ pub fn stamps(runner: &dyn Runner, root: &str, rels: &[&str]) -> Result<Vec<Stam
 /// has that text: checked here, and again on the server just before the write. The file's own line
 /// endings are kept.
 pub fn save(runner: &dyn Runner, root: &str, rel: &str, contents: &str, previous: &str) -> Result<()> {
-    let (bytes, resolved) = match read(runner, root, rel, false, None) {
+    // Text can grow past what the editor opens, and still has to be saved.
+    let (bytes, resolved) = match read_up_to(runner, root, rel, false, None, BINARY_LIMIT) {
         Ok(found) => found,
         Err(error) => {
             let missing = stamps(runner, root, &[rel]).is_ok_and(|found| found[0].state == "missing");

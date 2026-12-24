@@ -233,7 +233,11 @@ fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, con
         return Err(DISK_DELETED.into());
     }
     let full = resolve(&base, path)?;
-    let on_disk = fs::read_to_string(&full).map_err(err)?;
+    // The file was text when it was opened, so if it isn't now, it changed.
+    let on_disk = fs::read_to_string(&full).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => DISK_CHANGED.to_string(),
+        _ => err(error),
+    })?;
     if on_disk.replace("\r\n", "\n").replace('\r', "\n") != previous {
         return Err(DISK_CHANGED.into());
     }
@@ -473,6 +477,9 @@ mod save_tests {
         fs::write(&file, "outside\n").unwrap();
         assert_eq!(folder.save("a.txt", "mine\n", "two\n").unwrap_err(), DISK_CHANGED);
         assert_eq!(fs::read_to_string(&file).unwrap(), "outside\n");
+        fs::write(&file, b"\xff\xfe").unwrap();
+        assert_eq!(folder.save("a.txt", "mine\n", "two\n").unwrap_err(), DISK_CHANGED, "no longer text");
+        assert_eq!(fs::read(&file).unwrap(), b"\xff\xfe");
     }
 
     #[test]
