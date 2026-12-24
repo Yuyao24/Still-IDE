@@ -1106,7 +1106,7 @@ impl Tree {
 }
 
 /// Waits up to CLEANUP_LIMIT for a killed process to be reaped; gives up after that.
-fn reap(child: &mut std::process::Child) {
+pub(crate) fn reap(child: &mut std::process::Child) {
     let end = std::time::Instant::now() + CLEANUP_LIMIT;
     while std::time::Instant::now() < end {
         match child.try_wait() {
@@ -1119,7 +1119,7 @@ fn reap(child: &mut std::process::Child) {
 /// Fallback when no Job Object could be made: System32's taskkill on the tree, by process id (a
 /// number, no shell), waited for at most CLEANUP_LIMIT.
 #[cfg(windows)]
-fn taskkill_tree(pid: u32) {
+pub(crate) fn taskkill_tree(pid: u32) {
     let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
     let started = crate::process::command(system.join("System32").join("taskkill.exe"), std::path::Path::new("."))
         .args(["/T", "/F", "/PID", &pid.to_string()])
@@ -1135,13 +1135,13 @@ fn taskkill_tree(pid: u32) {
 
 /// A Windows Job Object that kills its processes when closed, for `credential_fill`.
 #[cfg(windows)]
-mod windows_job {
+pub(crate) mod windows_job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
-    pub(super) struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
 
     // SAFETY: a job handle can be used and closed from any thread.
     unsafe impl Send for Job {}
@@ -1155,7 +1155,7 @@ mod windows_job {
 
     impl Job {
         /// An unnamed job whose processes are all killed when its last handle is closed.
-        pub(super) fn new() -> Option<Job> {
+        pub(crate) fn new() -> Option<Job> {
             // SAFETY: null attributes and name are allowed; the handle is checked before use.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
@@ -1165,14 +1165,14 @@ mod windows_job {
             set_limits(job.0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
         }
 
-        pub(super) fn assign(&self, child: &std::process::Child) -> bool {
+        pub(crate) fn assign(&self, child: &std::process::Child) -> bool {
             use std::os::windows::io::AsRawHandle;
             // SAFETY: both handles are valid for the duration of the call.
             unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
         }
 
         /// Kills every process in the job now; returns without waiting.
-        pub(super) fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             // SAFETY: a valid job handle.
             unsafe {
                 TerminateJobObject(self.0, 1);
@@ -1180,7 +1180,7 @@ mod windows_job {
         }
 
         /// Closes the job without killing what is still in it.
-        pub(super) fn release(self) {
+        pub(crate) fn release(self) {
             set_limits(self.0, 0);
         }
     }
@@ -1196,7 +1196,7 @@ mod windows_job {
     }
 
     /// Resumes the threads of a process started suspended. False if none could be resumed.
-    pub(super) fn resume(pid: u32) -> bool {
+    pub(crate) fn resume(pid: u32) -> bool {
         // SAFETY: the snapshot and thread handles are checked and closed; `entry` is a valid
         // THREADENTRY32 with its size set, as the API requires.
         unsafe {
@@ -1864,6 +1864,19 @@ mod signing_tests {
         command
     }
 
+    /// Held by each test that needs PowerShell to start within a limit. Its first start on a fresh
+    /// machine, or several at once, can take longer than those limits, so it is started once
+    /// beforehand and the tests take turns.
+    #[cfg(windows)]
+    fn powershell_ready() -> std::sync::MutexGuard<'static, bool> {
+        static READY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut ready = READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*ready {
+            *ready = powershell("exit 0").stdin(std::process::Stdio::null()).status().unwrap().success();
+        }
+        ready
+    }
+
     #[cfg(windows)]
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("still-credential-{name}-{}", std::process::id()));
@@ -1875,6 +1888,7 @@ mod signing_tests {
     #[cfg(windows)]
     #[test]
     fn windows_the_password_is_read_and_missing_or_failed_mean_signed_out() {
+        let _turn = powershell_ready();
         let token = marker();
         let limit = std::time::Duration::from_secs(20);
         let mut found = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10 + 'host=github.com' + [char]10 + 'password=' + $env:STILL_TEST_TOKEN + [char]10)");
@@ -1891,6 +1905,7 @@ mod signing_tests {
     #[cfg(windows)]
     #[test]
     fn windows_a_hanging_command_is_killed_at_the_limit() {
+        let _turn = powershell_ready();
         let dir = temp_dir("hang");
         let pid_file = dir.join("pid");
         let mut command = powershell("Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60");
@@ -1912,6 +1927,7 @@ mod signing_tests {
     #[test]
     fn windows_a_process_that_outlives_git_and_holds_the_pipe_is_killed_with_the_job() {
         use std::os::windows::process::CommandExt;
+        let _turn = powershell_ready();
         let dir = temp_dir("outlive");
         let pid_file = dir.join("pid");
         let mut command = Command::new("cmd.exe");

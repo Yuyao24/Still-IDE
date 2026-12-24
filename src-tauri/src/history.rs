@@ -12,14 +12,15 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
 const KEEP_DAYS: u64 = 7;
 const KEEP_PER_FILE: usize = 100;
-/// In each file's history folder: the project folder and the file paths saved into it (several paths
-/// can share a folder, since some characters all become `~`).
+/// In each file's history folder: the project folder and the file's path (in folders older versions of
+/// Still made, every path saved into it: see `mangle`).
 pub(crate) const META: &str = "meta.json";
 
 /// The name of a project's history folder: a hash of the project folder as the editor wrote it.
@@ -29,19 +30,36 @@ pub(crate) fn hash_root(root_path: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The name of a file's history folder: its project-relative path with characters other than ASCII
-/// letters, digits, `.`, `-` and `_` turned into `~` (so `a/b.env` and `a~b.env` share a folder).
+/// The name older versions of Still gave a file's history folder: its project-relative path with
+/// characters other than ASCII letters, digits, `.`, `-` and `_` turned into `~`. Different files can
+/// share one (`a/b.env` and `a~b.env`, `报告甲.md` and `报告乙.md`), so nothing new is saved there.
 pub(crate) fn mangle(path: &str) -> String {
     path.chars().map(|char| if char.is_ascii_alphanumeric() || char == '.' || char == '-' || char == '_' { char } else { '~' }).collect()
+}
+
+/// The name of a file's history folder: the end of its mangled path, to be readable, then `@` (which
+/// `mangle` never leaves in a name) and a hash of the exact path, so no two files share one.
+pub(crate) fn key(path: &str) -> String {
+    let name = mangle(path);
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_bytes());
+    let hash: String = digest.as_ref()[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}@{hash}", &name[name.len().saturating_sub(80)..])
 }
 
 fn base(app: &AppHandle) -> Result<PathBuf> {
     Ok(app.path().app_data_dir().map_err(err)?.join("history"))
 }
 
-fn folder(base: &Path, root_path: &str, path: &str) -> Result<PathBuf> {
-    relative(path)?;
-    Ok(base.join(hash_root(root_path)).join(mangle(path)))
+/// The path as history names it, so the same file always gets the same folder: `/` between its parts and,
+/// where a disk ignores case (Windows, macOS), upper and lower case as they are on disk. A link to a
+/// different name keeps its own path.
+fn tidy(root_path: &str, path: &str) -> Result<String> {
+    let asked = quarantine::rel_text(relative(path)?);
+    let on_disk = root(root_path).ok().and_then(|base| {
+        let full = base.join(&asked).canonicalize().ok()?;
+        full.strip_prefix(&base).ok().map(quarantine::rel_text)
+    });
+    Ok(on_disk.filter(|found| found.to_lowercase() == asked.to_lowercase()).unwrap_or(asked))
 }
 
 /// Whether Still keeps no history for a file: protected by name, or by where it really leads (a link
@@ -59,7 +77,7 @@ pub struct Version {
     size: u64,
 }
 
-fn versions(dir: &PathBuf) -> Vec<(u128, PathBuf)> {
+fn versions(dir: &Path) -> Vec<(u128, PathBuf)> {
     let mut list: Vec<(u128, PathBuf)> = fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txt"))
         .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u128>().ok().map(|stamp| (stamp, entry.path())))
@@ -68,26 +86,75 @@ fn versions(dir: &PathBuf) -> Vec<(u128, PathBuf)> {
     list
 }
 
+/// Whether a project file other than `path` maps to the older folder name `name` (what's left of it below
+/// `dir`, the folder at `at`), ignoring case as some disks do. Only folders whose own names fit are opened.
+fn another_fits(dir: &Path, at: &str, name: &str, path: &str) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let (part, full) = (mangle(&file).to_ascii_lowercase(), format!("{at}{file}"));
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            name.strip_prefix(&part).and_then(|rest| rest.strip_prefix('~')).is_some_and(|rest| another_fits(&entry.path(), &format!("{full}/"), rest, path))
+        } else {
+            part == name && full != path
+        }
+    })
+}
+
+/// The copies in a file's older, possibly shared folder that are surely its own. When only this path was
+/// ever recorded there, that's every copy since the record was made. Copies from before then (Still first
+/// kept no record) count only if the path is plain ASCII and no other current file fits the folder:
+/// names in other scripts turn into `~` whole, so a deleted file could easily have had the same one.
+fn older(dir: &Path, root_path: &str, path: &str) -> Vec<(u128, PathBuf)> {
+    let mut list = versions(dir);
+    if list.is_empty() { return list }
+    let meta = dir.join(META);
+    let since = match quarantine::read_meta(dir) {
+        Some((_, paths)) if !paths.is_empty() && paths.iter().all(|known| tidy(root_path, known).is_ok_and(|known| known == path)) => {
+            // Written once, just before the first copy it covers.
+            fs::metadata(&meta).and_then(|meta| meta.modified()).ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(u128::MAX, |time| time.as_millis())
+        }
+        None if !meta.exists() => u128::MAX,
+        _ => return Vec::new(),
+    };
+    if list.iter().any(|(stamp, _)| *stamp < since) {
+        let alone = path.is_ascii() && root(root_path).is_ok_and(|base| !another_fits(&base, "", &mangle(path).to_ascii_lowercase(), path));
+        if !alone { list.retain(|(stamp, _)| *stamp >= since) }
+    }
+    list
+}
+
+/// Every copy of a file (its tidy path), newest first: its own folder's, then those from before each
+/// file had its own.
+fn copies(base: &Path, root_path: &str, path: &str) -> Vec<(u128, PathBuf)> {
+    let project = base.join(hash_root(root_path));
+    let mut list = versions(&project.join(key(path)));
+    list.extend(older(&project.join(mangle(path)), root_path, path));
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list
+}
+
 /// Keeps a copy of what was just saved, in owner-only folders and files. Nothing is kept for protected
 /// files or for a tab that was ever judged protected (`ever_sensitive`), for files over 2 MB, or when
-/// it equals the newest copy. Returns whether a copy was kept.
+/// it equals the newest copy. Returns whether a copy was kept. One save at a time: two of the same file
+/// would otherwise write its record over each other.
 pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, ever_sensitive: bool) -> Result<bool> {
-    relative(path)?;
+    let path = &tidy(root_path, path)?;
     if ever_sensitive || protected(root_path, path) || contents.len() > 2 * 1024 * 1024 {
         return Ok(false);
     }
-    let dir = folder(base, root_path, path)?;
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let project = base.join(hash_root(root_path));
+    let dir = project.join(key(path));
     quarantine::private_dir(base)?;
-    quarantine::private_dir(dir.parent().ok_or("Unexpected history folder.")?)?;
+    quarantine::private_dir(&project)?;
     quarantine::private_dir(&dir)?;
-    // Record which file this folder holds, so a later clean-up can tell files that share it apart.
-    let (_, mut paths) = quarantine::read_meta(&dir).unwrap_or_default();
-    if !paths.iter().any(|known| known == path) {
-        paths.push(path.to_owned());
-        let meta = serde_json::json!({ "root": root_path, "paths": paths });
+    // Record which file this folder holds, since its name doesn't give the exact path.
+    if quarantine::read_meta(&dir).is_none() {
+        let meta = serde_json::json!({ "root": root_path, "paths": [path] });
         quarantine::write_atomic(&dir.join(META), &dir.join(format!("{META}.partial")), meta.to_string().as_bytes())?;
     }
-    let existing = versions(&dir);
+    let existing = copies(base, root_path, path);
     if let Some((_, newest)) = existing.first() {
         if fs::read_to_string(newest).is_ok_and(|text| text == contents) {
             return Ok(false);
@@ -104,10 +171,14 @@ pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, 
         }
     }
     let cutoff = now_ms().saturating_sub(Duration::from_secs(KEEP_DAYS * 86_400).as_millis());
-    for (index, (stamp, file)) in versions(&dir).into_iter().enumerate() {
+    for (index, (stamp, file)) in copies(base, root_path, path).into_iter().enumerate() {
         if index >= KEEP_PER_FILE || stamp < cutoff {
             let _ = fs::remove_file(file);
         }
+    }
+    // Older copies that may be another file's aren't offered, but still go after a week.
+    for (_, file) in versions(&project.join(mangle(path))).into_iter().filter(|(stamp, _)| *stamp < cutoff) {
+        let _ = fs::remove_file(file);
     }
     Ok(true)
 }
@@ -115,8 +186,7 @@ pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, 
 /// The saved copies of a file, newest first; none for protected files.
 pub(crate) fn list_in(base: &Path, root_path: &str, path: &str) -> Result<Vec<Version>> {
     if protected(root_path, path) { return Ok(Vec::new()) }
-    let dir = folder(base, root_path, path)?;
-    Ok(versions(&dir).into_iter().map(|(stamp, file)| Version {
+    Ok(copies(base, root_path, &tidy(root_path, path)?).into_iter().map(|(stamp, file)| Version {
         id: stamp.to_string(), time: stamp as u64, size: fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0),
     }).collect())
 }
@@ -126,7 +196,8 @@ pub(crate) fn read_in(base: &Path, root_path: &str, path: &str, id: &str) -> Res
         return Err("Unknown version.".into());
     }
     if protected(root_path, path) { return Err("This file may hold secrets, so Still keeps no local history for it.".into()) }
-    fs::read_to_string(folder(base, root_path, path)?.join(format!("{id}.txt"))).map_err(err)
+    let copy = copies(base, root_path, &tidy(root_path, path)?).into_iter().find(|(stamp, _)| stamp.to_string() == id);
+    fs::read_to_string(copy.ok_or("Unknown version.")?.1).map_err(err)
 }
 
 /// Keeps a copy of what was just saved (see `save_in`). Waits while old copies are being cleaned up.

@@ -277,7 +277,7 @@ fn java_sources(root: &Path) -> Vec<String> {
 
 /// A started jdb (on this computer, or on a server over SSH) and what's needed to follow it.
 pub struct Launch<'a> {
-    pub child: std::process::Child,
+    pub tree: crate::process_tree::Tree,
     pub class: String,
     pub sources: Vec<String>,
     pub read: Box<dyn Fn(&str) -> String + 'a>,
@@ -310,7 +310,7 @@ pub fn run(job: &Job, app: AppHandle, id: String, cwd: &Path, file: &Path, path:
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // The second spawn of a Java launch: through the permit's state check, like the compile.
-    let child = job.spawn_child(&mut jdb_command, true).map_err(|error| {
+    let tree = job.spawn_child(&mut jdb_command, true).map_err(|error| {
         if error.contains("was not found") {
             "jdb was not found. It comes with the JDK; check that JAVA_HOME points at a JDK."
                 .to_owned()
@@ -319,17 +319,17 @@ pub fn run(job: &Job, app: AppHandle, id: String, cwd: &Path, file: &Path, path:
         }
     })?;
     let root = cwd.to_path_buf();
-    follow(job, app, id, Launch { child, class: compiled.class, sources: java_sources(cwd), read: Box::new(move |path| std::fs::read_to_string(root.join(path)).unwrap_or_default()), diagnostics: compiled.diagnostics }, setup, commands)
+    follow(job, app, id, Launch { tree, class: compiled.class, sources: java_sources(cwd), read: Box::new(move |path| std::fs::read_to_string(root.join(path)).unwrap_or_default()), diagnostics: compiled.diagnostics }, setup, commands)
 }
 
 /// Follows a started jdb until the program ends, turning its text into debugger events.
 pub fn follow(job: &Job, app: AppHandle, id: String, launch: Launch, setup: Value, commands: Receiver<Value>) -> Result<(i32, Vec<crate::process::Diagnostic>)> {
-    let Launch { mut child, class, sources, read, diagnostics } = launch;
-    let stdin = child.stdin.take().ok_or("jdb takes no input.")?;
-    let out = reader(child.stdout.take().ok_or("jdb has no output.")?);
+    let Launch { mut tree, class, sources, read, diagnostics } = launch;
+    let stdin = tree.child.stdin.take().ok_or("jdb takes no input.")?;
+    let out = reader(tree.child.stdout.take().ok_or("jdb has no output.")?);
     // jdb's own errors (the program's stderr arrives on stdout, mixed with jdb's).
     let (error_sender, errors) = mpsc::channel::<String>();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(mut stderr) = tree.child.stderr.take() {
         thread::spawn(move || {
             let mut text = String::new();
             let _ = stderr.read_to_string(&mut text);
@@ -354,6 +354,7 @@ pub fn follow(job: &Job, app: AppHandle, id: String, launch: Launch, setup: Valu
     session.send("run")?;
     let event = Regex::new(r#"^(?:> )?(Breakpoint hit|Step completed|Exception occurred|Method entered): (?:(.+?) \((?:un)?caught\))?"thread=[^"]*", ([\w$.<>]+)\(\), line=([\d,]+)"#).unwrap();
     let mut paused = false;
+    let mut stopped = false;
     let mut skip_source = false;
     // Where the last breakpoint hit was (class, line), to apply its condition or log message.
     let mut hit: Option<(String, u32)> = None;
@@ -419,7 +420,7 @@ pub fn follow(job: &Job, app: AppHandle, id: String, launch: Launch, setup: Valu
             }
             while let Ok(command) = commands.try_recv() {
                 match command["op"].as_str().unwrap_or("") {
-                    "stop" => break 'outer,
+                    "stop" => { stopped = true; break 'outer }
                     "breakpoints" => { session.options = breakpoint_options(&command["items"]); session.set_breakpoints(breakpoint_list(&command["items"]), false)? }
                     "watches" => session.watches = command["items"].as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
                     _ => {}
@@ -439,7 +440,7 @@ pub fn follow(job: &Job, app: AppHandle, id: String, launch: Launch, setup: Valu
             "next" => { resume(&mut session, "next")?; paused = false; }
             "step" => { resume(&mut session, "step")?; paused = false; }
             "out" => { resume(&mut session, "step up")?; paused = false; }
-            "stop" => break,
+            "stop" => { stopped = true; break }
             "frame" => { let index = command["index"].as_u64().unwrap_or(0) as usize; session.report(index)?; }
             "watches" => {
                 session.watches = command["items"].as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)).collect();
@@ -457,12 +458,23 @@ pub fn follow(job: &Job, app: AppHandle, id: String, launch: Launch, setup: Valu
     }
     let _ = session.send("exit");
     let deadline = Instant::now() + Duration::from_millis(800);
-    let code = loop {
-        if let Ok(Some(status)) = child.try_wait() { break status.code().unwrap_or(0) }
-        if Instant::now() > deadline { let _ = child.kill(); let _ = child.wait(); break if job.is_cancelled() { 130 } else { 0 } }
+    let left = loop {
+        if tree.exited() { break true }
+        if Instant::now() > deadline { break false }
         // Drain what's left so the last output reaches the pane.
         while let Ok(Out::Line(line)) = session.out.try_recv() { if !line.contains("The application exited") { session.output(&line) } }
         thread::sleep(Duration::from_millis(30));
+    };
+    let status = if left && !stopped && !job.is_cancelled() {
+        tree.finish().ok()
+    } else {
+        // Also when jdb left by itself: programs the debugged one started may still run.
+        tree.kill();
+        tree.child.try_wait().ok().flatten().filter(|_| left)
+    };
+    let code = match status {
+        Some(status) => status.code().unwrap_or(0),
+        None => if job.is_cancelled() { 130 } else { 0 },
     };
     let _ = app.emit("debug-event", json!({ "id": id, "event": "ended" }));
     while let Ok(line) = errors.try_recv() { job.emit("stderr", format!("{line}\n")); }
