@@ -321,7 +321,7 @@ pub fn delete_project(store: State<Store>, path: String) -> Result<()> {
     }
     trash::delete(&canonical).map_err(|error| format!("Couldn't move the project to the trash: {error}"))?;
     // Whatever is put here next is a new folder.
-    crate::trust::forget(&store, &canonical.to_string_lossy())?;
+    crate::trust::forget(&canonical.to_string_lossy())?;
     store.update(|config| {
         config.projects.retain(|record| !same_path(&record.path, &path));
         Ok(())
@@ -447,7 +447,7 @@ pub fn create_project(
         }
     }
     let info = crate::workspace::workspace_info(folder.to_string_lossy().into_owned())?;
-    crate::trust::trust_created(&store, &folder)?;
+    crate::trust::trust_created(&folder)?;
     record_open(&store, &info.root)?;
     Ok(info)
 }
@@ -484,7 +484,7 @@ pub fn clone_project(
     }
     let target_text = target.to_string_lossy().into_owned();
     // A folder of this name may have been trusted before.
-    crate::trust::forget(&store, &Path::new(&canonical(&parent)).join(&name).to_string_lossy())?;
+    crate::trust::forget(&Path::new(&canonical(&parent)).join(&name).to_string_lossy())?;
     let result = target_text.clone();
     jobs.start(app, id, false, move |job| {
         job.emit("command", format!("$ git clone {url} {name}\n"));
@@ -502,6 +502,8 @@ pub fn reveal_path(path: String) -> Result<()> {
     if !path.exists() {
         return Err("This folder no longer exists.".into());
     }
+    // Shown, never opened: a file, or a folder that is a macOS app, would start.
+    let path = if path.is_file() && !cfg!(target_os = "macos") { path.parent().unwrap_or(&path).to_path_buf() } else { path };
     let cwd = std::env::temp_dir();
     let mut cmd = if cfg!(windows) {
         let mut cmd = command("explorer", &cwd);
@@ -509,7 +511,7 @@ pub fn reveal_path(path: String) -> Result<()> {
         cmd
     } else if cfg!(target_os = "macos") {
         let mut cmd = command("open", &cwd);
-        cmd.arg(&path);
+        cmd.arg("-R").arg(&path);
         cmd
     } else {
         let mut cmd = command("xdg-open", &cwd);

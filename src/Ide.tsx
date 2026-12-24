@@ -762,10 +762,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return 'Open files have unsaved changes.' + (conflicted.length ? ' Other versions waiting in ' + conflicted.map(tab => fileName(tab.path)).join(', ') + ' are lost too.' : '')
   }
 
+  // Emptied on the way out, not when asked: the person can still cancel (which folder, whether to trust it).
+  const discarding = useRef(false)
+  useEffect(() => () => { if (discarding.current) void backups.write(backupKey, []).catch(() => {}) }, [])
   function leave(action: () => void, title: string) {
     if (busyGuard()) return
+    discarding.current = false
     const warning = unsavedWarning()
-    if (warning) askDiscard(title, warning, () => { void backups.write(backupKey, []).catch(() => {}); action() })
+    if (warning) askDiscard(title, warning, () => { discarding.current = true; action() })
     else action()
   }
 

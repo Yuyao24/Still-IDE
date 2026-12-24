@@ -1,8 +1,8 @@
 //! Persistent application state: the projects folder, the list of projects
 //! opened from elsewhere, saved SSH servers, and the frontend's settings blob.
 //!
-//! Everything lives in a single `config.json` inside the app config directory,
-//! so the uninstaller knows exactly what to remove.
+//! Everything lives in a single `config.json` inside the app config directory
+//! (the trusted folders have a file of their own beside it, see trust.rs), so the uninstaller knows exactly what to remove.
 
 use crate::workspace::{err, Result};
 use serde::{Deserialize, Serialize};
@@ -41,20 +41,6 @@ pub struct SshHost {
     pub source: String,
 }
 
-/// The person's answer to “Do you trust this folder?” (trust.rs).
-#[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TrustRecord {
-    pub path: String,
-    /// The saved server the folder is on; none for this computer.
-    pub host: Option<String>,
-    pub since: u64,
-    /// Covers every folder inside it too.
-    pub inside: bool,
-    /// Opened restricted: known, so not asked again, but not trusted.
-    pub restricted: bool,
-}
-
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
@@ -62,7 +48,6 @@ pub struct Config {
     pub projects: Vec<ProjectRecord>,
     pub ssh_hosts: Vec<SshHost>,
     pub settings: serde_json::Value,
-    pub trusted_folders: Vec<TrustRecord>,
 }
 
 #[derive(Clone)]
@@ -120,11 +105,6 @@ impl Store {
             file,
             data: Arc::new(Mutex::new(data)),
         }
-    }
-
-    #[cfg(test)]
-    pub fn at(file: PathBuf, data: Arc<Mutex<Config>>) -> Store {
-        Store { file, data }
     }
 
     pub fn read<T>(&self, view: impl FnOnce(&Config) -> T) -> Result<T> {

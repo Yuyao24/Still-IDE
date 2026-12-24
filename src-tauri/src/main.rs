@@ -64,7 +64,7 @@ fn main() {
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
             let store = config::Store::load(app.handle());
-            trust::load(store.read(|config| config.trusted_folders.clone())?);
+            trust::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.

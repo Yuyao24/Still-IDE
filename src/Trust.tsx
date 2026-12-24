@@ -1,7 +1,7 @@
 // "Do you trust this folder?": projects can hold programs, and Still runs those only in folders the
 // person trusts. Rust enforces it (src-tauri/src/trust.rs); this asks, and shows where it's off.
 import { type RefObject, useEffect, useRef, useState } from 'react'
-import { type TrustCheck, type TrustedFolder, type Workspace, desktop, hostName, pickFolder, trust } from './bridge'
+import { type TrustCheck, type TrustedFolder, type Workspace, desktop, hostName, nameHost, pickFolder, ssh, trust } from './bridge'
 import { Modal } from './ui'
 
 export interface TrustAnswer { trusted: boolean; parent: boolean }
@@ -79,7 +79,14 @@ const day = (time: number) => new Date(time).toLocaleDateString(undefined, { day
 /** Settings → Projects → Trusted folders. */
 export function TrustedFolders({ notify }: { notify: (message: unknown) => void }) {
   const [folders, setFolders] = useState<TrustedFolder[]>([])
-  const refresh = () => { if (desktop) void trust.list().then(setFolders).catch(notify) }
+  const refresh = () => {
+    if (!desktop) return
+    void trust.list().then(async list => {
+      // Servers are shown by the name the person gave them.
+      if (list.some(item => item.host)) await ssh.hosts().then(({ saved, imported }) => [...saved, ...imported].forEach(host => nameHost(host.id, host.name))).catch(() => {})
+      setFolders(list)
+    }).catch(notify)
+  }
   useEffect(refresh, [])
   async function change(work: () => Promise<unknown>) {
     try { await work() } catch (error) { notify(error) }

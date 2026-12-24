@@ -611,7 +611,7 @@ select.field { padding-block: 5px; }
 .trust-text + .trust-actions { margin-top: 18px; }
 .trust-dot { width: 6px; height: 6px; background: var(--amber); flex: none; }
 .trust-restricted { color: var(--ink); }
-.trust-pop { position: absolute; z-index: 40; left: 22px; bottom: 36px; width: 340px; padding: 16px 18px 18px; background: var(--editor); border: 1px solid var(--line); box-shadow: 0 12px 32px var(--shadow); font-size: 12px; }
+.trust-pop { position: absolute; z-index: 40; left: 22px; bottom: 36px; width: 340px; padding: 16px 18px 18px; background: var(--editor); border: 1px solid var(--line); box-shadow: 0 12px 32px var(--shadow); font-size: 12px; white-space: normal; }
 .trust-pop h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--ink); }
 .trust-pop ul { margin: 0 0 12px; padding: 0; list-style: none; color: var(--secondary); }
 .trust-pop li { padding: 7px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }

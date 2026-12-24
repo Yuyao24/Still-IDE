@@ -1691,6 +1691,9 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
         host.id = format!("host-{}", now());
     }
     let saved = host.clone();
+    // Its folders were trusted on the machine it was.
+    let machine = |host: &SshHost| (host.host.clone(), host.user.clone(), host.port, host.jump.clone());
+    if store.read(|config| config.ssh_hosts.iter().any(|item| item.id == host.id && machine(item) != machine(&host)))? { crate::trust::forget_host(&host.id)?; }
     store.update(|config| {
         match config.ssh_hosts.iter_mut().find(|item| item.id == host.id) {
             Some(existing) => *existing = host,
@@ -1703,6 +1706,7 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
 
 #[tauri::command]
 pub fn ssh_delete_host(store: State<Store>, id: String) -> Result<()> {
+    crate::trust::forget_host(&id)?;
     store.update(|config| {
         config.ssh_hosts.retain(|host| host.id != id);
         Ok(())

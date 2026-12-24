@@ -3,23 +3,79 @@
 //! trusts. A folder they haven't answered for yet counts as restricted, so nothing depends on the
 //! page asking first: every command here that would run a project's program checks for itself.
 use crate::{
-    config::{now, Store, TrustRecord},
+    config::{now, Store},
     projects::plain,
     workspace::{err, root, Result},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::RwLock,
+    sync::{Mutex, OnceLock},
 };
 use tauri::State;
 
 /// The start of every refusal, which the page looks for.
 pub const RESTRICTED: &str = "This folder is restricted.";
 
-/// The answers as saved in config.json, where any code that starts a program can read them.
-static RECORDS: RwLock<Vec<TrustRecord>> = RwLock::new(Vec::new());
+/// The person's answer for one folder.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct Record {
+    path: String,
+    /// The saved server the folder is on; none for this computer.
+    host: Option<String>,
+    since: u64,
+    /// Covers every folder inside it too.
+    inside: bool,
+    /// Opened restricted: known, so not asked again, but not trusted.
+    restricted: bool,
+}
+
+/// Where the answers are kept. It's read again for every question, so that trust taken back in one
+/// Still window counts in the others too, and none of them writes back what it remembers.
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+static CHANGING: Mutex<()> = Mutex::new(());
+/// In tests, which have no file and use folders of their own.
+#[cfg(test)]
+static TEST_RECORDS: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+/// Called once at start-up, with the path of config.json.
+pub fn start(config: &Path) {
+    let _ = FILE.set(config.with_file_name("trusted-folders.json"));
+}
+
+fn read(file: &Path) -> Result<Vec<Record>> {
+    match fs::read(file) {
+        // A damaged file: nothing is trusted, and everything is asked again.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(err(error)),
+    }
+}
+
+fn records() -> Result<Vec<Record>> {
+    #[cfg(test)]
+    if FILE.get().is_none() { return Ok(TEST_RECORDS.lock().map_err(err)?.clone()) }
+    FILE.get().map_or_else(|| Ok(Vec::new()), |file| read(file))
+}
+
+fn change_file(file: &Path, edit: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
+    let mut records = read(file)?;
+    edit(&mut records);
+    if let Some(folder) = file.parent() { fs::create_dir_all(folder).map_err(err)?; }
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temporary, serde_json::to_vec_pretty(&records).map_err(err)?).map_err(err)?;
+    fs::rename(&temporary, file).map_err(err)
+}
+
+fn change(edit: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
+    let _turn = CHANGING.lock().map_err(err)?;
+    #[cfg(test)]
+    if FILE.get().is_none() { edit(&mut *TEST_RECORDS.lock().map_err(err)?); return Ok(()) }
+    change_file(FILE.get().ok_or("Still can't save this yet.")?, edit)
+}
 
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -48,8 +104,8 @@ fn place(host: Option<&str>, path: &str) -> Option<String> {
     }
 }
 
-fn answer_in(records: &[TrustRecord], host: Option<&str>, path: &str) -> Answer {
-    let here = |record: &&TrustRecord| record.host.as_deref() == host;
+fn answer_in(records: &[Record], host: Option<&str>, path: &str) -> Answer {
+    let here = |record: &&Record| record.host.as_deref() == host;
     if let Some(own) = records.iter().filter(here).find(|record| record.path == path) {
         return if own.restricted { Answer::Restricted } else { Answer::Trusted };
     }
@@ -59,7 +115,7 @@ fn answer_in(records: &[TrustRecord], host: Option<&str>, path: &str) -> Answer 
 
 fn answer(host: Option<&str>, path: &str) -> Answer {
     let Some(path) = place(host, path) else { return Answer::New };
-    RECORDS.read().map_or(Answer::New, |records| answer_in(&records, host, &path))
+    records().map_or(Answer::New, |records| answer_in(&records, host, &path))
 }
 
 /// Has the person answered for this folder?
@@ -84,13 +140,14 @@ pub fn require_remote(host: &str, path: &str) -> Result<()> {
 
 // ---- Running the person's own tools for a restricted folder ----
 
-/// Where to start one of the person's own tools: in the project when it's trusted. Otherwise in a
-/// folder of theirs, since many tools read settings or load code from the folder they start in.
+/// Where to start one of the person's own tools: in the project when it's trusted, and otherwise in an
+/// empty folder. Tools read settings and load code from the folder they start in, and the home folder
+/// won't do either: a project in it named `pip` would be what `python -m pip` runs.
 pub fn tool_dir(cwd: &Path) -> PathBuf {
     if is_trusted(cwd) { return cwd.to_owned() }
-    let home = crate::projects::dirs_home();
-    let system = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(PathBuf::from);
-    home.into_iter().chain(system).find(|dir| dir.is_dir() && !within(dir, cwd)).unwrap_or_else(|| PathBuf::from("/"))
+    let empty = FILE.get().map_or_else(|| std::env::temp_dir().join(format!("still-empty-{}", std::process::id())), |file| file.with_file_name("empty"));
+    let usable = fs::create_dir_all(&empty).is_ok() && fs::read_dir(&empty).is_ok_and(|mut entries| entries.next().is_none());
+    if usable { empty } else { cwd.ancestors().last().unwrap_or(cwd).to_owned() }
 }
 
 /// Is `path` the project folder, or something in it?
@@ -109,49 +166,51 @@ pub fn search_path(cwd: &Path) -> Vec<PathBuf> {
     std::env::split_paths(&path).filter(|dir| trusted || dir.is_absolute() && (everything || !within(dir, cwd))).collect()
 }
 
-/// Makes `command`, and what it starts, look for programs only in `search_path`.
+/// Makes `command`, and what it starts, look for programs only in `search_path`, and for code nowhere
+/// in a restricted project.
 pub fn confine(command: &mut Command, cwd: &Path) {
     if is_trusted(cwd) { return }
     if let Ok(path) = std::env::join_paths(search_path(cwd)) { command.env("PATH", path); }
+    for name in ["PYTHONPATH", "NODE_PATH", "CLASSPATH"] {
+        let Some(value) = std::env::var_os(name) else { continue };
+        let outside = std::env::split_paths(&value).filter(|dir| dir.is_absolute() && !within(dir, cwd));
+        match std::env::join_paths(outside) {
+            Ok(value) if !value.is_empty() => command.env(name, value),
+            _ => command.env_remove(name),
+        };
+    }
+    // Python 3.11 and later: don't load modules from the folder it starts in.
+    command.env("PYTHONSAFEPATH", "1");
 }
 
 // ---- The records ----
 
-/// Takes the saved answers over at start-up.
-pub fn load(records: Vec<TrustRecord>) {
-    if let Ok(mut current) = RECORDS.write() { *current = records; }
-}
-
-/// Changes the records, on disk first: an answer that couldn't be saved doesn't count.
-fn change(store: &Store, edit: impl FnOnce(&mut Vec<TrustRecord>)) -> Result<()> {
-    let mut current = RECORDS.write().map_err(err)?;
-    let mut next = current.clone();
-    edit(&mut next);
-    store.update(|config| { config.trusted_folders = next.clone(); Ok(()) })?;
-    *current = next;
-    Ok(())
-}
-
-fn set(records: &mut Vec<TrustRecord>, host: Option<&str>, path: String, inside: bool, restricted: bool) {
+fn set(records: &mut Vec<Record>, host: Option<&str>, path: String, inside: bool, restricted: bool) {
     let host = host.map(String::from);
     records.retain(|record| record.host != host || record.path != path
         // "Every folder in it" also covers those opened restricted before.
         && !(inside && record.restricted && Path::new(&record.path).starts_with(&path)));
-    records.push(TrustRecord { path, host, since: now(), inside, restricted });
+    records.push(Record { path, host, since: now(), inside, restricted });
 }
 
 /// Trusts a folder Still has just made itself.
-pub fn trust_created(store: &Store, folder: &Path) -> Result<()> {
+pub fn trust_created(folder: &Path) -> Result<()> {
     let path = local(folder).ok_or("Still can't trust a folder with this name.")?;
-    change(store, |records| set(records, None, path, false, false))
+    change(|records| set(records, None, path, false, false))
 }
 
 /// Forgets the answer for a folder that's gone, or about to be filled with something else.
 /// `path` is as `local` wrote it, since the folder may no longer be there to resolve.
-pub fn forget(store: &Store, path: &str) -> Result<()> {
+pub fn forget(path: &str) -> Result<()> {
     let path = plain(path);
-    if !RECORDS.read().map_err(err)?.iter().any(|record| record.host.is_none() && record.path == path) { return Ok(()) }
-    change(store, |records| records.retain(|record| record.host.is_some() || record.path != path))
+    if !records()?.iter().any(|record| record.host.is_none() && record.path == path) { return Ok(()) }
+    change(|records| records.retain(|record| record.host.is_some() || record.path != path))
+}
+
+/// Forgets the answers for a server's folders: it was removed, or its address is another machine now.
+pub fn forget_host(host: &str) -> Result<()> {
+    if !records()?.iter().any(|record| record.host.as_deref() == Some(host)) { return Ok(()) }
+    change(|records| records.retain(|record| record.host.as_deref() != Some(host)))
 }
 
 /// Something in a folder that Still, or Git, would run.
@@ -222,7 +281,7 @@ pub fn trust_answer(store: State<Store>, root_path: String, host: Option<String>
     } else {
         None
     };
-    change(&store, |records| match above {
+    change(|records| match above {
         Some(above) => {
             records.retain(|record| record.host.is_some() || record.path != path);
             set(records, None, above, true, false);
@@ -242,7 +301,7 @@ pub struct Trusted {
 /// The trusted folders, newest first (Settings → Projects).
 #[tauri::command]
 pub fn trust_list() -> Result<Vec<Trusted>> {
-    let mut list: Vec<Trusted> = RECORDS.read().map_err(err)?.iter().filter(|record| !record.restricted)
+    let mut list: Vec<Trusted> = records()?.iter().filter(|record| !record.restricted)
         .map(|record| Trusted { path: record.path.clone(), host: record.host.clone(), since: record.since, inside: record.inside }).collect();
     list.sort_by(|a, b| b.since.cmp(&a.since));
     Ok(list)
@@ -250,27 +309,26 @@ pub fn trust_list() -> Result<Vec<Trusted>> {
 
 /// Trusts a folder picked in Settings, with every folder inside it.
 #[tauri::command]
-pub fn trust_add(store: State<Store>, path: String) -> Result<()> {
+pub fn trust_add(path: String) -> Result<()> {
     let path = local(&root(&path)?).ok_or("Still can't trust a folder with this name.")?;
-    change(&store, |records| set(records, None, path, true, false))
+    change(|records| set(records, None, path, true, false))
 }
 
 /// Stops trusting a folder. Still asks again when it's next opened.
 #[tauri::command]
-pub fn trust_remove(store: State<Store>, path: String, host: Option<String>) -> Result<()> {
-    change(&store, |records| records.retain(|record| record.host != host || record.path != path))
+pub fn trust_remove(path: String, host: Option<String>) -> Result<()> {
+    change(|records| records.retain(|record| record.host != host || record.path != path))
 }
 
 /// For tests: trusts a folder without a config file. Each test uses folders of its own.
 #[cfg(test)]
 pub fn trust_for_test(folder: &Path) {
-    set(&mut RECORDS.write().unwrap(), None, local(folder).unwrap(), false, false);
+    set(&mut TEST_RECORDS.lock().unwrap(), None, local(folder).unwrap(), false, false);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, sync::{Arc, Mutex}};
 
     struct Folder(PathBuf);
     impl Folder {
@@ -290,8 +348,8 @@ mod tests {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
 
-    fn record(path: &str, inside: bool, restricted: bool) -> TrustRecord {
-        TrustRecord { path: path.into(), host: None, since: 0, inside, restricted }
+    fn record(path: &str, inside: bool, restricted: bool) -> Record {
+        Record { path: path.into(), host: None, since: 0, inside, restricted }
     }
 
     #[test]
@@ -331,7 +389,7 @@ mod tests {
         let base = Folder::new("link");
         let (parent, outside) = (base.make("parent"), base.make("outside"));
         std::os::unix::fs::symlink(&outside, parent.join("link")).unwrap();
-        set(&mut RECORDS.write().unwrap(), None, local(&parent).unwrap(), true, false);
+        set(&mut TEST_RECORDS.lock().unwrap(), None, local(&parent).unwrap(), true, false);
         assert!(is_trusted(&parent.join(".")));
         assert!(!is_trusted(&parent.join("link")));
     }
@@ -348,23 +406,56 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_saved_and_a_failed_save_does_not_count() {
+    fn answers_are_read_from_the_file_each_time_and_a_failed_save_does_not_count() {
         let base = Folder::new("saved");
+        let file = base.0.join("config/trusted-folders.json");
+        assert_eq!(read(&file).unwrap(), []);
+        change_file(&file, |records| set(records, None, "/p".into(), false, false)).unwrap();
+        change_file(&file, |records| set(records, Some("server"), "/p".into(), false, true)).unwrap();
+        let saved = read(&file).unwrap();
+        assert_eq!((answer_in(&saved, None, "/p"), answer_in(&saved, Some("server"), "/p")), (Answer::Trusted, Answer::Restricted));
+        // Another window took it back meanwhile: saving something else doesn't bring it back.
+        change_file(&file, |records| records.retain(|record| record.path != "/p")).unwrap();
+        change_file(&file, |records| set(records, None, "/q".into(), false, false)).unwrap();
+        assert_eq!(answer_in(&read(&file).unwrap(), None, "/p"), Answer::New);
+        // A damaged file trusts nothing, and one that can't be read isn't replaced.
+        fs::write(&file, "[{").unwrap();
+        assert_eq!(read(&file).unwrap(), []);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(change_file(&file, |records| set(records, None, "/p".into(), false, false)).is_err());
+    }
+
+    #[test]
+    fn a_created_folder_is_trusted_until_forgotten() {
+        let base = Folder::new("created");
         let project = base.make("project");
-        let file = base.0.join("config/config.json");
-        let store = Store::at(file.clone(), Arc::new(Mutex::new(Default::default())));
-        // `change` writes what every test's folders say; only this one's are looked at.
-        trust_created(&store, &project).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        let path = local(&project).unwrap();
-        assert!(saved["trustedFolders"].as_array().unwrap().iter().any(|record| record["path"] == path.as_str() && record["restricted"] == false));
-        forget(&store, &path).unwrap();
-        assert!(!is_trusted(&project));
-        // The config folder is a file here, so nothing can be saved.
-        fs::write(base.0.join("blocked"), "").unwrap();
-        let broken = Store::at(base.0.join("blocked/config.json"), Arc::new(Mutex::new(Default::default())));
-        assert!(trust_created(&broken, &project).is_err());
-        assert!(!is_trusted(&project));
+        trust_created(&project).unwrap();
+        assert!(is_trusted(&project));
+        forget(&local(&project).unwrap()).unwrap();
+        assert!(!answered(&project));
+    }
+
+    #[test]
+    fn a_servers_answers_go_with_it() {
+        change(|records| set(records, Some("host-test"), "/app".into(), false, false)).unwrap();
+        require_remote("host-test", "/app/").unwrap();
+        assert!(require_remote("host-other", "/app").is_err());
+        forget_host("host-test").unwrap();
+        assert!(require_remote("host-test", "/app").is_err());
+    }
+
+    #[test]
+    fn a_restricted_folders_tools_start_in_an_empty_one_without_its_code() {
+        let base = Folder::new("neutral");
+        let project = base.make("project");
+        let dir = tool_dir(&project);
+        assert!(!within(&dir, &project) && fs::read_dir(&dir).unwrap().next().is_none());
+        let mut command = Command::new("x");
+        confine(&mut command, &project);
+        assert!(command.get_envs().any(|(name, value)| name == "PYTHONSAFEPATH" && value.is_some()));
+        trust_for_test(&project);
+        assert_eq!(tool_dir(&project), project);
     }
 
     #[cfg(unix)]

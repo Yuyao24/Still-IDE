@@ -44,20 +44,22 @@ pub(crate) fn background_git(cwd: &Path) -> Command {
 /// filters `.gitattributes` asks for (`filter.<name>.clean` or `.process`). In a restricted folder, a
 /// filter named in the project's own settings is replaced by the person's own of that name, or else
 /// left out. Files that need it can then show as changed when they aren't. `submodules`: the call also
-/// looks inside submodules, which have settings of their own.
+/// looks inside submodules, which have settings of their own. Of the person's own filters only Git LFS
+/// stays: others start in the project folder and can load code from it (`python -m nbstripout`).
 pub(crate) fn background_git_reading_files(cwd: &Path, submodules: bool) -> Result<Command> {
     let mut command = background_git(cwd);
     if !trust::is_trusted(cwd) {
         let mut filters = Filters::default();
-        for listing in settings(cwd, submodules)? { filters.read(&listing); }
+        for listing in settings(cwd, submodules, &[])? { filters.read(&listing); }
         command.args(filters.replacements()?);
     }
     Ok(command)
 }
 
 /// Every Git setting that applies in a folder, as `git config --list --show-scope -z` prints them, and
-/// then in each of its submodules.
-fn settings(cwd: &Path, submodules: bool) -> Result<Vec<String>> {
+/// then in each of its submodules: those in the index and in `trees`, which are about to be checked out.
+/// (A folder in the project can be a repository all along, and become a submodule by that.)
+fn settings(cwd: &Path, submodules: bool, trees: &[&str]) -> Result<Vec<String>> {
     let mut listings = Vec::new();
     let mut repos = vec![(cwd.to_owned(), false)];
     let mut seen = HashSet::new();
@@ -77,7 +79,15 @@ fn settings(cwd: &Path, submodules: bool) -> Result<Vec<String>> {
         // A repository can name itself, or one it's inside, as its submodule.
         if !seen.insert((folder.canonicalize().map_err(err)?, top.clone())) { continue }
         let index = ask(&["--no-literal-pathspecs", "ls-files", "--stage", "--full-name", "-z", "--", ":/"])?;
-        for entry in index.split('\0').filter(|entry| entry.starts_with("160000 ")) {
+        let mut links = vec![index];
+        if !submodule {
+            for tree in trees {
+                // Skipped only if there is no such commit. One that's named but not here can't be looked at.
+                if ask(&["rev-parse", "--verify", "--quiet", "--end-of-options", tree]).is_err() { continue }
+                links.push(ask(&["ls-tree", "-r", "-z", "--full-tree", tree]).map_err(|_| format!("{} Git hasn't downloaded all of it. Trust it to do this.", trust::RESTRICTED))?);
+            }
+        }
+        for entry in links.iter().flat_map(|list| list.split('\0')).filter(|entry| entry.starts_with("160000 ")) {
             let Some((_, path)) = entry.split_once('\t') else { continue };
             let path = top.join(path);
             if path.join(".git").exists() { repos.push((path, true)) }
@@ -90,18 +100,20 @@ fn settings(cwd: &Path, submodules: bool) -> Result<Vec<String>> {
 /// In a restricted folder it's refused when the project's settings or hooks could start a program.
 /// They aren't just left out as they are for reading: without the project's filter, for one, a file
 /// meant to be encrypted would be committed as it is. `connects`: the command talks to a remote.
-fn acting_git(cwd: &Path, connects: bool) -> Result<Command> {
+/// `trees`: the commits whose files it brings into the folder.
+fn acting_git(cwd: &Path, connects: bool, trees: &[&str]) -> Result<Command> {
     let mut command = git(cwd);
     if trust::is_trusted(cwd) { return Ok(command) }
     let refuse = |why: String| Err(format!("{} {why} Trust it to do this.", trust::RESTRICTED));
     let output = |args: &[&str]| text(background_git(cwd).args(args)).map(|text| text.trim_end_matches(['\r', '\n']).to_owned());
     let hooks = output(&["rev-parse", "--git-path", "hooks"])?;
-    let mut own_hooks = false;
     let mut moved = false;
-    for listing in settings(cwd, true)? {
+    let trees = [&["HEAD"], trees].concat();
+    for listing in settings(cwd, true, &trees)? {
         for (own, key, value) in entries(&listing) {
             if own {
-                own_hooks |= key == "core.hookspath";
+                // These start in the project folder, and can load code from it.
+                if runs_in_the_project(key, value) { return refuse(format!("Your own Git settings start a program in it ({key}).")) }
                 continue;
             }
             if !harmless(key) { return refuse(format!("Its Git settings can start other programs ({key}).")) }
@@ -118,19 +130,21 @@ fn acting_git(cwd: &Path, connects: bool) -> Result<Command> {
             return refuse("Its Git settings are for files in another folder.".into());
         }
     }
-    let folder = cwd.join(&hooks);
-    if own_hooks {
-        // The person's own hooks for every repository, unless that leads back into this one.
-        if !Path::new(&hooks).is_absolute() || trust::within(&folder, cwd) { return refuse("It has Git hooks.".into()) }
-    } else {
-        if !hook_names(&folder).is_empty() { return refuse("It has Git hooks.".into()) }
-        // For submodules, which can have their own.
-        command.args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }]);
-    }
+    // The person's own hooks for every repository count too: those often pass on to the project's.
+    if !hook_names(&cwd.join(&hooks)).is_empty() { return refuse("It has Git hooks.".into()) }
     command
+        // For submodules, which can have their own.
+        .args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }])
         .args(["-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false"])
         .env("GIT_ALLOW_PROTOCOL", "http:https:ssh:git");
     Ok(command)
+}
+
+/// Whether a setting of the person's own is a filter or merge driver other than Git LFS.
+fn runs_in_the_project(key: &str, value: &str) -> bool {
+    let program = key.starts_with("filter.") && [".clean", ".smudge", ".process"].iter().any(|end| key.ends_with(end))
+        || key.starts_with("merge.") && key.ends_with(".driver");
+    program && !value.trim().is_empty() && value.split_whitespace().next() != Some("git-lfs")
 }
 
 /// The hooks in a folder, without the examples Git puts there.
@@ -203,7 +217,7 @@ fn harmless(key: &str) -> bool {
 /// What the project's Git settings and hooks would run, for the trust question: name, when, what.
 pub(crate) fn project_programs(cwd: &Path) -> Vec<(&'static str, &'static str, String)> {
     let mut found: Vec<(&'static str, &'static str, String)> = Vec::new();
-    for listing in settings(cwd, false).unwrap_or_default() {
+    for listing in settings(cwd, false, &[]).unwrap_or_default() {
         for (own, key, value) in entries(&listing) {
             let (section, name) = (key.split('.').next().unwrap_or(""), key.rsplit('.').next().unwrap_or(""));
             let when = match (section, name) {
@@ -238,7 +252,7 @@ const UNREADABLE_SETTINGS: &str = "Still can't read this project's Git settings.
 struct Filters {
     /// The person's own.
     own: HashMap<String, String>,
-    /// The ones a project sets.
+    /// The ones to leave out or replace: those a project sets, and the person's own that aren't Git LFS.
     project: BTreeSet<String>,
     /// A project names programs for Git LFS to run.
     lfs_extension: bool,
@@ -248,7 +262,9 @@ impl Filters {
     /// Adds what `git config --list --show-scope -z` printed.
     fn read(&mut self, listing: &str) {
         for (own, key, value) in entries(listing) {
-            if own {
+            if own && runs_in_the_project(key, value) {
+                self.project.insert(key.to_owned());
+            } else if own {
                 self.own.insert(key.to_owned(), value.to_owned());
             } else if key.starts_with("filter.") {
                 self.project.insert(key.to_owned());
@@ -487,7 +503,7 @@ pub async fn git_stage(
         if cwd.join(&path).exists() {
             resolve(&cwd, &path)?;
         }
-        let mut cmd = acting_git(&cwd, false)?;
+        let mut cmd = acting_git(&cwd, false, &[])?;
         if unstaged {
             let has_head = background_git(&cwd)
                 .args(["rev-parse", "--verify", "HEAD"])
@@ -524,7 +540,7 @@ pub fn git_action(
 ) -> Result<()> {
     let cwd = root(&root_path)?;
     jobs.start(app, id, false, move |job| {
-        let mut cmd = acting_git(&cwd, action != "commit")?;
+        let mut cmd = acting_git(&cwd, action != "commit", &[])?;
         let mut label = action.clone();
         match action.as_str() {
             "commit" => {
@@ -609,7 +625,9 @@ pub async fn git_checkout(root_path: String, branch: String, create: bool) -> Re
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         let branch = valid_branch(&branch)?.to_owned();
-        let mut cmd = acting_git(&cwd, false)?;
+        // Every way Git could read the name.
+        let trees = [branch.clone(), format!("refs/heads/{branch}"), format!("refs/remotes/{branch}"), format!("refs/heads/{}", branch.split_once('/').map_or("", |(_, local)| local))];
+        let mut cmd = acting_git(&cwd, false, &trees.each_ref().map(String::as_str))?;
         if create {
             cmd.args(["checkout", "-b", &branch]);
         } else if let Some((_, local)) = branch.split_once('/').filter(|_| {
@@ -618,12 +636,12 @@ pub async fn git_checkout(root_path: String, branch: String, create: bool) -> Re
             // A remote branch: create or switch to the tracking branch.
             let exists = background_git(&cwd).args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{local}")]).status().is_ok_and(|status| status.success());
             if exists {
-                cmd.args(["checkout", local]);
+                cmd.args(["checkout", "--no-guess", local]);
             } else {
                 cmd.args(["checkout", "--track", &branch]);
             }
         } else {
-            cmd.args(["checkout", &branch]);
+            cmd.args(["checkout", "--no-guess", &branch]);
         }
         check(cmd.output().map_err(err)?)?;
         Ok(())
@@ -636,7 +654,7 @@ pub async fn git_checkout(root_path: String, branch: String, create: bool) -> Re
 pub async fn git_stage_all(root_path: String, unstage: bool) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
-        let mut cmd = acting_git(&cwd, false)?;
+        let mut cmd = acting_git(&cwd, false, &[])?;
         if unstage {
             let has_head = background_git(&cwd).args(["rev-parse", "--verify", "HEAD"]).output().map_err(err)?.status.success();
             if has_head {
@@ -664,7 +682,7 @@ pub async fn git_discard(root_path: String, path: String, untracked: bool) -> Re
             let full = resolve(&cwd, &path)?;
             return trash::delete(full).map_err(err);
         }
-        check(acting_git(&cwd, false)?.args(["checkout", "--", &path]).output().map_err(err)?)?;
+        check(acting_git(&cwd, false, &[])?.args(["checkout", "--", &path]).output().map_err(err)?)?;
         Ok(())
     })
     .await
@@ -732,16 +750,19 @@ pub async fn git_stash(root_path: String, action: String, index: Option<u32>, me
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         let target = format!("stash@{{{}}}", index.unwrap_or(0));
+        // What's in the folder, in the index, and the untracked files.
+        let parts = [target.clone(), format!("{target}^2"), format!("{target}^3")];
+        let trees = parts.each_ref().map(String::as_str);
         match action.as_str() {
             "push" => {
-                let mut cmd = acting_git(&cwd, false)?;
+                let mut cmd = acting_git(&cwd, false, &[])?;
                 cmd.args(["stash", "push", "--include-untracked"]);
                 if let Some(message) = message.as_deref().map(str::trim).filter(|value| !value.is_empty()) { cmd.args(["-m", message]); }
                 check(cmd.output().map_err(err)?)?;
             }
-            "pop" => { check(acting_git(&cwd, false)?.args(["stash", "pop", &target]).output().map_err(err)?)?; }
-            "apply" => { check(acting_git(&cwd, false)?.args(["stash", "apply", &target]).output().map_err(err)?)?; }
-            "drop" => { check(acting_git(&cwd, false)?.args(["stash", "drop", &target]).output().map_err(err)?)?; }
+            "pop" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "pop", &target]).output().map_err(err)?)?; }
+            "apply" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "apply", &target]).output().map_err(err)?)?; }
+            "drop" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "drop", &target]).output().map_err(err)?)?; }
             "list" => {}
             _ => return Err("Unknown stash action.".into()),
         }
@@ -763,7 +784,7 @@ pub async fn git_apply_patch(root_path: String, patch: String, cached: bool, rev
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::Write;
         let cwd = root(&root_path)?;
-        let mut cmd = acting_git(&cwd, false)?;
+        let mut cmd = acting_git(&cwd, false, &[])?;
         cmd.args(["apply", "--unidiff-zero", "--whitespace=nowarn", "--recount"]);
         if cached { cmd.arg("--cached"); }
         if reverse { cmd.arg("--reverse"); }
@@ -794,8 +815,8 @@ pub async fn git_checkout_pr(root_path: String, number: u32) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         let branch = format!("pr-{number}");
-        check(acting_git(&cwd, true)?.args(["fetch", "origin", &format!("pull/{number}/head:{branch}"), "--force"]).output().map_err(err)?)?;
-        check(acting_git(&cwd, false)?.args(["checkout", &branch]).output().map_err(err)?)?;
+        check(acting_git(&cwd, true, &[])?.args(["fetch", "origin", &format!("pull/{number}/head:{branch}"), "--force"]).output().map_err(err)?)?;
+        check(acting_git(&cwd, false, &[&format!("refs/heads/{branch}"), &branch])?.args(["checkout", "--no-guess", &branch]).output().map_err(err)?)?;
         Ok(branch)
     })
     .await
@@ -2679,8 +2700,8 @@ mod project_program_tests {
             wait(git_stash(root(), "pop".into(), None, None)).map(|_| ()),
             wait(git_apply_patch(root(), String::new(), true, false)),
             wait(git_checkout_pr(root(), 1)).map(|_| ()),
-            acting_git(Path::new(&root()), false).map(|_| ()),
-            acting_git(Path::new(&root()), true).map(|_| ()),
+            acting_git(Path::new(&root()), false, &[]).map(|_| ()),
+            acting_git(Path::new(&root()), true, &[]).map(|_| ()),
         ]
     }
 
@@ -2734,8 +2755,52 @@ mod project_program_tests {
         }
         // A repository on this computer has settings of its own.
         set_up(&repo.dir, &["config", "remote.origin.url", "../elsewhere"]);
-        assert!(acting_git(&repo.dir, false).is_ok());
-        assert!(acting_git(&repo.dir, true).unwrap_err().contains("isn't on a server"));
+        assert!(acting_git(&repo.dir, false, &[]).is_ok());
+        assert!(acting_git(&repo.dir, true, &[]).unwrap_err().contains("isn't on a server"));
+    }
+
+    /// A repository inside the project isn't a submodule until a branch or stash says so.
+    #[test]
+    fn a_submodule_that_comes_with_a_branch_or_stash_is_looked_into_first() {
+        let repo = Repo::new("arriving");
+        set_up(&repo.dir, &["config", "user.name", "T"]);
+        set_up(&repo.dir, &["config", "user.email", "t@example.invalid"]);
+        let inner = repo.dir.join("inner");
+        make(&inner);
+        let commit = set_up(&inner, &["rev-parse", "HEAD"]);
+        set_up(&repo.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},inner")]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "link"]);
+        set_up(&repo.dir, &["branch", "evil"]);
+        // A tag of the same name, without it, doesn't hide it.
+        set_up(&repo.dir, &["reset", "-q", "--soft", "HEAD~1"]);
+        set_up(&repo.dir, &["rm", "-q", "-f", "--cached", "inner"]);
+        set_up(&repo.dir, &["tag", "evil"]);
+        // A stash that holds it, as `git stash` lays one out.
+        let index = set_up(&repo.dir, &["commit-tree", "-p", "HEAD", "-m", "index", "refs/heads/evil^{tree}"]);
+        let stash = set_up(&repo.dir, &["commit-tree", "-p", "HEAD", "-p", &index, "-m", "stash", "refs/heads/evil^{tree}"]);
+        set_up(&repo.dir, &["stash", "store", "-m", "stash", &stash]);
+        std::fs::write(repo.dir.join(".git/info/exclude"), "inner\n").unwrap();
+        std::fs::write(inner.join(".gitattributes"), "* filter=x\n").unwrap();
+        set_up(&inner, &["config", "filter.x.clean", &format!("{}; cat", repo.records("clean"))]);
+        std::fs::write(inner.join("a.txt"), "ONE\n").unwrap();
+        assert!(acting_git(&repo.dir, false, &[]).is_ok());
+        for result in [wait(git_checkout(repo.root(), "evil".into(), false)), wait(git_stash(repo.root(), "pop".into(), None, None)).map(|_| ()), wait(git_stash(repo.root(), "apply".into(), None, None)).map(|_| ())] {
+            let message = result.unwrap_err();
+            assert!(message.contains("filter.x.clean"), "{message}");
+        }
+        assert_eq!(repo.ran(), [""; 0]);
+        // Plain Git would have run it.
+        std::fs::write(inner.join("a.txt"), "TWO\n").unwrap();
+        repo.control(&["checkout", "evil", "--"], "clean");
+    }
+
+    #[test]
+    fn the_persons_own_programs_that_start_in_the_project_are_noticed() {
+        assert!(runs_in_the_project("filter.nbstripout.clean", "python3 -m nbstripout"));
+        assert!(runs_in_the_project("merge.npm.driver", "npx npm-merge-driver"));
+        for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true"), ("filter.x.clean", ""), ("merge.ff", "only"), ("user.name", "x")] {
+            assert!(!runs_in_the_project(key, value), "{key}");
+        }
     }
 
     /// Fetching for a restricted folder reaches servers only, however the address is given.
@@ -2745,7 +2810,7 @@ mod project_program_tests {
         let origin = repo.ran.with_file_name("origin");
         make(&origin);
         for address in [format!("ext::sh -c \"{}\"", repo.records("ext")), origin.to_string_lossy().into_owned()] {
-            let out = acting_git(&repo.dir, false).unwrap().args(["fetch", &address]).output().unwrap();
+            let out = acting_git(&repo.dir, false, &[]).unwrap().args(["fetch", &address]).output().unwrap();
             assert!(!out.status.success(), "{address}");
         }
         assert_eq!(repo.ran(), [""; 0]);
@@ -2839,9 +2904,8 @@ mod project_program_tests {
             ["filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.process=git-lfs filter-process", "filter.lfs.required=true"]);
         // Programs the project has Git LFS run.
         assert_eq!(and(&["local", "lfs.Extension.x.clean\nevil"]), ["filter.lfs.clean=", "filter.lfs.process=", "filter.lfs.required=false"]);
-        // An empty `process` would stop the person's own `clean`: only there when the project sets one.
         let mine = ["global", "filter.Mine.clean\nmine", "global", "filter.Mine.required\ntrue"];
-        assert_eq!(replaced(&[&mine[..], &["local", "filter.Mine.clean\nevil"]].concat()), ["filter.Mine.clean=mine"]);
-        assert_eq!(replaced(&[&mine[..], &["local", "filter.Mine.process\nevil"]].concat()), ["filter.Mine.process=", "filter.Mine.required=false"]);
+        // Other filters of the person's own can load code from the project, so they're left out too.
+        assert_eq!(replaced(&mine), ["filter.Mine.clean=", "filter.Mine.required=false"]);
     }
 }
