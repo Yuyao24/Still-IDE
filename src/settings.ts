@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { type Theme, applySyntax, applyTheme, findTheme, presets , resolve as resolveTheme } from './themes'
 import { desktop } from './bridge'
 import { type Snippet, setCustomSnippets } from './completion'
+import { type BadSetting, badSettings, clean } from './settingsCheck'
 import { type SpellVariant, setSpellVariant, setSpellWords } from './spell'
 
 export interface Settings {
@@ -258,11 +259,11 @@ export const editorFonts = [
 
 const cacheKey = 'still.settings'
 
-function merge(value: unknown): Settings {
-  const stored = value && typeof value === 'object' ? value as Partial<Settings> : {}
+export function merge(value: unknown): Settings {
+  const stored = value && typeof value === 'object' && !Array.isArray(value) ? value as Partial<Settings> : {}
   const merged = { ...defaults, ...stored }
   // Version 2: word suggestions became smart and on by default; AI completion is its own setting.
-  if (!stored.settingsVersion || stored.settingsVersion < 2) { merged.autocomplete = true; merged.settingsVersion = 2 }
+  if (typeof stored.settingsVersion !== 'number' || stored.settingsVersion < 2) { merged.autocomplete = true; merged.settingsVersion = 2 }
   // Version 3: the line guide is on by default (at the formatter's line length).
   if (merged.settingsVersion < 3) { if (!merged.lineGuide) merged.lineGuide = -1; merged.settingsVersion = 3 }
   // Version 4: the background picture and window transparency are gone; drop what they kept (a picture is large).
@@ -272,12 +273,7 @@ function merge(value: unknown): Settings {
   }
   // Someone who already used Still before the introduction existed doesn't get it at startup.
   if (stored.settingsVersion && stored.introSeen === undefined) merged.introSeen = true
-  if (!['compact', 'comfortable', 'roomy'].includes(merged.density)) merged.density = 'comfortable'
-  if (!['default', 'vim', 'emacs'].includes(merged.editorKeymap)) merged.editorKeymap = 'default'
-  if (!Array.isArray(merged.customThemes)) merged.customThemes = []
-  if (!merged.compatModels || typeof merged.compatModels !== 'object') merged.compatModels = {}
-  if (!Array.isArray(merged.spellWords)) merged.spellWords = []
-  return merged
+  return clean(merged, defaults)
 }
 
 /** Synchronous first read from the web view cache, so the first paint uses the right theme. */
@@ -291,13 +287,32 @@ export function cachedSettings(): Settings {
   return defaults
 }
 
-export async function loadSettings(): Promise<Settings> {
-  if (!desktop) return cachedSettings()
-  try {
-    const stored = await invoke<Record<string, unknown>>('settings_get')
-    if (stored && Object.keys(stored).length) return merge(stored)
-  } catch { /* fall back to the cache */ }
-  return cachedSettings()
+/** The settings as they are kept, unchecked: the settings file, or the web view's cache. */
+async function storedSettings(): Promise<unknown> {
+  if (desktop) {
+    try {
+      const stored = await invoke<Record<string, unknown>>('settings_get')
+      if (stored && Object.keys(stored).length) return stored
+    } catch { /* fall back to the cache */ }
+  }
+  try { return JSON.parse(localStorage.getItem(cacheKey) ?? 'null') } catch { return null }
+}
+
+/** `bad`: values Still can't open a project with. Nothing may be saved until the person has decided. */
+export async function loadSettings(): Promise<{ settings: Settings; bad: BadSetting[] }> {
+  const stored = await storedSettings()
+  return stored ? { settings: merge(stored), bad: badSettings(stored, defaults) } : { settings: cachedSettings(), bad: [] }
+}
+
+/** Puts the default in place of the unusable settings, or of all of them, and saves. Reads the settings
+ *  file again first, as it may have been changed by hand from the error screen. */
+export async function repairSettings(which: 'bad' | 'all') {
+  clearTimeout(timer)
+  if (desktop) await invoke('settings_reload')
+  const { settings } = await loadSettings()
+  const repaired = which === 'all' ? { ...defaults, settingsVersion: settings.settingsVersion, introSeen: settings.introSeen } : settings
+  if (desktop) await invoke('settings_set', { settings: repaired })
+  localStorage.setItem(cacheKey, JSON.stringify(repaired))
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined

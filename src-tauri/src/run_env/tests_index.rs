@@ -267,6 +267,35 @@ fn one_malformed_file_is_ignored_and_both_malformed_is_damaged() {
     );
 }
 
+/// F-133: a new installation reports nothing to remember until its record is written, and what
+/// earlier versions remembered about the unwritten one is no evidence.
+#[test]
+fn a_record_that_was_never_written_is_not_missing() {
+    let world = World::new("idx-never-written");
+    let first = files(&world);
+    assert_eq!(first.open(&Evidence::default()), Status::Ok);
+    let state = first.state().unwrap();
+    assert_eq!(state.status, "ok");
+    assert!(state.revision.is_none() && first.revision().is_none());
+    // Two windows of an earlier version, each with its own unwritten record.
+    let unwritten = |lineage: &str| super::index::HighWater {
+        lineage: lineage.into(),
+        sum: "s".into(),
+        ..Default::default()
+    };
+    let old = Evidence {
+        keys: vec![unwritten("a"), unwritten("b")],
+        ..Default::default()
+    };
+    assert_eq!(files(&world).open(&old), Status::Ok);
+    // One that was written, then deleted, is missing.
+    let written = Evidence {
+        keys: vec![super::index::HighWater { seq: 1, ..unwritten("a") }],
+        ..Default::default()
+    };
+    assert_eq!(files(&world).open(&written), Status::Lost);
+}
+
 #[test]
 fn missing_files_are_a_fresh_start_without_evidence_and_lost_with_it() {
     let world = World::new("idx-lost");

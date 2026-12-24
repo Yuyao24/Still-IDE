@@ -765,6 +765,14 @@ pub struct HighWater {
     pub retired: Vec<String>,
 }
 
+impl HighWater {
+    /// Versions up to 0.9.46 also remembered the empty record of a new installation, which is only
+    /// ever in memory (its first write makes it number 1). It shows nothing about earlier use.
+    fn never_written(&self) -> bool {
+        self.seq == 0 && self.retired.is_empty()
+    }
+}
+
 /// What the page remembers that shows Still kept a record here before.
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -787,7 +795,9 @@ struct EvidenceView {
 
 fn view_evidence(evidence: &Evidence) -> EvidenceView {
     let mut view = EvidenceView {
-        any: evidence.prior_use || evidence.high_water.is_some() || !evidence.keys.is_empty(),
+        any: evidence.prior_use
+            || evidence.high_water.is_some()
+            || evidence.keys.iter().any(|key| !key.never_written()),
         max_seq: evidence.high_water.unwrap_or(0),
         ..Default::default()
     };
@@ -796,7 +806,7 @@ fn view_evidence(evidence: &Evidence) -> EvidenceView {
         view.max_seq = view.max_seq.max(key.seq);
     }
     let mut current: BTreeMap<String, u64> = BTreeMap::new();
-    for key in evidence.keys.iter().filter(|key| !key.lineage.is_empty()) {
+    for key in evidence.keys.iter().filter(|key| !key.lineage.is_empty() && key.seq > 0) {
         view.lineages.insert(key.lineage.clone());
         if view.retired.contains(&key.lineage) {
             continue;
@@ -1223,7 +1233,11 @@ impl IndexFiles {
     }
 
     pub fn revision(&self) -> Option<Revision> {
-        self.mem().last.as_ref().map(|index| index.revision())
+        Self::written(&self.mem())
+    }
+    /// The revision for the page to remember: none while the record is empty and was never written.
+    fn written(mem: &Mem) -> Option<Revision> {
+        mem.last.as_ref().filter(|index| index.seq > 0).map(|index| index.revision())
     }
     #[cfg(test)]
     pub fn take_notice(&self) -> Option<&'static str> {
@@ -1292,7 +1306,7 @@ impl IndexFiles {
         IndexState {
             status: status.code(),
             revision: if matches!(status, Status::Ok | Status::Unchecked) {
-                mem.last.as_ref().map(|index| index.revision())
+                Self::written(mem)
             } else {
                 None
             },
