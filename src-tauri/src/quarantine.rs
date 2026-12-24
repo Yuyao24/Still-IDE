@@ -2,9 +2,9 @@
 //! (a copy at every save) and hot-exit backups (unsaved edits). Saving no longer keeps them (history.rs,
 //! backup.rs); this moves the old copies into a quarantine folder (`history-quarantine`) beside them.
 //!
-//! - Matching is exact where it can be: a history folder is named after the project folder's hash and
-//!   the file's path with some characters turned into `~`, so `a/b.env` and a file literally called
-//!   `a~b.env` share a folder. A folder is moved only when exactly one current file maps to it and that
+//! - Matching is exact where it can be: an old history folder is named after the project folder's hash
+//!   and the file's path with some characters turned into `~`, so `a/b.env` and a file literally called
+//!   `a~b.env` share a folder (newer folders hold one file and record its path). A folder is moved only when exactly one current file maps to it and that
 //!   file is protected. Folders several files map to, folders no current file maps to, and folders of
 //!   projects no longer on the project list are only reported; Settings shows them for review first.
 //! - Backups are rewritten entry by entry: the original file is moved into quarantine, then a copy
@@ -207,12 +207,14 @@ pub(crate) fn root_variants(path: &str) -> Vec<String> {
     list
 }
 
-/// Whether a history folder's name could be a protected file's: as written, or with `~` read as `/`.
+/// Whether a history folder's name could be a protected file's: as written, or with `~` read as `/`
+/// (without the hash newer names end with).
 fn looks_protected(folder: &str) -> bool {
+    let folder = folder.split('@').next().unwrap_or(folder);
     sensitive::is_sensitive(folder) || sensitive::is_sensitive(&folder.replace('~', "/"))
 }
 
-fn rel_text(path: &Path) -> String {
+pub(crate) fn rel_text(path: &Path) -> String {
     path.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
 }
 
