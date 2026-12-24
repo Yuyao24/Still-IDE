@@ -51,8 +51,8 @@ fn base(app: &AppHandle) -> Result<PathBuf> {
 }
 
 /// The path as history names it, so the same file always gets the same folder: `/` between its parts and,
-/// where a disk ignores case (Windows, macOS), upper and lower case as they are on disk. A link keeps its
-/// own path.
+/// where a disk ignores case (Windows, macOS), upper and lower case as they are on disk. A link to a
+/// different name keeps its own path.
 fn tidy(root_path: &str, path: &str) -> Result<String> {
     let asked = quarantine::rel_text(relative(path)?);
     let on_disk = root(root_path).ok().and_then(|base| {
