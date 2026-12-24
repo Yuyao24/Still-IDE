@@ -8,11 +8,14 @@ const limit = 600
 /** One line of JavaScript, `length` characters long, like a minified file. */
 const minified = (length: number) => ('var a=' + Array.from({ length: Math.ceil(length / 30) }, (_, i) => `{k${i}:"v${i}",f:function(x){return x*${i}}}`).join(',')).slice(0, length) + ';\n'
 
+/** An icon whose path runs far past a card's edge; the lines after it are coloured by how that line ends. */
+const longPath = `export const Icon = () => <svg>\n  <path d="${'M12 3v18 '.repeat(250)}" />\n  <circle fill="red" />\n</svg>\n`
+
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(([text]) => {
+  await page.addInitScript(([text, icon]) => {
     localStorage.setItem('still.settings', JSON.stringify({ settingsVersion: 4, introSeen: true, autoSave: 'off' }))
-    localStorage.setItem('still.preview.files', JSON.stringify({ 'bundle.min.js': text }))
-  }, [minified(200_000)])
+    localStorage.setItem('still.preview.files', JSON.stringify({ 'bundle.min.js': text, 'Icon.tsx': icon }))
+  }, [minified(200_000), longPath])
   await page.goto('/')
   await page.getByText('Orbit Lab').first().click()
   await expect(page.locator('.tab').first()).toBeVisible()
@@ -36,9 +39,12 @@ async function keyTime(page: Page) {
       requestAnimationFrame(() => { const after = new MessageChannel(); after.port1.onmessage = () => times.push(performance.now() - start); after.port2.postMessage(0) })
     }, { capture: true })
   })
-  for (let i = 0; i < 5; i++) await page.keyboard.press('x')
   const times = () => page.evaluate(() => (window as unknown as { keyTimes: number[] }).keyTimes)
-  await expect.poll(async () => (await times()).length).toBe(5)
+  // Each key waits for the one before, so one key's work isn't counted in the next one's time.
+  for (let i = 1; i <= 5; i++) {
+    await page.keyboard.press('x')
+    await expect.poll(async () => (await times()).length, { intervals: [20] }).toBe(i)
+  }
   return (await times()).sort((a, b) => a - b)[2]
 }
 
@@ -70,4 +76,14 @@ test('the overview still shows every open file in colour, with the text as it is
   await expect(card('bundle.min.js').locator('pre .tok-keyword').first()).toHaveText('var')
   await page.keyboard.press('Escape')
   await expect(page.locator('.overview')).toHaveCount(0)
+})
+
+test('a very long line on an overview card leaves the colours after it alone', async ({ page }) => {
+  await openFile(page, 'Icon.tsx')
+  await page.keyboard.press('Control+Alt+o')
+  const code = page.getByRole('button', { name: 'Icon.tsx. Enter to open' }).locator('pre')
+  await expect(code.locator('.tok-attribute').filter({ hasText: 'fill' })).toHaveCount(1)
+  await expect(code.locator('.tok-string').filter({ hasText: '"red"' })).toHaveCount(1)
+  // The long line itself is drawn only as far as a card could ever show.
+  expect(((await code.textContent()) ?? '').split('\n')[1]).toHaveLength(1000)
 })
