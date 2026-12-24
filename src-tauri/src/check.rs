@@ -1,6 +1,7 @@
 //! Editor support: the last committed version of a file (for change markers in
 //! the gutter) and quick Python checks (for error underlines while typing).
 use crate::{
+    git::background_git,
     process::command,
     workspace::{err, relative, root, Result},
 };
@@ -20,13 +21,13 @@ pub async fn git_head_text(root_path: String, path: String) -> Result<Option<Str
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         relative(&path)?;
-        let prefix = command("git", &cwd).args(["rev-parse", "--show-prefix"]).output().map_err(err)?;
+        let prefix = background_git(&cwd).args(["rev-parse", "--show-prefix"]).output().map_err(err)?;
         if !prefix.status.success() {
             return Ok(None);
         }
         let prefix = String::from_utf8_lossy(&prefix.stdout).trim_end_matches(['\r', '\n']).to_owned();
-        let output = command("git", &cwd)
-            .args(["--literal-pathspecs", "show", &format!("HEAD:{prefix}{path}")])
+        let output = background_git(&cwd)
+            .args(["show", &format!("HEAD:{prefix}{path}")])
             .output()
             .map_err(err)?;
         if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 || output.stdout.contains(&0) {

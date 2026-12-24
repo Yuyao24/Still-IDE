@@ -6,11 +6,24 @@ use serde::Serialize;
 use std::{collections::HashMap, path::Path, process::Command};
 use tauri::{AppHandle, State};
 
-fn git(cwd: &Path) -> Command {
+/// Git in a project's folder. The project's own Git settings can name programs. Two of them would
+/// run during ordinary Git work without being asked for, so no call uses them: the file monitor
+/// (`core.fsmonitor`, run whenever Git looks for changed files) and the signature check on every log.
+pub(crate) fn git(cwd: &Path) -> Command {
     let mut command = command("git", cwd);
     command
+        .args(["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"])
         .arg("--literal-pathspecs")
         .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// Git for what Still asks by itself (opening a project, showing a file, refreshing the Git panel),
+/// before the person has done anything: no hooks either, and no connections. Git would otherwise
+/// fetch an object the repository says is missing, through the project's `core.sshCommand`.
+pub(crate) fn background_git(cwd: &Path) -> Command {
+    let mut command = git(cwd);
+    command.args(["-c", "core.hooksPath=/dev/null"]).env("GIT_ALLOW_PROTOCOL", "");
     command
 }
 
@@ -79,7 +92,7 @@ pub struct GitStatus {
 pub async fn git_status(root_path: String) -> Result<GitStatus> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
-        let output = git(&cwd)
+        let output = background_git(&cwd)
             .args(["rev-parse", "--show-prefix"])
             .output()
             .map_err(err)?;
@@ -95,12 +108,12 @@ pub async fn git_status(root_path: String) -> Result<GitStatus> {
         }
         let prefix = String::from_utf8_lossy(&output.stdout);
         let prefix = prefix.trim_end_matches(['\r', '\n']);
-        let branch = text(git(&cwd).args(["symbolic-ref", "--short", "HEAD"]))
-            .or_else(|_| text(git(&cwd).args(["rev-parse", "--short", "HEAD"])))?
+        let branch = text(background_git(&cwd).args(["symbolic-ref", "--short", "HEAD"]))
+            .or_else(|_| text(background_git(&cwd).args(["rev-parse", "--short", "HEAD"])))?
             .trim()
             .to_owned();
         let entries =
-            text(git(&cwd).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?;
+            text(background_git(&cwd).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]))?;
         let mut fields = entries.split_terminator('\0');
         let mut changes = Vec::new();
         while let Some(entry) = fields.next() {
@@ -403,7 +416,7 @@ pub struct Commit {
 pub async fn git_log(root_path: String) -> Result<Vec<Commit>> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
-        let output = git(&cwd).args(["log", "-n", "40", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar"]).output().map_err(err)?;
+        let output = background_git(&cwd).args(["log", "-n", "40", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar"]).output().map_err(err)?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -541,7 +554,7 @@ pub async fn git_graph(root_path: String, limit: Option<u32>) -> Result<Vec<Grap
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         let count = limit.unwrap_or(400).clamp(20, 5000).to_string();
-        let output = git(&cwd).args(["log", "--all", "--date-order", "-n", &count, "--format=%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ar%x1f%D"]).output().map_err(err)?;
+        let output = background_git(&cwd).args(["log", "--all", "--date-order", "-n", &count, "--format=%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ar%x1f%D"]).output().map_err(err)?;
         if !output.status.success() { return Ok(Vec::new()) }
         Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
             let mut parts = line.split('\x1f');
@@ -2009,5 +2022,201 @@ mod signing_tests {
             check(global_git().args(["config", "--global", "user.signingkey", &format!("key::{public}")]).output().unwrap()).unwrap();
             assert_eq!(signing_now().public_key, public);
         });
+    }
+}
+
+/// Opening a project must not run programs named in that project's own Git settings.
+#[cfg(test)]
+mod project_program_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A throwaway repository, and the file its programs write their names to.
+    struct Repo {
+        dir: PathBuf,
+        ran: PathBuf,
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.dir.parent().unwrap());
+        }
+    }
+
+    impl Repo {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("still-git-programs-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let repo = Repo { dir: base.join("project"), ran: base.join("ran") };
+            make(&repo.dir);
+            repo
+        }
+
+        fn root(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+
+        /// A shell command (Git runs these through sh, on Windows too) that records `name`.
+        fn records(&self, name: &str) -> String {
+            format!("echo {name} >> '{}'", self.ran.to_string_lossy().replace('\\', "/"))
+        }
+
+        /// The programs that ran since the last call.
+        fn ran(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_to_string(&self.ran).unwrap_or_default().lines()
+                .map(|line| line.split_whitespace().next().unwrap_or("").to_owned()).collect();
+            names.sort();
+            names.dedup();
+            let _ = std::fs::remove_file(&self.ran);
+            names
+        }
+
+        /// Plain Git must run `program`, or the test would prove nothing.
+        fn control(&self, args: &[&str], program: &str) {
+            let _ = Command::new("git").current_dir(&self.dir).args(args).stdin(std::process::Stdio::null()).output().unwrap();
+            assert!(self.ran().iter().any(|name| name == program), "plain git {args:?} didn't run {program}: is `git` on PATH a wrapper?");
+        }
+    }
+
+    fn set_up(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(cwd)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn make(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        set_up(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        set_up(dir, &["add", "-A"]);
+        set_up(dir, &["commit", "-q", "-m", "first"]);
+    }
+
+    fn wait<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        tauri::async_runtime::block_on(future)
+    }
+
+    fn changed(root: &str) -> Vec<String> {
+        let mut paths: Vec<String> = wait(git_status(root.to_owned())).unwrap().changes.into_iter().map(|change| change.path).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Everything Still asks Git by itself when a project opens, a tab shows or the Git panel refreshes.
+    fn open(root: &str) {
+        let _ = wait(git_status(root.to_owned()));
+        let _ = wait(git_log(root.to_owned()));
+        let _ = wait(git_graph(root.to_owned(), None));
+        let _ = wait(crate::check::git_head_text(root.to_owned(), "a.txt".into()));
+        let _ = wait(crate::history::git_blame(root.to_owned(), "a.txt".into(), None));
+        let _ = wait(crate::history::git_blame(root.to_owned(), "a.txt".into(), Some("one\nmore\n".into())));
+    }
+
+    #[test]
+    fn the_file_monitor_setting_is_ignored() {
+        let repo = Repo::new("fsmonitor");
+        set_up(&repo.dir, &["config", "core.fsmonitor", &repo.records("fsmonitor")]);
+        repo.control(&["status"], "fsmonitor");
+        std::fs::write(repo.dir.join("a.txt"), "changed\n").unwrap();
+        assert_eq!(changed(&repo.root()), ["a.txt"]);
+        open(&repo.root());
+        // What the person does by hand must not start it either.
+        let root = repo.root();
+        let change = |staged| wait(git_diff(root.clone(), "a.txt".into(), None, staged)).unwrap();
+        assert_eq!(change(false).after, "changed\n");
+        wait(git_stage(root.clone(), "a.txt".into(), None, false)).unwrap();
+        assert_eq!(change(true).after, "changed\n");
+        wait(git_stage_all(root.clone(), true)).unwrap();
+        wait(git_discard(root.clone(), "a.txt".into(), false)).unwrap();
+        wait(git_checkout(root.clone(), "other".into(), true)).unwrap();
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    #[test]
+    fn hooks_do_not_run_when_a_project_opens() {
+        let repo = Repo::new("hooks");
+        let hook = repo.dir.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{}\n", repo.records("hook"))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Same text, newer time: status refreshes the index, which is what calls this hook.
+        let touch = |ahead| std::fs::File::options().write(true).open(repo.dir.join("a.txt")).unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(ahead)).unwrap();
+        touch(60);
+        repo.control(&["status"], "hook");
+        touch(120);
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    /// A missing object makes Git fetch it, with whatever connection command the project names.
+    #[test]
+    fn opening_never_connects_to_a_remote() {
+        let repo = Repo::new("lazy-fetch");
+        let tree = set_up(&repo.dir, &["rev-parse", "HEAD^{tree}"]);
+        for (key, value) in [("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"), ("remote.origin.url", "ssh://nowhere.invalid/x")] {
+            set_up(&repo.dir, &["config", key, value]);
+        }
+        set_up(&repo.dir, &["config", "core.sshCommand", &repo.records("ssh")]);
+        let object = repo.dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        #[cfg(windows)]
+        {
+            let mut allowed = std::fs::metadata(&object).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            allowed.set_readonly(false);
+            std::fs::set_permissions(&object, allowed).unwrap();
+        }
+        std::fs::remove_file(&object).unwrap();
+        repo.control(&["status"], "ssh");
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+        // The same through a local path and the program the project names for its other end.
+        set_up(&repo.dir, &["config", "remote.origin.url", &repo.dir.to_string_lossy()]);
+        set_up(&repo.dir, &["config", "remote.origin.uploadpack", &repo.records("uploadpack")]);
+        repo.control(&["status"], "uploadpack");
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    #[test]
+    fn a_text_converter_does_not_run_for_blame() {
+        let repo = Repo::new("textconv");
+        std::fs::write(repo.dir.join(".gitattributes"), "*.txt diff=x\n").unwrap();
+        set_up(&repo.dir, &["config", "diff.x.textconv", &repo.records("textconv")]);
+        repo.control(&["blame", "a.txt"], "textconv");
+        assert_eq!(wait(crate::history::git_blame(repo.root(), "a.txt".into(), None)).unwrap().len(), 1);
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
+    /// gpg.program is started directly, not through sh, so the stand-in is a script file.
+    #[cfg(unix)]
+    #[test]
+    fn commit_signatures_are_not_checked_with_the_projects_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new("signature");
+        let program = repo.ran.with_file_name("gpg.sh");
+        std::fs::write(&program, format!("#!/bin/sh\n{}\n", repo.records("gpg"))).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let commit = set_up(&repo.dir, &["cat-file", "commit", "HEAD"]);
+        let signed = commit.replacen("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n eA==\n -----END PGP SIGNATURE-----\n\n", 1) + "\n";
+        let file = repo.ran.with_file_name("commit");
+        std::fs::write(&file, signed).unwrap();
+        let hash = set_up(&repo.dir, &["hash-object", "-t", "commit", "-w", &file.to_string_lossy()]);
+        set_up(&repo.dir, &["update-ref", "HEAD", &hash]);
+        set_up(&repo.dir, &["config", "log.showSignature", "true"]);
+        set_up(&repo.dir, &["config", "gpg.program", &program.to_string_lossy()]);
+        repo.control(&["log"], "gpg");
+        open(&repo.root());
+        assert_eq!(wait(git_commit_detail(repo.root(), hash)).unwrap().message, "first");
+        assert_eq!(wait(crate::history::git_file_log(repo.root(), "a.txt".into())).unwrap().len(), 1);
+        assert_eq!(repo.ran(), [""; 0]);
     }
 }
