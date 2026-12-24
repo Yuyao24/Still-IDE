@@ -314,10 +314,16 @@ pub fn trust_add(path: String) -> Result<()> {
     change(|records| set(records, None, path, true, false))
 }
 
-/// Stops trusting a folder. Still asks again when it's next opened.
+/// Stops trusting a folder. Still asks again when it's next opened, unless the folder it's in is trusted
+/// with everything inside: then this one is restricted from now on.
 #[tauri::command]
 pub fn trust_remove(path: String, host: Option<String>) -> Result<()> {
-    change(|records| records.retain(|record| record.host != host || record.path != path))
+    change(|records| stop(records, host.as_deref(), path))
+}
+
+fn stop(records: &mut Vec<Record>, host: Option<&str>, path: String) {
+    records.retain(|record| record.host.as_deref() != host || record.path != path);
+    if answer_in(records, host, &path) == Answer::Trusted { set(records, host, path, false, true); }
 }
 
 /// For tests: trusts a folder without a config file. Each test uses folders of its own.
@@ -381,6 +387,15 @@ mod tests {
         set(&mut records, None, "/p".into(), true, false);
         assert_eq!(answer_in(&records, None, "/p/no"), Answer::Trusted);
         assert_eq!(answer_in(&records, None, "/pp/no"), Answer::Restricted);
+    }
+
+    #[test]
+    fn a_folder_no_longer_trusted_is_not_trusted_through_its_parent() {
+        let mut records = vec![record("/p/a", false, false), record("/p", true, false)];
+        stop(&mut records, None, "/p/a".into());
+        assert_eq!([answer_in(&records, None, "/p/a"), answer_in(&records, None, "/p/b")], [Answer::Restricted, Answer::Trusted]);
+        stop(&mut records, None, "/p".into());
+        assert_eq!(answer_in(&records, None, "/p/b"), Answer::New);
     }
 
     #[cfg(unix)]

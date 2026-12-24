@@ -83,7 +83,7 @@ fn settings(cwd: &Path, submodules: bool, trees: &[&str]) -> Result<Vec<String>>
         if !submodule {
             for tree in trees {
                 // Skipped only if there is no such commit. One that's named but not here can't be looked at.
-                if ask(&["rev-parse", "--verify", "--quiet", "--end-of-options", tree]).is_err() { continue }
+                if ask(&["rev-parse", "--verify", "--quiet", tree]).is_err() { continue }
                 links.push(ask(&["ls-tree", "-r", "-z", "--full-tree", tree]).map_err(|_| format!("{} Git hasn't downloaded all of it. Trust it to do this.", trust::RESTRICTED))?);
             }
         }
@@ -136,6 +136,8 @@ fn acting_git(cwd: &Path, connects: bool, trees: &[&str]) -> Result<Command> {
         // For submodules, which can have their own.
         .args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }])
         .args(["-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false"])
+        // Git would bring changes back by itself, or put files elsewhere than the commits checked above say.
+        .args(["-c", "merge.autostash=false", "-c", "rebase.autostash=false", "-c", "merge.directoryRenames=false"])
         .env("GIT_ALLOW_PROTOCOL", "http:https:ssh:git");
     Ok(command)
 }
@@ -145,6 +147,13 @@ fn runs_in_the_project(key: &str, value: &str) -> bool {
     let program = key.starts_with("filter.") && [".clean", ".smudge", ".process"].iter().any(|end| key.ends_with(end))
         || key.starts_with("merge.") && key.ends_with(".driver");
     program && !value.trim().is_empty() && value.split_whitespace().next() != Some("git-lfs")
+}
+
+/// The second half of a pull in a restricted folder.
+fn merge_fetched(cwd: &Path) -> Result<Command> {
+    let mut command = acting_git(cwd, false, &["@{u}"])?;
+    command.args(["merge", "--ff-only", "@{u}"]);
+    Ok(command)
 }
 
 /// The hooks in a folder, without the examples Git puts there.
@@ -564,8 +573,17 @@ pub fn git_action(
                     cmd.args(["push", "--progress", "-u", &remote, "HEAD"]);
                 }
             }
-            "pull" => {
+            "pull" if trust::is_trusted(&cwd) => {
                 cmd.args(["pull", "--ff-only", "--progress"]);
+            }
+            "pull" => {
+                // In two steps, to look at what arrives before it's put in the folder.
+                cmd.args(["fetch", "--progress"]);
+                job.emit("command", "$ git pull\n".into());
+                let (code, _) = job.run(&mut cmd, false)?;
+                if code != 0 { return Ok((code, Vec::new())) }
+                let (code, _) = job.run(&mut merge_fetched(&cwd)?, false)?;
+                return Ok((code, Vec::new()));
             }
             "fetch" => {
                 cmd.args(["fetch", "--all", "--prune", "--progress"]);
@@ -2792,6 +2810,44 @@ mod project_program_tests {
         // Plain Git would have run it.
         std::fs::write(inner.join("a.txt"), "TWO\n").unwrap();
         repo.control(&["checkout", "evil", "--"], "clean");
+    }
+
+    /// Pulling brings one too, and with autostash Git looks inside it straight away.
+    #[test]
+    fn a_submodule_that_comes_with_a_pull_is_looked_into_first() {
+        let repo = Repo::new("pulled");
+        for (key, value) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("pull.rebase", "true"), ("rebase.autostash", "true"), ("remote.origin.url", "https://example.invalid/x"), ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"), ("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main")] {
+            set_up(&repo.dir, &["config", key, value]);
+        }
+        let run = |command: &mut Command| { let out = command.output().unwrap(); assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)); };
+        // An ordinary commit on the server arrives, with an edit of the person's own beside it.
+        let first = set_up(&repo.dir, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.dir.join("new.txt"), "new\n").unwrap();
+        set_up(&repo.dir, &["add", "-A"]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "server"]);
+        set_up(&repo.dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        set_up(&repo.dir, &["reset", "-q", "--hard", &first]);
+        std::fs::write(repo.dir.join("a.txt"), "mine\n").unwrap();
+        run(&mut merge_fetched(&repo.dir).unwrap());
+        assert_eq!(std::fs::read_to_string(repo.dir.join("new.txt")).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(repo.dir.join("a.txt")).unwrap(), "mine\n");
+        // The next one makes a submodule of a repository that was in the folder all along.
+        let inner = repo.dir.join("inner");
+        make(&inner);
+        std::fs::write(repo.dir.join(".git/info/exclude"), "inner\n").unwrap();
+        std::fs::write(inner.join(".gitattributes"), "* filter=x\n").unwrap();
+        set_up(&inner, &["config", "filter.x.clean", &format!("{}; cat", repo.records("clean"))]);
+        std::fs::write(inner.join("a.txt"), "ONE\n").unwrap();
+        let commit = set_up(&inner, &["rev-parse", "HEAD"]);
+        let tree = std::process::Command::new("sh").current_dir(&repo.dir).env("GIT_INDEX_FILE", repo.ran.with_file_name("index"))
+            .args(["-c", &format!("git read-tree HEAD && git update-index --add --cacheinfo 160000,{commit},inner && git write-tree")]).output().unwrap();
+        let tree = String::from_utf8(tree.stdout).unwrap().trim().to_owned();
+        let link = set_up(&repo.dir, &["commit-tree", "-p", "HEAD", "-m", "link", &tree]);
+        set_up(&repo.dir, &["update-ref", "refs/remotes/origin/main", &link]);
+        let refused = merge_fetched(&repo.dir).unwrap_err();
+        assert!(refused.contains("filter.x.clean"), "{refused}");
+        assert_eq!(repo.ran(), [""; 0]);
+        repo.control(&["-c", "merge.autostash=true", "merge", "--ff-only", "@{u}"], "clean");
     }
 
     #[test]

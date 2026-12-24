@@ -39,6 +39,14 @@ pub fn check(output: Output) -> Result<Output> {
     }
 }
 
+/// One of the person's own programs, by name. On Windows a program missing from the PATH given to it is
+/// looked for on Still's own, so when that leads into a restricted project the full path is found here.
+fn own_program(name: &str, cwd: &Path) -> Option<PathBuf> {
+    let everywhere = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).count();
+    if crate::trust::search_path(cwd).len() == everywhere { return Some(PathBuf::from(name)) }
+    crate::tools::installed(cwd, name)
+}
+
 fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
     let mut cmd = command(program, &crate::trust::tool_dir(cwd));
     crate::trust::confine(&mut cmd, cwd);
@@ -110,7 +118,7 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
         ["python3", "python"]
     };
     for name in names {
-        let path = PathBuf::from(name);
+        let Some(path) = own_program(name, cwd) else { continue };
         if let Some(version) =
             probe(&path, &["--version"], cwd).filter(|version| version.starts_with("Python 3."))
         {
@@ -122,7 +130,7 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
 
 fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let suffix = std::env::consts::EXE_SUFFIX;
-    let path = |name: &str| PathBuf::from(format!("{name}{suffix}"));
+    let path = |name: &str| format!("{name}{suffix}");
     let options = std::env::var_os("JAVA_HOME")
         .map(PathBuf::from)
         .filter(|home| crate::trust::is_trusted(cwd) || home.is_absolute() && !crate::trust::within(home, cwd))
@@ -133,7 +141,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
                 home.join("bin").join(path("java")),
             )
         })
-        .chain([(path("javac"), path("java"))]);
+        .chain(own_program("javac", cwd).zip(own_program("java", cwd)));
     for (javac, java) in options {
         if let Some(version) = probe(&javac, &["-version"], cwd) {
             if probe(&java, &["-version"], cwd).is_some() {
@@ -145,7 +153,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
 }
 
 pub fn node(cwd: &Path) -> Option<(PathBuf, String)> {
-    let path = PathBuf::from(format!("node{}", std::env::consts::EXE_SUFFIX));
+    let path = own_program("node", cwd)?;
     probe(&path, &["--version"], cwd).map(|version| (path, format!("Node {}", version.trim_start_matches('v'))))
 }
 
