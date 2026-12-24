@@ -3076,9 +3076,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const drawerSlider = useSlider(drawer + drawerOpen + sidebar)
   const projectEntries = journalEntries.filter(entry => entry.root === workspace.root).slice(-5).reverse()
-  const codeOf = (path: string, text: string) => highlightToHtml(text.split('\n').slice(0, 34).join('\n'), path.split('.').at(-1) ?? '')
+  // What a card shows: the first lines, each cut far past the card's edge (a minified file can be one huge line).
+  const codeOf = (path: string, text: string) => highlightToHtml(text.split('\n', 34).map(line => line.slice(0, 1000)).join('\n'), path.split('.').at(-1) ?? '')
   const excerpt = (text: string, count: number) => <pre>{text.split('\n').slice(0, count).join('\n')}</pre>
-  const cards: OverviewCard[] = [
+  // Built only while the overview is open: it colours every open file, far too slow to do on each keystroke.
+  const cards: OverviewCard[] = !overview ? [] : [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
       key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
