@@ -2622,13 +2622,13 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
         let mut cmd = command(program(), &std::env::temp_dir());
         cmd.args(&ssh_args);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
-        let mut stdout = child.stdout.take().ok_or("no output")?;
-        let stderr = child.stderr.take().ok_or("no output")?;
+        let tree = crate::process_tree::Tree::spawn(crate::process_tree::piped(&mut cmd)).map_err(err)?;
         let marker = "\u{1e}STILL-JUNIT\n";
-        let (code, xml) = thread::scope(|scope| {
-            scope.spawn(|| crate::process::stream(stderr, job, "stderr", false));
-            let reader = scope.spawn(|| {
+        let ended = crate::process_tree::supervise(
+            tree,
+            || job.is_cancelled(),
+            || {},
+            |mut stdout| {
                 let mut buffer = [0u8; 8192];
                 let mut seen = String::new();
                 let mut xml = String::new();
@@ -2648,14 +2648,11 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
                 }
                 if !after && !seen.is_empty() { job.emit("stdout", seen); }
                 xml
-            });
-            let code = loop {
-                if job.is_cancelled() { let _ = child.kill(); let _ = child.wait(); break 130 }
-                if let Ok(Some(status)) = child.try_wait() { break status.code().unwrap_or(1) }
-                thread::sleep(Duration::from_millis(25));
-            };
-            (code, reader.join().unwrap_or_default())
-        });
+            },
+            |stderr| { crate::process::stream(stderr, job, "stderr", false); },
+        );
+        let code = if ended.stopped { 130 } else { ended.code.unwrap_or(1) };
+        let xml = ended.stdout;
         let mut results = Vec::new();
         crate::tests::parse_junit(&xml, &mut results);
         crate::tests::emit_report(&events, report_id, "pytest".into(), results, None);

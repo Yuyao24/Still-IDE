@@ -76,6 +76,19 @@ mod unix {
     }
 
     #[test]
+    fn stop_ends_children_in_their_own_process_group() {
+        let folder = Folder::new("groups");
+        let beats = folder.0.join("beats");
+        // Job control gives each background program a group, as `timeout` does for itself.
+        let mut command = crate::process::command("bash", &folder.0);
+        command.args(["-c", &format!("set -m; ({BEAT}) & wait")]);
+        let (ended, took) = run(&mut command, || beats.exists());
+        assert!(ended.stopped);
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        assert!(quiet(&beats), "the child kept running");
+    }
+
+    #[test]
     fn stop_works_after_the_program_left_a_child_behind() {
         let folder = Folder::new("left-behind");
         let beats = folder.0.join("beats");

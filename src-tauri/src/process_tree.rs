@@ -4,9 +4,10 @@
 //! and they keep its output pipes open, so whoever reads the output waits for them too. A `Tree`
 //! stops the whole family, and `supervise` never waits longer than a moment for output after that.
 //!
-//! macOS and Linux: the program leads its own session, and so its own process group, which is killed
-//! as one. Windows: it runs in a Job Object. A program that deliberately starts its own session
-//! (a daemon) leaves the group on macOS and Linux and keeps running, but nothing waits for it.
+//! macOS and Linux: the program leads its own session. Its process group is killed as one, then
+//! whatever else is in the session (`timeout` and shells with job control make their own groups).
+//! Windows: it runs in a Job Object. A program that deliberately starts its own session (a daemon)
+//! keeps running on macOS and Linux, but nothing waits for it.
 use std::{
     io::{self, Read},
     process::{Child, Command, ExitStatus, Stdio},
@@ -102,6 +103,7 @@ impl Tree {
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
             }
+            kill_session(group);
         }
         #[cfg(windows)]
         match self.job.take() {
@@ -120,6 +122,53 @@ impl Tree {
             job.release();
         }
         self.child.wait()
+    }
+}
+
+/// Kills every process in the session its leader `session` started. The leader must not be reaped
+/// yet, so that its id can't mean another session. Looks again after killing, as a process may have
+/// started another one in the meantime.
+#[cfg(unix)]
+fn kill_session(session: libc::pid_t) {
+    let mut seen = std::collections::HashSet::from([session]);
+    loop {
+        let mut found = false;
+        for pid in process_ids() {
+            // SAFETY: getsid and kill take plain ids; no memory is involved. Ids up to 1 are skipped,
+            // as kill gives them other meanings.
+            unsafe {
+                if pid > 1 && !seen.contains(&pid) && libc::getsid(pid) == session {
+                    libc::kill(pid, libc::SIGKILL);
+                    seen.insert(pid);
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return;
+        }
+    }
+}
+
+/// The ids of all processes on this computer.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_ids() -> Vec<libc::pid_t> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
+}
+
+/// The ids of all processes on this computer.
+#[cfg(target_os = "macos")]
+fn process_ids() -> Vec<libc::pid_t> {
+    // SAFETY: with no buffer it returns how many there are; then `ids` is valid for the size passed.
+    unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
+        // Room for processes started since.
+        let mut ids = vec![0 as libc::pid_t; count + 256];
+        let size = (ids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        let count = libc::proc_listallpids(ids.as_mut_ptr().cast(), size).max(0) as usize;
+        ids.truncate(count);
+        ids
     }
 }
 
