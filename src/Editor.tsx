@@ -1403,18 +1403,23 @@ export function minimapTokens(code: string, path: string, maxLines = 6000): [num
   return runs
 }
 
-/** Highlighted HTML for a code block (used by the Markdown preview). Unknown languages come back escaped and plain. */
-export function highlightToHtml(code: string, languageName: string) {
+/** Highlighted HTML for a code block (used by the Markdown preview). Unknown languages come back escaped and plain.
+ *  `columns` leaves out the rest of longer lines, without changing how anything is coloured. */
+export function highlightToHtml(code: string, languageName: string, columns = Infinity) {
   const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const alias: Record<string, string> = { python: 'py', py: 'py', js: 'js', javascript: 'js', ts: 'ts', typescript: 'ts', tsx: 'tsx', jsx: 'jsx', java: 'java', json: 'json', html: 'html', css: 'css', rust: 'rs', rs: 'rs', go: 'go', c: 'c', cpp: 'cpp', 'c++': 'cpp', sh: 'sh', bash: 'sh', shell: 'sh', zsh: 'sh', yaml: 'yml', yml: 'yml', toml: 'toml', sql: 'sql', xml: 'xml', kotlin: 'kt', ruby: 'rb', powershell: 'ps1', md: 'md', markdown: 'md' }
   const found = mode('x.' + (alias[languageName.toLowerCase()] ?? languageName.toLowerCase()))
-  if (!found) return escape(code)
+  const plain = () => escape(columns === Infinity ? code : code.split('\n').map(line => line.slice(0, columns)).join('\n'))
+  if (!found) return plain()
   const loaded = found.load()
   const parser = loaded instanceof LanguageSupport ? loaded.language.parser : loaded instanceof Language ? loaded.parser : null
-  if (!parser) return escape(code)
-  let html = ''
-  highlightCode(code, parser.parse(code), tokenNames, (text, classes) => {
+  if (!parser) return plain()
+  let html = '', column = 0
+  highlightCode(code, parser.parse(code), tokenNames, (piece, classes) => {
+    const text = piece.slice(0, Math.max(0, columns - column))
+    column += piece.length
+    if (!text) return
     html += classes ? `<span class="tok-${classes.split(' ')[0]}">${escape(text)}</span>` : escape(text)
-  }, () => { html += '\n' })
+  }, () => { html += '\n'; column = 0 })
   return html
 }
