@@ -202,6 +202,42 @@ fn history_is_kept_for_long_paths() {
     for name in &names { assert_eq!(offered(&s, name), [name.as_str()]) }
 }
 
+#[test]
+fn history_saves_at_the_same_moment_are_all_kept() {
+    let s = Scratch::new("hist-race");
+    let base = s.data().join("history");
+    // The first saves of a file also make its folder and record.
+    for round in 0..20 {
+        let name = format!("f{round}.txt");
+        s.file(&name, "x");
+        std::thread::scope(|scope| {
+            for text in ["a", "b", "c", "d"] {
+                let (s, base, name) = (&s, &base, &name);
+                scope.spawn(move || assert!(history::save_in(base, &s.root(), name, text, false).unwrap()));
+            }
+        });
+        let mut texts = offered(&s, &name);
+        texts.sort();
+        assert_eq!(texts, ["a", "b", "c", "d"], "{name}");
+    }
+}
+
+#[test]
+fn one_file_opened_in_different_case_has_one_history() {
+    let s = Scratch::new("hist-case");
+    let base = s.data().join("history");
+    let now = now_ms();
+    s.file("docs/README.md", "x");
+    // Windows and macOS disks ignore case; elsewhere a link leads to the same file the same way.
+    #[cfg(unix)]
+    if !s.project().join("docs/readme.md").exists() { link(Path::new("README.md"), &s.project().join("docs/readme.md")) }
+    assert!(s.project().join("docs/readme.md").exists());
+    shared_history(&s, "docs~README.md", &[(now - 1000, "older")], Some((now - 2000, &["docs/readme.md", "docs/README.md"])));
+    assert!(history::save_in(&base, &s.root(), "docs/readme.md", "one", false).unwrap());
+    assert!(history::save_in(&base, &s.root(), "docs/README.md", "two", false).unwrap());
+    for name in ["docs/README.md", "docs/readme.md"] { assert_eq!(offered(&s, name), ["two", "one", "older"], "{name}") }
+}
+
 /// A folder as Still kept it before every path had its own: copies by time, and which paths were
 /// recorded (from `since` on; None for versions of Still that recorded nothing).
 fn shared_history(s: &Scratch, folder: &str, copies: &[(u64, &str)], recorded: Option<(u64, &[&str])>) -> PathBuf {
