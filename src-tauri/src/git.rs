@@ -1864,6 +1864,19 @@ mod signing_tests {
         command
     }
 
+    /// Held by each test that needs PowerShell to start within a limit. Its first start on a fresh
+    /// machine, or several at once, can take longer than those limits, so it is started once
+    /// beforehand and the tests take turns.
+    #[cfg(windows)]
+    fn powershell_ready() -> std::sync::MutexGuard<'static, bool> {
+        static READY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut ready = READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*ready {
+            *ready = powershell("exit 0").stdin(std::process::Stdio::null()).status().unwrap().success();
+        }
+        ready
+    }
+
     #[cfg(windows)]
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("still-credential-{name}-{}", std::process::id()));
@@ -1875,6 +1888,7 @@ mod signing_tests {
     #[cfg(windows)]
     #[test]
     fn windows_the_password_is_read_and_missing_or_failed_mean_signed_out() {
+        let _turn = powershell_ready();
         let token = marker();
         let limit = std::time::Duration::from_secs(20);
         let mut found = powershell("[void][Console]::In.ReadToEnd(); [Console]::Out.Write('protocol=https' + [char]10 + 'host=github.com' + [char]10 + 'password=' + $env:STILL_TEST_TOKEN + [char]10)");
@@ -1891,6 +1905,7 @@ mod signing_tests {
     #[cfg(windows)]
     #[test]
     fn windows_a_hanging_command_is_killed_at_the_limit() {
+        let _turn = powershell_ready();
         let dir = temp_dir("hang");
         let pid_file = dir.join("pid");
         let mut command = powershell("Set-Content -LiteralPath $env:STILL_TEST_PIDFILE -Value $PID; Start-Sleep -Seconds 60");
@@ -1912,6 +1927,7 @@ mod signing_tests {
     #[test]
     fn windows_a_process_that_outlives_git_and_holds_the_pipe_is_killed_with_the_job() {
         use std::os::windows::process::CommandExt;
+        let _turn = powershell_ready();
         let dir = temp_dir("outlive");
         let pid_file = dir.join("pid");
         let mut command = Command::new("cmd.exe");

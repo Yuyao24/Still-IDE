@@ -156,13 +156,14 @@ mod unix {
 mod windows {
     use super::*;
 
-    /// PowerShell that writes a beat every 0.1 s for up to 60 s.
-    const BEAT: &str = "for ($i = 0; $i -lt 600; $i++) { [IO.File]::AppendAllText((Join-Path $PWD 'beats'), '.'); Start-Sleep -Milliseconds 100 }";
+    /// A batch file that writes a beat every second for up to 60 s (ping is the wait). Not PowerShell:
+    /// several starting at once can take 20 s on a busy machine.
+    const BEAT: &str = "@for /l %%i in (1,1,60) do @(echo .>>beats& ping -n 2 127.0.0.1 >nul)\r\n";
 
-    /// cmd that starts a PowerShell child sharing its output; `/b` doesn't wait for it.
+    /// cmd that starts another cmd sharing its output; `/b` doesn't wait for it.
     fn cmd(folder: &Folder, wait: bool) -> Command {
-        std::fs::write(folder.0.join("beat.ps1"), BEAT).unwrap();
-        let child = "powershell -NoProfile -ExecutionPolicy Bypass -File beat.ps1";
+        std::fs::write(folder.0.join("beat.cmd"), BEAT).unwrap();
+        let child = "cmd /c beat.cmd";
         std::fs::write(folder.0.join("run.cmd"), if wait { format!("@{child}\r\n") } else { format!("@start /b {child}\r\n@exit /b 0\r\n") }).unwrap();
         let mut command = crate::process::command("cmd", &folder.0);
         command.args(["/c", "run.cmd"]);

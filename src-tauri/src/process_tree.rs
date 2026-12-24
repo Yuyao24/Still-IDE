@@ -127,11 +127,12 @@ impl Tree {
 
 /// Kills every process in the session its leader `session` started. The leader must not be reaped
 /// yet, so that its id can't mean another session. Looks again after killing, as a process may have
-/// started another one in the meantime.
+/// started another one in the meantime, but gives up on one that keeps doing so.
 #[cfg(unix)]
 fn kill_session(session: libc::pid_t) {
     let mut seen = std::collections::HashSet::from([session]);
-    loop {
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
         let mut found = false;
         for pid in process_ids() {
             // SAFETY: getsid and kill take plain ids; no memory is involved. Ids up to 1 are skipped,
