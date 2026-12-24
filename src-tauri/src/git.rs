@@ -216,7 +216,7 @@ pub async fn git_status(root_path: String) -> Result<GitStatus> {
         let status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
         let entries = text(background_git_reading_files(&cwd, true)?.args(status))
             // Matching renames reads old files, which a partial clone may not have here.
-            .or_else(|_| text(background_git_reading_files(&cwd, true)?.args(status).arg("--no-renames")))?;
+            .or_else(|_| text(background_git_reading_files(&cwd, true)?.args(["-c", "status.renames=false"]).args(status)))?;
         let mut fields = entries.split_terminator('\0');
         let mut changes = Vec::new();
         while let Some(entry) = fields.next() {
@@ -2262,6 +2262,45 @@ mod project_program_tests {
         assert_eq!(repo.ran(), [""; 0]);
     }
 
+    fn object(dir: &Path, hash: &str) -> PathBuf {
+        dir.join(".git/objects").join(&hash[..2]).join(&hash[2..])
+    }
+
+    /// Removes an object from a repository, and returns what its file held.
+    fn lose(dir: &Path, hash: &str) -> Vec<u8> {
+        let file = object(dir, hash);
+        let held = std::fs::read(&file).unwrap();
+        #[cfg(windows)]
+        {
+            let mut allowed = std::fs::metadata(&file).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            allowed.set_readonly(false);
+            std::fs::set_permissions(&file, allowed).unwrap();
+        }
+        std::fs::remove_file(&file).unwrap();
+        held
+    }
+
+    /// Matching renames needs the old file, which a partial clone may only have on the server.
+    #[test]
+    fn a_renamed_file_missing_its_old_text_still_shows() {
+        let repo = Repo::new("rename");
+        let lines: String = (0..50).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(repo.dir.join("b.txt"), &lines).unwrap();
+        std::fs::write(repo.dir.join(".gitattributes"), "a.txt filter=one\n").unwrap();
+        set_up(&repo.dir, &["add", "-A"]);
+        set_up(&repo.dir, &["commit", "-q", "-m", "lines"]);
+        let old = set_up(&repo.dir, &["rev-parse", "HEAD:b.txt"]);
+        set_up(&repo.dir, &["mv", "b.txt", "c.txt"]);
+        std::fs::write(repo.dir.join("c.txt"), lines + "more\n").unwrap();
+        set_up(&repo.dir, &["add", "c.txt"]);
+        set_up(&repo.dir, &["config", "filter.one.clean", &format!("{}; cat", repo.records("clean"))]);
+        std::fs::write(repo.dir.join("a.txt"), "ONE\n").unwrap();
+        lose(&repo.dir, &old);
+        assert_eq!(changed(&repo.root()), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(repo.ran(), [""; 0]);
+    }
+
     /// A missing object makes Git fetch it, with whatever connection command the project names.
     #[test]
     fn opening_never_connects_to_a_remote() {
@@ -2271,18 +2310,17 @@ mod project_program_tests {
             set_up(&repo.dir, &["config", key, value]);
         }
         set_up(&repo.dir, &["config", "core.sshCommand", &repo.records("ssh")]);
-        let object = repo.dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
-        #[cfg(windows)]
-        {
-            let mut allowed = std::fs::metadata(&object).unwrap().permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            allowed.set_readonly(false);
-            std::fs::set_permissions(&object, allowed).unwrap();
-        }
-        std::fs::remove_file(&object).unwrap();
+        let head = set_up(&repo.dir, &["rev-parse", "HEAD"]);
+        lose(&repo.dir, &tree);
         repo.control(&["status"], "ssh");
         open(&repo.root());
         assert_eq!(repo.ran(), [""; 0]);
+        // The log and the graph need the commit itself.
+        let kept = lose(&repo.dir, &head);
+        repo.control(&["log"], "ssh");
+        open(&repo.root());
+        assert_eq!(repo.ran(), [""; 0]);
+        std::fs::write(object(&repo.dir, &head), kept).unwrap();
         // An empty protocol name, which makes Git look for the command `remote-`.
         set_up(&repo.dir, &["config", "remote.origin.url", "::x"]);
         let config = repo.dir.join(".git/config");
