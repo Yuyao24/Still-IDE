@@ -152,6 +152,13 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked sensitive -- --nocapture
 
+      # Stopping programs works differently on macOS than on Linux (how processes are listed and
+      # waited for), so these run there as well.
+      - name: Stop and time limit tests (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: cargo test --locked -- process_tree command_tests
+
       # macOS: a temporary, unlocked keychain for the real-store run-variable tests, so they run
       # instead of skipping. The previous keychain list and default are saved first and restored by
       # the clean-up step below (it always runs). Its password is a fixed test word, not a secret.

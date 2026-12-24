@@ -21,6 +21,7 @@ mod config;
 mod git;
 mod packages;
 mod process;
+mod process_tree;
 mod profile;
 mod projects;
 mod quarantine;
@@ -275,7 +276,7 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 let _ = app.state::<terminal::TerminalState>().stop(None);
-                let _ = app.state::<process::Jobs>().stop(None);
+                let _ = app.state::<process::Jobs>().stop_for_quit();
                 app.state::<lsp::Servers>().stop_all();
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
