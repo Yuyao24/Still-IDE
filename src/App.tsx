@@ -3,10 +3,11 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { CircleAlert, X } from 'lucide-react'
-import { type SshHost, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh } from './bridge'
+import { type SshHost, type TrustCheck, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh, trust } from './bridge'
 import Home, { type OpenOptions } from './Home'
 import Ide from './Ide'
 import type { SettingsSection } from './SettingsView'
+import { TrustQuestion } from './Trust'
 import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
@@ -19,7 +20,7 @@ const SettingsView = lazy(() => import('./SettingsView'))
 // The first-run introduction (and its replay from Home while Still is in preview).
 const Intro = lazy(() => import('./Intro'))
 
-type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions }
+type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions; trusted: boolean }
 
 const darkQuery = () => matchMedia('(prefers-color-scheme: dark)')
 
@@ -33,6 +34,7 @@ export default function App() {
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const [toast, setToast] = useState('')
+  const [question, setQuestion] = useState<{ workspace: Workspace; options?: OpenOptions; check: TrustCheck } | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
   const [pending, setPending] = useState<Update | null>(null)
   const [installing, setInstalling] = useState<number | null>(null)
@@ -62,6 +64,33 @@ export default function App() {
     return () => setPasswordPrompt(null)
   }, [])
   const theme = useMemo(() => activeTheme(settings, systemDark), [settings, systemDark])
+
+  // Every folder opens through here, however it was picked: a new one asks first, and nothing in it runs
+  // before the answer. (Rust holds to that by itself; a folder without an answer counts as restricted.)
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const opening = useRef(0)
+  const afterIntro = useRef<(() => void) | null>(null)
+  const enter = useCallback(async (workspace: Workspace, options?: OpenOptions) => {
+    const turn = ++opening.current
+    const check = await trust.check(workspace)
+    if (turn !== opening.current) return
+    // A single file opens without a question, and restricted: it's the file that was asked for, not its folder.
+    if (check.state === 'new' && !workspace.file) setQuestion({ workspace, options, check })
+    else { setQuestion(null); setView({ kind: 'workspace', workspace, options, trusted: check.state === 'trusted' }) }
+  }, [])
+  // The open project's folder was trusted, or stopped being (from Settings, or the project itself).
+  useEffect(() => {
+    const look = () => {
+      const { current } = viewRef
+      if (current.kind !== 'workspace') return
+      const { workspace } = current
+      const now = (trusted: boolean) => setView(view => view.kind === 'workspace' && view.workspace === workspace ? { ...view, trusted } : view)
+      void trust.check(workspace).then(check => now(check.state === 'trusted'), () => now(false))
+    }
+    addEventListener('still-trust', look)
+    return () => removeEventListener('still-trust', look)
+  }, [])
 
   useLayoutEffect(() => { applySettings(settings, systemDark) }, [settings, systemDark])
   // The window opens hidden; show it after the first frame in the theme's colours, and keep the
@@ -99,8 +128,13 @@ export default function App() {
   useEffect(() => {
     void loadSettings().then(async loaded => {
       setSettings(loaded); saveSettings(loaded)
+      const start = () => { void openFirst(loaded.openLastProject) }
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
-      if (!loaded.introSeen) setIntro('first')
+      // Nothing opens behind it: what Still was started with comes after.
+      if (loaded.introSeen) start()
+      else { afterIntro.current = start; setIntro('first') }
+    })
+    async function openFirst(openLastProject: boolean) {
       // Started with a folder or file (still ., Open with Still): open that.
       const target = await launcher.target()
       if (target) {
@@ -108,18 +142,18 @@ export default function App() {
           // Windows paths use backslashes; either kind of slash separates the folder from the file.
           // A folder opens as a project; a file opens on its own.
           const workspace = target.directory ? await home.open(target.path) : await home.openFile(target.path)
-          setView({ kind: 'workspace', workspace, options: workspace.file ? { file: workspace.file } : undefined })
+          await enter(workspace, workspace.file ? { file: workspace.file } : undefined)
           return
         } catch { /* fall through to the usual start */ }
       }
       // Optionally pick up where you left off: the most recently opened local project.
-      if (!loaded.openLastProject || !isTauri()) return
+      if (!openLastProject || !isTauri()) return
       try {
         const state = await home.state()
         const last = state.projects.filter(project => !project.missing && project.lastOpened).sort((a, b) => (b.lastOpened ?? 0) - (a.lastOpened ?? 0))[0]
-        if (last) { const workspace = await home.open(last.path); setView(view => view.kind === 'home' ? { kind: 'workspace', workspace } : view) }
+        if (last) { const workspace = await home.open(last.path); if (viewRef.current.kind === 'home') await enter(workspace) }
       } catch { /* stay on Home */ }
-    })
+    }
   }, [])
   useEffect(() => {
     const query = darkQuery()
@@ -238,18 +272,20 @@ export default function App() {
   const openRemote = useCallback(async (host: SshHost, path: string) => {
     nameHost(host.id, host.name)
     const root = await ssh.resolve(host.id, path)
-    setView({ kind: 'workspace', workspace: { root, name: root.split('/').filter(Boolean).at(-1) ?? root, remote: host.id, hostName: host.name } })
-  }, [])
+    await enter({ root, name: root.split('/').filter(Boolean).at(-1) ?? root, remote: host.id, hostName: host.name })
+  }, [enter])
+
+  const open = (workspace: Workspace, options?: OpenOptions) => { void enter(workspace, options).catch(notify) }
 
   const context = useMemo(() => ({ settings, theme, update }), [settings, theme, update])
   const openSettings = (section?: SettingsSection) => setSettingsSection(section ?? settingsSection ?? 'appearance')
 
   return <SettingsContext.Provider value={context}>
     {view.kind === 'home'
-      ? <Home onOpen={(workspace, options) => setView({ kind: 'workspace', workspace, options })} onOpenRemote={openRemote}
+      ? <Home onOpen={open} onOpenRemote={openRemote}
           onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} onIntro={() => setIntro('preview')} />
       : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
-          onHome={() => setView({ kind: 'home' })} onSwitch={workspace => setView({ kind: 'workspace', workspace })}
+          onHome={() => setView({ kind: 'home' })} onSwitch={open} trusted={view.trusted}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
     {indexState && indexState.status !== 'ok' && <div className="update-bar run-env-index" role="alertdialog">
       <span>{indexMessage(indexState.status)}</span>
@@ -271,8 +307,17 @@ export default function App() {
       <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
     </div>)}
     {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
-    {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => { setIntro(null); if (!settings.introSeen) update({ introSeen: true }) }} /></Suspense>}
+    {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => {
+      setIntro(null); if (!settings.introSeen) update({ introSeen: true })
+      const next = afterIntro.current; afterIntro.current = null; next?.()
+    }} /></Suspense>}
     {settingsSection && <Suspense fallback={null}><SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} /></Suspense>}
+    {question && <TrustQuestion key={(question.workspace.remote ?? '') + '|' + question.workspace.root} workspace={question.workspace} check={question.check} onClose={() => setQuestion(null)}
+      onAnswer={answer => {
+        const { workspace, options } = question
+        setQuestion(null)
+        void trust.answer(workspace, answer.trusted, answer.parent).then(() => setView({ kind: 'workspace', workspace, options, trusted: answer.trusted })).catch(notify)
+      }} />}
     {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
       onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}
     {asking && <PasswordDialog host={asking.host} retry={asking.retry} onAnswer={value => { asking.answer(value); setAsking(null) }} />}

@@ -32,6 +32,7 @@ async function start(page: Page, settings: object = {}, files: Record<string, st
       home_state: () => ({ projectsRoot: '/', suggestedRoot: '/', projects: [] }),
       launch_target: () => ({ path: '/test', directory: true }),
       open_project: () => project,
+      trust_check: () => ({ state: 'trusted', parent: null, found: [] }),
       list_directory: entries, list_files: entries,
       read_file: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return window.disk[path] },
       read_file_checked: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },

@@ -40,7 +40,9 @@ pub fn check(output: Output) -> Result<Output> {
 }
 
 fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let mut child = command(program, cwd)
+    let mut cmd = command(program, &crate::trust::tool_dir(cwd));
+    crate::trust::confine(&mut cmd, cwd);
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,10 +86,15 @@ fn venv_python(path: &Path) -> PathBuf {
     }
 }
 
+/// The project's Python: its virtual environment when the folder is trusted, or else the one on PATH
+/// (start that with `trust::tool_dir` and `trust::confine` in a folder that may be restricted).
 pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
     let mut envs = vec![cwd.join(".venv"), cwd.join("venv")];
     if let Some(path) = std::env::var_os("VIRTUAL_ENV") {
         envs.push(PathBuf::from(path));
+    }
+    if !crate::trust::is_trusted(cwd) {
+        envs.retain(|env| env.is_absolute() && !crate::trust::within(env, cwd));
     }
     for env in envs {
         let path = venv_python(&env);
@@ -118,6 +125,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let path = |name: &str| PathBuf::from(format!("{name}{suffix}"));
     let options = std::env::var_os("JAVA_HOME")
         .map(PathBuf::from)
+        .filter(|home| crate::trust::is_trusted(cwd) || home.is_absolute() && !crate::trust::within(home, cwd))
         .into_iter()
         .map(|home| {
             (
@@ -678,6 +686,7 @@ pub fn run_file(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let file = resolve(&cwd, &path)?;
     if !file.is_file() {
         return Err("Select a source file to run.".into());

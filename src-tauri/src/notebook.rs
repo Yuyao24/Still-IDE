@@ -94,6 +94,7 @@ impl Kernels {
 #[tauri::command]
 pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String, path: String, id: String) -> Result<String> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     relative(&path)?;
     let file = resolve(&cwd, &path)?;
     let folder = file.parent().unwrap_or(&cwd).to_path_buf();

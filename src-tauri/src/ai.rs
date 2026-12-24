@@ -106,6 +106,7 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
         if !root.is_dir() {
             return Err("The project folder is missing.".to_string());
         }
+        crate::trust::require(root)?;
         let mut cmd = if cfg!(windows) {
             let mut cmd = command("powershell", root);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command_line]);

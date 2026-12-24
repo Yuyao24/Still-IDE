@@ -209,6 +209,25 @@ export const home = {
   uninstall: (confirm: string) => invoke<void>('uninstall_start', { confirm }),
 }
 
+// ---- Trusted folders ------------------------------------------------------------
+/** `new`: not asked yet, which Rust treats as restricted. */
+export interface TrustCheck { state: 'trusted' | 'restricted' | 'new'; parent: string | null; found: { name: string; when: string; what: string }[] }
+export interface TrustedFolder { path: string; host: string | null; since: number; inside: boolean }
+/** Tells the open project that its folder may have become trusted, or stopped being. */
+const trustChanged = () => { dispatchEvent(new Event('still-trust')) }
+export const trust = {
+  check: (workspace: Workspace): Promise<TrustCheck> => desktop
+    ? invoke('trust_check', { rootPath: workspace.root, host: workspace.remote ?? null })
+    : Promise.resolve({ state: 'trusted', parent: null, found: [] }),
+  answer: async (workspace: Workspace, trusted: boolean, parent = false) => {
+    await invoke<void>('trust_answer', { rootPath: workspace.root, host: workspace.remote ?? null, trusted, parent, project: !workspace.file })
+    trustChanged()
+  },
+  list: () => invoke<TrustedFolder[]>('trust_list'),
+  add: async (path: string) => { await invoke<void>('trust_add', { path }); trustChanged() },
+  remove: async (folder: TrustedFolder) => { await invoke<void>('trust_remove', { path: folder.path, host: folder.host }); trustChanged() },
+}
+
 // ---- Passwords for remote files ------------------------------------------------
 // When a server needs a password, the app shows one prompt (registered by App),
 // sends the answer to the backend's in-memory store and retries the call.
@@ -218,6 +237,7 @@ const pending = new Map<string, Promise<boolean>>()
 const hostNames = new Map<string, string>()
 export function setPasswordPrompt(value: PasswordPrompt | null) { prompt = value }
 export function nameHost(id: string, name: string) { hostNames.set(id, name) }
+export const hostName = (id: string) => hostNames.get(id) ?? id
 
 async function askFor(id: string, retry: boolean): Promise<boolean> {
   const running = pending.get(id)
@@ -478,7 +498,7 @@ export function fileTemplate(path: string): string {
 
 export interface BlameLine { line: number; hash: string; author: string; time: number; summary: string }
 export interface FileCommit { hash: string; subject: string; author: string; time: number; path: string }
-export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string }
+export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string; /** Not compiled: the folder isn’t trusted. */ restricted?: boolean }
 export const tex = {
   compile: (rootPath: string, path: string) => invoke<TexResult>('tex_compile', { rootPath, path }),
 }

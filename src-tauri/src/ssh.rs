@@ -1958,6 +1958,7 @@ pub fn ssh_run(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
     let target = crate::run_env::FileRef {
@@ -2022,6 +2023,7 @@ pub fn ssh_run(
 #[tauri::command]
 pub async fn ssh_command(app: AppHandle, store: State<'_, Store>, id: String, root: String, command_line: String) -> Result<String> {
     let host = find_host(&store, &id)?;
+    crate::trust::require_remote(&id, &root)?;
     blocking(move || {
         let script = format!("cd -- {} && {{ {}\n}} 2>&1; echo \"[exit $?]\"", quote(&root), command_line);
         let out = exec(&app, &host, &script, None, 300)?;
@@ -2118,6 +2120,7 @@ pub fn ssh_debug_start(
     let debugger = crate::run_env::launch::debugger_for(&path)
         .ok_or("Debugging on a server works with Python and Java files.")?;
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
     let target = crate::run_env::FileRef {
@@ -2574,6 +2577,7 @@ pub async fn ssh_listening_ports(app: AppHandle, store: State<'_, Store>, id: St
 #[tauri::command]
 pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::lsp::Servers>, id: String, root: String, language: String) -> Result<crate::lsp::Started> {
     let host = find_host(&store, &id)?;
+    crate::trust::require_remote(&id, &root)?;
     let key = format!("{language}:{}:{root}", host.id);
     if let Some(started) = crate::lsp::running(&servers, &key) { return Ok(started) }
     let choices = match language.as_str() {
@@ -2604,6 +2608,7 @@ pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::
 #[tauri::command]
 pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id: String, host_id: String, root: String, target: Option<String>) -> Result<()> {
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let target = target.filter(|value| !value.trim().is_empty());
     if target.as_deref().is_some_and(|value| value.starts_with('-')) { return Err("Unknown test.".into()) }
     let report = format!("/tmp/still-junit-{}.xml", std::process::id());

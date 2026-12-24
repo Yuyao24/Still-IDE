@@ -260,7 +260,7 @@ pub fn set_projects_root(app: AppHandle, store: State<Store>, path: String) -> R
     Ok(root)
 }
 
-fn record_open(store: &Store, path: &str) -> Result<()> {
+pub(crate) fn record_open(store: &Store, path: &str) -> Result<()> {
     store.update(|config| {
         // Merge records that turn out to be the same folder (left by older versions), keeping the
         // newest time and any pin, under the path as it's written now.
@@ -275,7 +275,8 @@ fn record_open(store: &Store, path: &str) -> Result<()> {
 #[tauri::command]
 pub fn open_project(store: State<Store>, path: String) -> Result<WorkspaceInfo> {
     let info = crate::workspace::workspace_info(path)?;
-    record_open(&store, &info.root)?;
+    // A new folder goes on Home's list once the person has chosen how to open it (trust_answer).
+    if crate::trust::answered(Path::new(&info.root)) { record_open(&store, &info.root)?; }
     Ok(info)
 }
 
@@ -319,6 +320,8 @@ pub fn delete_project(store: State<Store>, path: String) -> Result<()> {
         return Err("Still only deletes projects listed on Home.".into());
     }
     trash::delete(&canonical).map_err(|error| format!("Couldn't move the project to the trash: {error}"))?;
+    // Whatever is put here next is a new folder.
+    crate::trust::forget(&store, &canonical.to_string_lossy())?;
     store.update(|config| {
         config.projects.retain(|record| !same_path(&record.path, &path));
         Ok(())
@@ -444,6 +447,7 @@ pub fn create_project(
         }
     }
     let info = crate::workspace::workspace_info(folder.to_string_lossy().into_owned())?;
+    crate::trust::trust_created(&store, &folder)?;
     record_open(&store, &info.root)?;
     Ok(info)
 }
@@ -479,6 +483,8 @@ pub fn clone_project(
         return Err(format!("A folder named “{name}” already exists there."));
     }
     let target_text = target.to_string_lossy().into_owned();
+    // A folder of this name may have been trusted before.
+    crate::trust::forget(&store, &Path::new(&canonical(&parent)).join(&name).to_string_lossy())?;
     let result = target_text.clone();
     jobs.start(app, id, false, move |job| {
         job.emit("command", format!("$ git clone {url} {name}\n"));

@@ -6,7 +6,7 @@
 use crate::{
     process::{command, parse_args, Jobs},
     tests::{emit_report, jacoco_reports, java_sources, parse_coverage, parse_jacoco, parse_junit, TestResult, GRADLE_JACOCO, JACOCO},
-    tools::find,
+    tools::{find, installed},
     workspace::{relative, root, Result},
 };
 use serde::Serialize;
@@ -92,7 +92,7 @@ fn folder_name(cwd: &Path) -> String {
 /// The label that marks this project's container (Still's own, or one the Dev Containers CLI made).
 fn label(cwd: &Path) -> String { format!("still.root={}", hash(&crate::projects::plain(&cwd.to_string_lossy()))) }
 
-fn docker() -> Option<PathBuf> { find(&std::env::temp_dir(), "docker") }
+fn docker(cwd: &Path) -> Option<PathBuf> { installed(cwd, "docker") }
 
 fn workspace_folder(config: &Config, cwd: &Path) -> String {
     config.value["workspaceFolder"].as_str().map(String::from).unwrap_or_else(|| format!("/workspaces/{}", folder_name(cwd)))
@@ -118,7 +118,7 @@ fn info(cwd: &Path) -> ContainerInfo {
     let workspace = workspace_folder(&config, cwd);
     let image = config.value["image"].as_str().map(String::from);
     let mut result = ContainerInfo { config: relative, name, state: "none".into(), workspace, image, ..Default::default() };
-    let Some(docker) = docker() else { result.note = Some("Docker isn't installed. Install Docker Desktop (or Docker Engine) to use the dev container.".into()); return result };
+    let Some(docker) = docker(cwd) else { result.note = Some("Docker isn't installed. Install Docker Desktop (or Docker Engine) to use the dev container.".into()); return result };
     if !engine_answers(&docker) { result.note = Some("Docker is installed but its engine isn't running. Start Docker Desktop, then try again.".into()); return result }
     result.docker = true;
     if let Some((id, running)) = find_container(&docker, cwd) { result.id = Some(id); result.state = if running { "running".into() } else { "stopped".into() } }
@@ -175,8 +175,9 @@ fn exec_base(docker: &Path, cwd: &Path, id: &str, workspace: &str, user: Option<
 #[tauri::command]
 pub fn container_up(app: AppHandle, jobs: State<Jobs>, id: String, root_path: String, rebuild: Option<bool>) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let config = load(&cwd).ok_or("This project has no dev container (.devcontainer/devcontainer.json).")?;
-    let docker = docker().ok_or("Docker isn't installed. Install Docker Desktop (or Docker Engine) to use the dev container.")?;
+    let docker = docker(&cwd).ok_or("Docker isn't installed. Install Docker Desktop (or Docker Engine) to use the dev container.")?;
     let events = app.clone();
     let rebuild = rebuild.unwrap_or(false);
     jobs.start(app, id, false, move |job| {
@@ -275,7 +276,7 @@ pub fn container_up(app: AppHandle, jobs: State<Jobs>, id: String, root_path: St
 pub async fn container_stop(app: AppHandle, root_path: String, remove: Option<bool>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
-        let docker = docker().ok_or("Docker isn't installed.")?;
+        let docker = docker(&cwd).ok_or("Docker isn't installed.")?;
         if let Some((id, _)) = find_container(&docker, &cwd) {
             let args: Vec<&str> = if remove.unwrap_or(false) { vec!["rm", "-f", &id] } else { vec!["stop", "-t", "3", &id] };
             let out = command(&docker, &cwd).args(args).output().map_err(err)?;
@@ -342,7 +343,7 @@ pub fn daemon_identity(
     use crate::run_env::Block;
     let fail = || Block::new("container-unknown");
     let config = load(cwd).ok_or_else(fail)?;
-    let docker = docker().ok_or_else(fail)?;
+    let docker = docker(cwd).ok_or_else(fail)?;
     let mut user = command(&docker, cwd);
     user.args(["info", "--format", "{{.ID}}"]);
     let user_engine = docker_text(user)
@@ -405,7 +406,7 @@ pub fn daemon_identity(
 /// The running container for a project, or why there isn't one.
 fn running(cwd: &Path) -> Result<(PathBuf, String, String, Option<String>)> {
     let config = load(cwd).ok_or("This project has no dev container.")?;
-    let docker = docker().ok_or("Docker isn't installed.")?;
+    let docker = docker(cwd).ok_or("Docker isn't installed.")?;
     let (id, running) = find_container(&docker, cwd).ok_or("The dev container isn't made yet. Start it first (Dev container → Start).")?;
     if !running { return Err("The dev container is stopped. Start it first (Dev container → Start).".into()) }
     let user = config.value["remoteUser"].as_str().map(String::from);
@@ -428,6 +429,7 @@ pub fn container_run(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let rel = relative(&path)?.to_string_lossy().replace('\\', "/");
     let args = parse_args(args)?;
     let target = crate::run_env::FileRef {
@@ -493,6 +495,7 @@ pub fn container_run(
 #[tauri::command]
 pub fn container_tests(app: AppHandle, jobs: State<Jobs>, root_path: String, id: String, target: Option<String>, language: String, coverage: Option<bool>) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let (docker, container, workspace, user) = running(&cwd)?;
     let want = coverage.unwrap_or(false);
     let target = target.filter(|value| !value.trim().is_empty());
@@ -572,6 +575,7 @@ pub fn container_tests(app: AppHandle, jobs: State<Jobs>, root_path: String, id:
 
 /// The program and arguments for a terminal inside the project's container.
 pub fn terminal_command(cwd: &Path) -> Result<(PathBuf, Vec<String>)> {
+    crate::trust::require(cwd)?;
     let (docker, id, workspace, user) = running(cwd)?;
     let mut args = vec!["exec".to_owned(), "-it".to_owned(), "-w".to_owned(), workspace, "-e".to_owned(), "TERM=xterm-256color".to_owned()];
     if let Some(user) = user { args.push("-u".into()); args.push(user); }
