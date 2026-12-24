@@ -1,5 +1,5 @@
 // An error screen instead of a blank window. A failure in one panel stays in that panel.
-import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from 'react'
+import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { clipboard, desktop, home } from './bridge'
 import { crash, describe, reloadInto } from './crash'
@@ -31,10 +31,12 @@ function CopyDetails({ text, onError }: { text: string; onError?: (error: unknow
 function Screen({ title, children }: { title: string; children: (failed: (error: unknown) => void) => ReactNode }) {
   const [problem, setProblem] = useState('')
   const failed = (error: unknown) => setProblem(error instanceof Error ? error.message : String(error))
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { heading.current?.focus() }, [])
   return <div className="app home-app">
     <TitleBar onError={failed} left={<span className="brand"><StillMark /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></span>} />
     <main className="error-screen"><div className="error-inner" role="alert">
-      <h1>{title}</h1>
+      <h1 ref={heading} tabIndex={-1}>{title}</h1>
       {children(failed)}
       {problem && <p className="error-problem">{problem}</p>}
     </div></main>
@@ -54,7 +56,9 @@ function WindowError({ error, stack }: { error: unknown; stack: string }) {
   const [lost, setLost] = useState<string[] | null>([])
   useEffect(() => { void keeping.then(setLost) }, [keeping])
   const leave = (toProject: boolean) => {
-    void keeping.then(() => crash.stopJob?.()).catch(() => {}).then(() => reloadInto(toProject ? crash.workspace : null))
+    // The settings file may have been edited from here. None of this may keep the window from reloading.
+    const ready = keeping.then(() => Promise.allSettled([crash.stopJob?.(), desktop ? invoke('settings_reload') : null]))
+    void Promise.race([ready, new Promise(resolve => setTimeout(resolve, 4000))]).then(() => reloadInto(toProject ? crash.workspace : null))
   }
   const summary = describe(error, stack) + (version ? '\n' + version : '')
   const trace = error instanceof Error && error.stack ? '\n\n' + error.stack : ''
@@ -75,12 +79,12 @@ function WindowError({ error, stack }: { error: unknown; stack: string }) {
 }
 
 /** A stored setting Still can't work with: it changes only when the person says so. */
-export function SettingError({ bad }: { bad: BadSetting[] }) {
+export function SettingError({ bad, reset }: { bad: BadSetting[]; reset: string[] }) {
   const version = useVersion()
   const message = bad.map(item => item.message).join(' ')
   const repair = (which: 'bad' | 'all', failed: (error: unknown) => void) => { void repairSettings(which).then(() => location.reload()).catch(failed) }
   return <Screen title="A setting stopped Still from opening">{failed => <>
-    <p>{message} Nothing else in your settings changes.</p>
+    <p>{message} {reset.length ? 'Still can’t use the value of ' + reset.join(', ') + ' either, so ' + (reset.length === 1 ? 'it goes back to its default' : 'they go back to their defaults') + ' too.' : 'Nothing else in your settings changes.'}</p>
     <div className="error-actions">
       <button type="button" className="text-btn primary" onClick={() => repair('bad', failed)}>{bad.length === 1 ? bad[0].fix : 'Use the defaults'} and reload</button>
       <CopyDetails text={message + (version ? '\n' + version : '')} onError={failed} />

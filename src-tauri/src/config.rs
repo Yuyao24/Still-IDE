@@ -70,43 +70,51 @@ struct Trouble {
 /// How many damaged files are kept.
 const DAMAGED_KEEP: usize = 5;
 
-/// A configuration read from the file's bytes. `None` when it isn't JSON at all; otherwise everything
-/// usable in it, and whether something had to be left out.
-fn parse(bytes: &[u8]) -> Option<(Config, bool)> {
+/// A configuration read from the file's bytes. `None` when it isn't one at all; otherwise everything
+/// usable in it, and whether something had to be left out. A whole section of the wrong kind comes from
+/// `copy`, the second copy.
+fn parse(bytes: &[u8], copy: impl FnOnce() -> Option<Config>) -> Option<(Config, bool)> {
+    use serde_json::Value;
     // Notepad may add a byte order mark.
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if let Ok(config) = serde_json::from_slice::<Config>(bytes) {
-        if config.settings.is_null() || config.settings.is_object() {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let fields = value.as_object()?;
+    let settings = fields.get("settings").unwrap_or(&Value::Null);
+    if settings.is_null() || settings.is_object() {
+        if let Ok(config) = Config::deserialize(&value) {
             return Some((config, false));
         }
     }
-    let mut value = match serde_json::from_slice(bytes).ok()? {
-        serde_json::Value::Object(value) => value,
-        _ => return None,
-    };
-    let list = |value: Option<serde_json::Value>| match value {
-        Some(serde_json::Value::Array(items)) => items,
-        _ => Vec::new(),
-    };
-    let config = Config {
-        projects_root: value
-            .get("projectsRoot")
-            .and_then(|root| root.as_str().map(str::to_owned)),
-        projects: list(value.remove("projects"))
+    let missing = |name: &str, right: fn(&Value) -> bool| fields.get(name).is_some_and(|value| !right(value));
+    let (no_root, no_projects, no_hosts, no_settings) = (
+        missing("projectsRoot", |value| value.is_string() || value.is_null()),
+        missing("projects", Value::is_array),
+        missing("sshHosts", Value::is_array),
+        missing("settings", |value| value.is_object() || value.is_null()),
+    );
+    let list = |name: &str| fields.get(name).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut config = Config {
+        projects_root: fields.get("projectsRoot").and_then(Value::as_str).map(str::to_owned),
+        projects: list("projects")
             .into_iter()
             .filter_map(usable::<ProjectRecord>)
             .filter(|project| !project.path.is_empty())
             .collect(),
-        ssh_hosts: list(value.remove("sshHosts"))
+        ssh_hosts: list("sshHosts")
             .into_iter()
             .filter_map(usable::<SshHost>)
             .filter(|host| !host.id.is_empty() && !host.host.is_empty())
             .collect(),
-        settings: value
-            .remove("settings")
-            .filter(|settings| settings.is_object())
-            .unwrap_or_default(),
+        settings: if no_settings { Value::Null } else { settings.clone() },
     };
+    if no_root || no_projects || no_hosts || no_settings {
+        if let Some(copy) = copy() {
+            if no_root { config.projects_root = copy.projects_root; }
+            if no_projects { config.projects = copy.projects; }
+            if no_hosts { config.ssh_hosts = copy.ssh_hosts; }
+            if no_settings { config.settings = copy.settings; }
+        }
+    }
     Some((config, true))
 }
 
@@ -144,7 +152,8 @@ fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = file.with_extension("json.tmp");
+    // Another Still may be writing at the same moment.
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
     let mut out = fs::File::create(&temporary)?;
     out.write_all(bytes)?;
     out.sync_all()?;
@@ -219,20 +228,28 @@ impl Store {
         let bytes = match read_file(&self.file) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
-                *data = Config::default();
+                // Gone, but it was there: not a new installation.
+                *data = match self.read_copy() {
+                    Some(config) => {
+                        let _ = self.write(&config);
+                        trouble.notice = Some("Still’s settings file was missing. Your projects, servers and settings are back from Still’s second copy.".into());
+                        config
+                    }
+                    None => Config::default(),
+                };
                 return;
             }
             Err(error) => {
                 // Not damaged as far as anyone knows: left alone.
                 trouble.blocked = true;
                 trouble.notice = Some(format!("Still can’t read its settings file ({error}), so changes to settings and projects aren’t kept for now. The file is {}.", self.file.display()));
-                if let Some((config, _)) = self.read_copy() {
+                if let Some(config) = self.read_copy() {
                     *data = config;
                 }
                 return;
             }
         };
-        let parsed = parse(&bytes);
+        let parsed = parse(&bytes, || self.read_copy());
         if let Some((config, false)) = parsed {
             *data = config;
             if fs::read(self.copy()).ok().as_deref() != Some(&bytes) {
@@ -241,10 +258,10 @@ impl Store {
             return;
         }
         let (config, what) = match parsed {
-            Some((config, _)) => (config, "Some values in it couldn’t be used and were left out; everything else is as it was."),
+            Some((config, _)) => (config, "The values in it that couldn’t be used were replaced or left out."),
             None => match self.read_copy() {
-                Some((config, _)) => (config, "Your projects, servers and settings are back from Still’s second copy."),
-                None => (Config::default(), "There was no second copy to go back to, so Still starts without your recent projects, servers and settings."),
+                Some(config) => (config, "Your projects, servers and settings are back from Still’s second copy."),
+                None => (Config::default(), "There was no second copy to go back to, so Still starts without your recent projects and servers. Check your settings too."),
             },
         };
         *data = config;
@@ -261,8 +278,8 @@ impl Store {
         });
     }
 
-    fn read_copy(&self) -> Option<(Config, bool)> {
-        parse(&fs::read(self.copy()).ok()?)
+    fn read_copy(&self) -> Option<Config> {
+        parse(&fs::read(self.copy()).ok()?, || None).map(|(config, _)| config)
     }
 
     /// Keeps the damaged bytes beside the settings file under a new name.

@@ -3,32 +3,34 @@ import { test, expect, type Page } from '@playwright/test'
 // What Still shows instead of a blank window. Rust is played by a small stand-in that survives a reload
 // (it lives in sessionStorage); what the real commands do is tested in src-tauri.
 
-type Stand = { settings: Record<string, unknown>; calls: { command: string; args: Record<string, unknown> }[]; broken: string[]; backup: string; opened: string[]; notice: string | null }
+type Stand = { settings: Record<string, unknown>; calls: { command: string; args: Record<string, unknown> }[]; broken: string[]; backup: string; file: string; disk?: object; opened: string[]; notice: string | null }
 declare global { interface Window { stand: Stand; keep: () => void } }
 
 async function start(page: Page, settings: object, more: Partial<Stand> = {}) {
   await page.addInitScript(([settings, more]) => {
     const saved = sessionStorage.getItem('stand')
-    const stand: Stand = saved ? JSON.parse(saved) : { settings: { settingsVersion: 4, introSeen: true, ...settings }, calls: [], broken: [], backup: '[]', opened: [], notice: null, ...more }
+    const stand: Stand = saved ? JSON.parse(saved) : { settings: { settingsVersion: 4, introSeen: true, ...settings }, calls: [], broken: [], backup: '[]', file: 'a.py', opened: [], notice: null, ...more }
     window.stand = stand
     window.keep = () => sessionStorage.setItem('stand', JSON.stringify(stand))
     window.keep()
     type Args = Record<string, unknown>
+    const text = () => stand.file.endsWith('.ipynb') ? '{"cells":[{"cell_type":"code","source":5,"outputs":[null]}]}' : 'alpha = 1\n'
     const commands: Record<string, (args: Args) => unknown> = {
       settings_get: () => stand.settings,
       settings_set: ({ settings }) => { stand.settings = settings as Args },
+      settings_reload: () => { if (stand.disk) stand.settings = { ...stand.settings, ...stand.disk } },
       settings_notice: () => { const { notice } = stand; stand.notice = null; return notice },
       home_state: () => ({ projectsRoot: '/', suggestedRoot: '/', projects: [] }),
       launch_target: () => stand.opened.length ? null : { path: '/test', directory: true },
       open_project: ({ path }) => { stand.opened.push(path as string); return { name: 'Test', root: path } },
       app_paths: () => ({ version: '9.9.9', platform: 'windows', directories: [], config: '', home: '' }),
-      list_directory: () => [{ path: 'a.py', name: 'a.py', directory: false }], list_files: () => [{ path: 'a.py', name: 'a.py', directory: false }],
-      read_file: () => 'alpha = 1\n', read_file_checked: () => ({ contents: 'alpha = 1\n', sensitive: false }),
+      list_directory: () => [{ path: stand.file, name: stand.file, directory: false }], list_files: () => [{ path: stand.file, name: stand.file, directory: false }],
+      read_file: () => text(), read_file_checked: () => ({ contents: text(), sensitive: false }),
       git_status: () => stand.broken.includes('git') ? { branch: null, changes: null } : { branch: null, changes: [] },
       package_state: () => stand.broken.includes('packages') ? { manifests: 5, installed: 5, environment: null, warning: null } : { manifests: [], installed: [], environment: null, warning: null },
       detect_runtimes: () => ({ python: null, pythonVenv: false, java: null, shell: 'Shell' }),
       git_log: () => [], history_list: () => [], ssh_forward_list: () => [], detect_shells: () => [],
-      backup_read: () => stand.backup, backup_write: ({ entries }) => { stand.backup = entries as string; return { dropped: [], unverified: [] } },
+      backup_read: () => stand.broken.includes('backups') ? new Promise(() => {}) : stand.backup, backup_write: ({ entries }) => { stand.backup = entries as string; return { dropped: [], unverified: [] } },
     }
     let calls = 0
     Object.assign(window, {
@@ -40,7 +42,7 @@ async function start(page: Page, settings: object, more: Partial<Stand> = {}) {
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     })
-    localStorage.setItem('still.session./test', JSON.stringify({ files: ['a.py'], selected: 'a.py', lines: {} }))
+    localStorage.setItem('still.session./test', JSON.stringify({ files: [stand.file], selected: stand.file, lines: {} }))
   }, [settings, more] as const)
   await page.goto('/')
 }
@@ -92,6 +94,45 @@ test('a window that fails keeps the newest edits and comes back to the project',
   await page.getByRole('button', { name: 'Reload Still' }).click()
   await expect(editor(page)).toContainText('beta = 2')
   expect((await stand(page)).opened).toEqual(['/test', '/test'])
+})
+
+test('edits made before the kept ones are back are named, not promised', async ({ page }) => {
+  await start(page, {}, { broken: ['backups'] })
+  await expect(editor(page)).toContainText('alpha = 1')
+  await editor(page).click()
+  await page.keyboard.type('beta')
+  await page.evaluate(() => { window.stand.broken.push('git') })
+  await page.keyboard.press('Control+Shift+G')
+  await expect(page.locator('.error-inner')).toContainText('except in a.py')
+  expect((await stand(page)).backup).toBe('[]')
+})
+
+test('a settings file edited from the error screen is read again, not written over', async ({ page }) => {
+  await start(page, { userName: 'Ada' })
+  await expect(editor(page)).toContainText('alpha = 1')
+  await page.evaluate(() => { window.stand.broken.push('git') })
+  await page.keyboard.press('Control+Shift+G')
+  await page.getByRole('button', { name: 'Open the settings file' }).click()
+  await page.evaluate(() => { window.stand.broken = []; window.stand.disk = { userName: 'Edited' }; window.keep() })
+  await page.getByRole('button', { name: 'Reload Still' }).click()
+  await expect(editor(page)).toContainText('alpha = 1')
+  await page.waitForTimeout(400)
+  expect((await stand(page)).settings.userName).toBe('Edited')
+})
+
+test('a notebook that can’t be shown fails alone', async ({ page }) => {
+  await start(page, {}, { file: 'a.ipynb' })
+  await expect(page.getByRole('heading', { name: 'The Notebook panel stopped working' })).toBeVisible()
+  await expect(page.locator('.tab')).toHaveCount(1)
+})
+
+test('other settings that go back to their defaults are named', async ({ page }) => {
+  await start(page, { tabSize: -4, editorFontSize: 100, autoSave: 'afterDelay' })
+  await expect(page.locator('.error-inner')).toContainText('editorFontSize, autoSave')
+  await start(page, {})
+  await page.evaluate(() => { window.stand.settings.tabSize = 2; window.keep() })
+  await page.reload()
+  await expect(page.locator('.config-notice')).toContainText('editorFontSize, autoSave')
 })
 
 test('Home can be opened instead', async ({ page }) => {

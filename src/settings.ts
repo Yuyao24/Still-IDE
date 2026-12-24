@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { type Theme, applySyntax, applyTheme, findTheme, presets , resolve as resolveTheme } from './themes'
 import { desktop } from './bridge'
 import { type Snippet, setCustomSnippets } from './completion'
-import { type BadSetting, badSettings, clean } from './settingsCheck'
+import { type BadSetting, badSettings, clean, resetSettings } from './settingsCheck'
 import { type SpellVariant, setSpellVariant, setSpellWords } from './spell'
 
 export interface Settings {
@@ -298,10 +298,11 @@ async function storedSettings(): Promise<unknown> {
   try { return JSON.parse(localStorage.getItem(cacheKey) ?? 'null') } catch { return null }
 }
 
-/** `bad`: values Still can't open a project with. Nothing may be saved until the person has decided. */
-export async function loadSettings(): Promise<{ settings: Settings; bad: BadSetting[] }> {
+/** `bad`: values Still can't open a project with. Nothing may be saved until the person has decided.
+ *  `reset`: the names of other settings whose values couldn't be used. */
+export async function loadSettings(): Promise<{ settings: Settings; bad: BadSetting[]; reset: string[] }> {
   const stored = await storedSettings()
-  return stored ? { settings: merge(stored), bad: badSettings(stored, defaults) } : { settings: cachedSettings(), bad: [] }
+  return stored ? { settings: merge(stored), bad: badSettings(stored, defaults), reset: resetSettings(stored, defaults) } : { settings: cachedSettings(), bad: [], reset: [] }
 }
 
 /** Puts the default in place of the unusable settings, or of all of them, and saves. Reads the settings

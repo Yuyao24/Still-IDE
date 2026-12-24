@@ -36,7 +36,7 @@ export default function App() {
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const [toast, setToast] = useState('')
-  const [badSettings, setBadSettings] = useState<BadSetting[]>([])
+  const [badSettings, setBadSettings] = useState<{ bad: BadSetting[]; reset: string[] } | null>(null)
   const [configNotice, setConfigNotice] = useState<string | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
   const [pending, setPending] = useState<Update | null>(null)
@@ -102,12 +102,14 @@ export default function App() {
     return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
-    void loadSettings().then(async ({ settings: loaded, bad }) => {
+    void loadSettings().then(async ({ settings: loaded, bad, reset }) => {
       setSettings(loaded)
       // A value Still can't work with: ask first, and save or open nothing until then.
-      if (bad.length) { setBadSettings(bad); return }
+      if (bad.length) { setBadSettings({ bad, reset }); return }
       saveSettings(loaded)
-      if (isTauri()) void invoke<string | null>('settings_notice').then(setConfigNotice, () => {})
+      const resetNotice = reset.length ? 'Still couldn’t use the stored value of ' + reset.join(', ') + ', so ' + (reset.length === 1 ? 'it’s back to its default.' : 'they’re back to their defaults.') : null
+      if (isTauri()) void invoke<string | null>('settings_notice').catch(() => null).then(notice => setConfigNotice([notice, resetNotice].filter(Boolean).join(' ') || null))
+      else setConfigNotice(resetNotice)
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
       if (!loaded.introSeen) setIntro('first')
       // Reloaded from the error screen: back to the same project, or to Home.
@@ -265,7 +267,7 @@ export default function App() {
   const context = useMemo(() => ({ settings, theme, update }), [settings, theme, update])
   const openSettings = (section?: SettingsSection) => setSettingsSection(section ?? settingsSection ?? 'appearance')
 
-  if (badSettings.length) return <SettingError bad={badSettings} />
+  if (badSettings) return <SettingError {...badSettings} />
   return <SettingsContext.Provider value={context}>
     {view.kind === 'home'
       ? <Home onOpen={(workspace, options) => setView({ kind: 'workspace', workspace, options })} onOpenRemote={openRemote}

@@ -75,3 +75,9 @@ export function badSettings(stored: unknown, defaults: Settings): BadSetting[] {
   const value = typeof stored.tabSize === 'number' ? String(stored.tabSize).replace('-', '\u2212') : JSON.stringify(stored.tabSize)
   return [{ key: 'tabSize', message: 'Tab size is set to ' + (value.length > 40 ? value.slice(0, 40) + '…' : value) + '. It has to be Auto, 2, 4 or 8.', fix: 'Use Auto' }]
 }
+
+/** The other stored settings whose values can't be used: they go back to their defaults, and Still says so. */
+export function resetSettings(stored: unknown, defaults: Settings): string[] {
+  if (!isRecord(stored)) return []
+  return (Object.keys(defaults) as (keyof Settings)[]).filter(key => key !== 'tabSize' && stored[key] !== undefined && !usable(key, stored[key], defaults))
+}

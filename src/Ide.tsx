@@ -702,8 +702,9 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   // ones are back: that would replace them.)
   const keepEdits = useRef<() => Promise<string[]>>(null)
   keepEdits.current = async () => {
-    if (!desktop || workspace.sample || !backupsReady.current) return []
+    if (!desktop || workspace.sample) return []
     try { flushPendingFor(null) } catch { /* a pane that failed: what it had handed over is kept */ }
+    if (!backupsReady.current) return tabsRef.current.filter(dirty).map(tab => fileName(tab.path))
     return (await writeBackup(backupEntries())).dropped.map(item => fileName(item.path))
   }
   useEffect(() => {
@@ -3031,8 +3032,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return <Preview text={tab.contents} kind={kind} onLink={openLink} />
   }
   function paneContent(tab: Tab, pane: string) {
-    if (tab.binary === 'pdf') return <PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} />
-    if (tab.binary === 'image') return <ImageView data={binaries[tab.path] ?? null} path={tab.path} />
+    if (tab.binary === 'pdf') return <PanelBoundary key={tab.id} name="PDF"><PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} /></PanelBoundary>
+    if (tab.binary === 'image') return <PanelBoundary key={tab.id} name="Image"><ImageView data={binaries[tab.path] ?? null} path={tab.path} /></PanelBoundary>
     const props = paneProps(tab, pane)
     const kind = tab.diff ? null : docKind(tab.path)
     const view = kind ? tab.view ?? defaultDocView(kind) : 'edit'
@@ -3042,13 +3043,13 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       <div className="conflict-raw-editor"><Editor {...props} /></div>
     </div>
     if (!kind || view === 'edit') return <Editor {...props} />
-    if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
+    if (kind === 'notebook') return <PanelBoundary key={tab.id + pane} name="Notebook"><Notebook text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
-      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveNotebook(tab.id, keep) }} />
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveNotebook(tab.id, keep) }} /></PanelBoundary>
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
-      <div className="doc-pane doc-pane-preview">{previewFor(kind, tab, pane, view === 'split')}</div>
+      <div className="doc-pane doc-pane-preview"><PanelBoundary key={tab.id} name="Preview">{previewFor(kind, tab, pane, view === 'split')}</PanelBoundary></div>
       {view === 'split' && <div className="doc-divider" style={{ left: `calc(${share * 100}% - 4px)` }} role="separator" aria-orientation="vertical" aria-label="Drag to share the space between the source and the preview"
         title="Drag to resize · double-click to split evenly" onDoubleClick={() => setDocSplits(previous => ({ ...previous, [tab.path]: 0.5 }))}
         onPointerDown={event => {

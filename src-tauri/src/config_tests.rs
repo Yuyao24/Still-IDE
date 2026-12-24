@@ -121,7 +121,7 @@ fn a_wrong_value_costs_only_itself() {
             assert_eq!(config.settings["tabSize"], 2);
         })
         .unwrap();
-    assert!(notice(&store).unwrap().contains("left out"));
+    assert!(notice(&store).unwrap().contains("replaced or left out"));
     assert_eq!(folder.damaged(), [text.into_bytes()]);
 }
 
@@ -170,4 +170,44 @@ fn only_the_newest_damaged_files_are_kept() {
     let kept = folder.damaged();
     assert_eq!(kept.len(), DAMAGED_KEEP);
     assert_eq!(kept.last().unwrap(), b"broken 7");
+}
+
+/// Valid JSON, but a whole section is of the wrong kind: that section comes from the second copy.
+#[test]
+fn a_section_of_the_wrong_kind_comes_from_the_second_copy() {
+    for (from, to) in [
+        ("\"projects\": [{ \"path\": \"/a\", \"lastOpened\": 5, \"pinned\": true }, { \"path\": \"/b\" }]", "\"projects\": null"),
+        ("[{ \"id\": \"h1\", \"name\": \"Box\", \"host\": \"box\", \"port\": 2222, \"source\": \"saved\" }]", "{}"),
+        ("{ \"theme\": \"still-dark\", \"tabSize\": 2 }", "[]"),
+    ] {
+        let folder = Folder::new("section");
+        folder.write(GOOD);
+        folder.open();
+        assert!(GOOD.contains(from));
+        folder.write(GOOD.replace(from, to));
+        let store = folder.open();
+        assert!(notice(&store).is_some());
+        for store in [store, folder.open()] {
+            assert_eq!(paths(&store), ["/a", "/b"]);
+            assert_eq!(store.read(|config| (config.ssh_hosts.len(), config.settings["tabSize"].clone())).unwrap(), (1, 2.into()));
+        }
+    }
+}
+
+#[test]
+fn a_file_that_is_no_configuration_or_is_gone_comes_back_from_the_second_copy() {
+    for text in [Some("[]"), Some("null"), Some("7"), None] {
+        let folder = Folder::new("other");
+        folder.write(GOOD);
+        folder.open();
+        match text {
+            Some(text) => folder.write(text),
+            None => fs::remove_file(folder.file()).unwrap(),
+        }
+        let store = folder.open();
+        assert!(notice(&store).unwrap().contains("second copy"));
+        assert_eq!(paths(&store), ["/a", "/b"]);
+        assert_eq!(folder.damaged().len(), text.is_some() as usize);
+        assert_eq!(paths(&folder.open()), ["/a", "/b"]);
+    }
 }
