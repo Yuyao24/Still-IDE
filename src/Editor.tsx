@@ -932,6 +932,8 @@ export interface EditorHandle {
   file: string | null
   /** Makes a change that came from outside (the assistant) as one undo step of its own. */
   applyOutside: (change: OutsideChange) => void
+  /** Takes the tab's new text at once, without an undo step. */
+  follow: (text: string) => void
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
@@ -1023,6 +1025,7 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
     text: () => editor.state.doc.toString(),
     file: editor.state.readOnly ? null : path,
     applyOutside: change => editor.dispatch(outsideTransactions(editor.state, change)),
+    follow: next => editor.dispatch(syncTo(editor.state, next)),
     replaceAll: next => {
       const current = editor.state.doc.toString()
       if (current === next || editor.state.readOnly) return

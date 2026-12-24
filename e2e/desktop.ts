@@ -6,8 +6,9 @@ import { expect, type Page } from '@playwright/test'
 
 declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
 
-export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string) {
+export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string, restored?: string) {
   const selected = Object.keys(files).at(-1)!
+  // `restored`: a file that isn't there any more, whose text the backup brings back.
   await page.addInitScript(([settings, files, selected]) => {
     localStorage.setItem('still.settings', JSON.stringify({ settingsVersion: 4, introSeen: true, autoSave: 'off', openOnStart: 'last', aiProvider: 'openai', aiAutoApprove: true, ...settings }))
     // Every file is open, as they were last time.
@@ -34,6 +35,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     }
     let calls = 0
     const answered = new Set<string>()
+    const asked = new Map<string, string>()
     window.calls = {}
     type Args = Record<string, string>
     let approved: Args | null = null
@@ -50,6 +52,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       rename_path: ({ from, to }) => { window.disk[to] = window.disk[from]; delete window.disk[from] },
       // Switching to another branch: only a.py is different there, by not being there at all.
       git_checkout: ({ branch }) => { window.branch = branch; delete window.disk['a.py'] },
+      git_checkout_pr: () => { window.branch = 'pr-7'; delete window.disk['a.py']; return 'pr-7' },
       git_branches: () => ({ current: window.branch, local: ['main', 'other'], remote: [] }),
       agent_write: write,
       create_file: ({ path }) => { if (path in window.disk) throw new Error('File exists'); window.disk[path] = '' },
@@ -64,17 +67,20 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       },
       agent_commit: () => { write(approved!); return { contents: null } },
       format_code: ({ path, source }) => path.endsWith('.md') ? { text: '# formatted as Markdown', tool: 'fake', hint: null } : ({ text: source.replace(/ +=/g, ' ='), tool: 'fake', hint: null }),
+      git_remote_url: () => 'https://github.com/someone/test.git',
       git_status: () => ({ branch: window.branch, changes: [] }),
       detect_runtimes: () => ({ python: null, pythonVenv: false, java: null, shell: 'Shell' }),
       git_log: () => [], ssh_forward_list: () => [], detect_shells: () => [],
       package_state: () => ({ manifests: [], installed: [], environment: null, warning: null }),
-      backup_read: () => window.backup, backup_write: () => ({}),
+      backup_read: () => window.backup, backup_write: ({ entries }) => { window.backup = entries; return { dropped: [], unverified: [] } },
       // The provider: one edit of a.py, then a closing word.
       ai_key_status: () => true,
-      ai_fetch_start: () => ({ status: 200, statusText: 'OK', headers: [['content-type', 'text/event-stream']] }),
+      ai_fetch_start: ({ id, url }) => { asked.set(id, url); return { status: 200, statusText: 'OK', headers: [['content-type', 'text/event-stream']] } },
       ai_fetch_read: ({ id }) => {
         if (answered.has(id)) return new ArrayBuffer(0)
         answered.add(id)
+        const url = asked.get(id)!
+        if (url.startsWith('https://api.github.com/')) return new TextEncoder().encode(JSON.stringify(url.includes('/pulls?') ? [{ number: 7, title: 'A pull request', body: '', html_url: '', user: { login: 'someone' }, head: { ref: 'pr' }, base: { ref: 'main' }, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }] : [])).buffer
         const delta = answered.size === 1 ? { tool_calls: [{ index: 0, id: 'c1', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'a.py', old_text: 'alpha = 1', new_text: 'alpha = 2' }) } }] } : { content: 'Done.' }
         return new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n').buffer
       },
@@ -97,7 +103,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     })
   }, [settings, files, selected] as const)
   await page.goto('/')
-  await expect(page.locator('.tab')).toHaveCount(Object.keys(files).length)
+  await expect(page.locator('.tab')).toHaveCount(Object.keys(files).length + (restored ? 1 : 0))
   await expect(tab(page, selected)).toHaveClass(/is-active/)
   await expectText(page, shown ?? files[selected])
 }

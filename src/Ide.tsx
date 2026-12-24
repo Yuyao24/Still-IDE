@@ -651,7 +651,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     let conflicts = 0
     for (const tab of tabsRef.current) {
       if (tab.path !== path || tab.diff || tab.binary) continue
-      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok, undefined, undefined, modified)
+      // The unedited text of a deleted file is only in its tab. If the file comes back with other text,
+      // that copy goes to local history first, or waits as a choice where history can't keep it.
+      const onlyCopy = onlyGone(tab) && tab.contents !== '' && disk !== tab.contents
+      if (onlyCopy && historyKeeps(tab)) void history.save(workspace.root, path, tab.contents, false).catch(() => {})
+      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok || (onlyCopy && !historyKeeps(tab)), undefined, undefined, modified)
       if (outcome === 'conflict') conflicts++
       if (outcome === 'replaced') followDisk(tab, disk, { saved: disk, gone: undefined, everSensitive: sensitive })
       else if (next !== tab) commitTabs(previous => previous.map(item => item === tab ? nextTab(next, { everSensitive: sensitive }) : item))
@@ -664,6 +668,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   /** An unedited tab takes the disk's text. That isn't an undo step: undoing it would put back text
    *  that auto save then writes over the other program's. */
   function followDisk(tab: Tab, disk: string, changes: Partial<Tab>) {
+    // The editors at once, so a key pressed right now lands in the new text.
+    if (!isNotebookPath(tab.path)) for (const handle of Object.values(handles.current)) if (handle?.file === tab.path) handle.follow(disk)
     commitTabs(previous => previous.map(item => item.id === tab.id ? nextTab(item, { ...changes, contents: disk, ...(keepsPlace(tab, disk) ? {} : { memory: {} }) }) : item))
   }
   /** The person chose the disk's text: it replaces the tab's, and can be undone. */
@@ -748,8 +754,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       if (file && !theirs && textHash(normalize(entry.contents)) === entry.base) continue
       const outside = Boolean(file) && textHash(normalize(disk)) !== entry.base
       if (outside) changed++
+      // A deleted file can't be checked again, so it keeps the verdict in the backup: called sensitive, its
+      // text would be left out of the next backup.
       // Released versions don't write the flag: Rust's check of the file decides (a failed check counts).
-      restored.push(draftOver({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || checked.sensitive), ...(gone ? { gone } : {}) }, entry.contents, outside, theirs))
+      restored.push(draftOver({ ...fileTab(entry.path, disk, undefined, entry.everSensitive === true || (gone ? entry.everSensitive !== false : checked.sensitive)), ...(gone ? { gone } : {}) }, entry.contents, outside, theirs))
     }
     if (generation.current !== id) return
     backupsReady.current = true
@@ -3826,7 +3834,10 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       </div>
     </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
-      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckedOut={() => { void refreshGit(); void refreshFiles() }} />
+      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkout => ownChange(async () => {
+        await checkout()
+        await refreshGit(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
+      })} />
     </FullView>}
     {fullView === 'files' && <FullView title="Files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
