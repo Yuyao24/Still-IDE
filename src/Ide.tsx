@@ -16,7 +16,7 @@ import {
   type SshHost, type SshOverview, type Workspace,
   tex, type TexResult,
 } from './bridge'
-import Editor, { defaultIndent, highlightToHtml, language, refactorHook, type CodeCapture, type Cursor, type EditorHandle, type EditorMemory, type EditorOptions, type LiveIssue } from './Editor'
+import Editor, { defaultIndent, highlightToHtml, language, refactorHook, type CodeCapture, type Cursor, type EditorHandle, type EditorMemory, type EditorOptions, type LiveIssue, rememberOutside } from './Editor'
 import CodeShot from './CodeShot'
 import { Preview, docKind, type DocKind } from './Preview'
 import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
@@ -58,6 +58,7 @@ import type { TerminalSession } from './Terminal'
 const Terminal = lazy(() => import('./Terminal'))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
+import { rebaseEdit } from './agentEdits'
 import { applyEdit, applyExternal, ConflictError, discardedBy, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markSaved as markSavedIf, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
@@ -579,7 +580,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     }
     commitTabs(previous => previous.map(tab => {
       const replacement = replacements.get(tab.id)
-      return replacement && !isNotebookPath(tab.path) && tab.memory === replacement.original.memory && !dirty(tab) && tab.saved === replacement.original.saved
+      // Text read during a save may be that save's own; the save updates its tab itself.
+      return replacement && !saving.current.has(tab.id) && !isNotebookPath(tab.path) && tab.memory === replacement.original.memory && !dirty(tab) && tab.saved === replacement.original.saved
         ? nextTab(tab, { contents: replacement.contents, saved: replacement.contents, memory: {}, everSensitive: replacement.sensitive }) : tab
     }))
   }
@@ -1142,10 +1144,13 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         const text = editor.current?.text()
         if (text !== undefined) replaceText(text)
       }
+      // While the formatter ran, the assistant may have changed the file (or be saving it now).
+      if (saving.current.has(key)) return store(tab)
+      current = tabsRef.current.find(item => item.id === key)
     }
-    if (current && (settings.trimOnSave || settings.finalNewline) && current.id === latest.current.selected) {
-      const tidied = editor.current?.tidy({ trim: settings.trimOnSave, finalNewline: settings.finalNewline })
-      if (tidied !== undefined && tidied !== null && tidied !== current.contents) replaceText(tidied)
+    if (current && (settings.trimOnSave || settings.finalNewline) && current.id === latest.current.selected && editor.current?.file === current.path) {
+      const tidied = editor.current.tidy({ trim: settings.trimOnSave, finalNewline: settings.finalNewline })
+      if (tidied !== null && tidied !== current.contents) replaceText(tidied)
     }
     if (current && hasConflict(current)) throw new ConflictError(current.path)
     if (!current || !dirty(current)) return
@@ -1430,17 +1435,24 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   /** Formats the active file with the project's formatter (ruff/black, google-java-format, prettier…). */
   async function formatDocument(quiet = false) {
     const handle = editor.current
+    // Read now rather than from the last render: a save of several files can reach this after a tab switch.
+    const active = tabsRef.current.find(tab => tab.id === latest.current.selected)
     if (!active || active.diff || !handle || !desktop || remote) { if (!quiet) notify(remote ? 'Formatting works for local projects for now.' : 'Open a file to format it.'); return false }
-    const path = active.path
+    // The editor may still be showing the tab before.
+    if (handle.file !== active.path) return false
+    const path = active.path, before = handle.text()
     try {
-      const result = await editorSupport.format(workspace.root, path, handle.text(), {
+      const result = await editorSupport.format(workspace.root, path, before, {
         javaStyle: settings.javaFormatStyle, pythonLineLength: settings.pythonLineLength, pythonIndent: settings.pythonIndent, pythonQuotes: settings.pythonQuotes,
         webIndent: settings.webIndent, webTabs: settings.webTabs, webSemicolons: settings.webSemicolons, webQuotes: settings.webQuotes, webPrintWidth: settings.webPrintWidth,
         webTrailingCommas: settings.webTrailingCommas, cStyle: settings.cStyle, cIndent: settings.cIndent, rustIndent: settings.rustIndent,
       })
+      // The text (or the file shown) may have changed while the formatter ran: typing, an edit by the
+      // assistant, another tab. The result is for the old text, so nothing is overwritten with it.
+      if (editor.current !== handle || handle.text() !== before) return false
       if (result.text === null && !result.tool && handle.command('format')) return true
       if (result.text === null) { if (!quiet) notify(result.hint ?? (result.tool ? result.tool + " couldn't format this file. Check it for syntax errors." : 'No formatter for this file.')); return false }
-      if (editor.current === handle) handle.replaceAll(result.text)
+      handle.replaceAll(result.text)
       return true
     } catch (error) { if (!quiet) notify(error); return false }
   }
@@ -1650,7 +1662,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       void fs.read(tab.path).then(contents => {
         if (contents === tab.saved) return
         if (isNotebookPath(tab.path)) takeExternal(tab.path, contents, 'disk')
-        else commitTabs(previous => previous.map(item => item.id === tab.id && !dirty(item) ? { ...item, contents, saved: contents } : item))
+        else commitTabs(previous => previous.map(item => item.id === tab.id && item.saved === tab.saved && !dirty(item) && !saving.current.has(item.id) ? { ...item, contents, saved: contents } : item))
       }).catch(() => {})
     }
   }
@@ -3092,17 +3104,80 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     { key: 'terminal', kind: 'tool', title: 'Terminal', hidden: !drawerOpen, body: excerpt(output.map(entry => entry.text).join('\n').split('\n').filter(Boolean).slice(-5).join('\n') || (sessions.length ? sessions.length + (sessions.length === 1 ? ' session open' : ' sessions open') : 'No output yet'), 5) },
     { key: 'journal', kind: 'tool', title: 'Journal', full: false, body: <span className="ov-list">{projectEntries.length ? projectEntries.map(entry => <span key={entry.id}>{clock(entry.time)} {entry.text}</span>) : <span>Nothing noted yet</span>}</span> },
   ]
-  /** After the assistant saved a file: the journal, open tabs, the file tree and Git. */
-  function agentWrote(path: string, previous: string, contents: string, sensitive: boolean) {
+  const openTab = (path: string) => tabsRef.current.find(tab => tab.path === path && !tab.diff && !tab.binary)
+  /** Puts text from the assistant in an open tab, as a change one Ctrl+Z undoes. Only one editor's
+   *  history gets it (the pane in use, if it shows the file); other panes follow the tab's text. */
+  function putInTab(tab: Tab, contents: string, changes: Partial<Tab> = {}) {
+    if (contents !== tab.contents) {
+      const change = { from: tab.contents, to: contents }
+      const shown = [handles.current[focusedRef.current], ...Object.values(handles.current)].find(handle => handle?.file === tab.path)
+      if (shown) shown.applyOutside(change)
+      else if (tab.memory) rememberOutside(tab.memory, change)
+    }
+    commitTabs(previous => previous.map(item => item.id === tab.id ? nextTab(item, { ...changes, contents }) : item))
+  }
+  /** After the assistant's change from `before` to `after` reached the disk (now `disk`): an open tab gets
+   *  it too, beside anything typed meanwhile. If the same lines changed, the person's text stays. */
+  function agentSaved(path: string, before: string, after: string, disk: string, sensitive: boolean) {
+    const tab = openTab(path)
+    if (!tab) return
+    const contents = rebaseEdit(before, after, tab.contents)
+    putInTab(tab, contents ?? tab.contents, { saved: disk, everSensitive: sensitive })
+    if (contents === null) notify('The assistant saved ' + fileName(path) + ' while you were changing the same lines. Your version is still in the editor, unsaved.')
+  }
+  /** After the assistant saved a file: the journal, the file tree and Git. */
+  function agentWrote(path: string, previous: string, contents: string) {
     const { added, removed } = lineChanges(previous, contents)
     if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path, text: 'Agent edited ' + fileName(path), detail: '+' + added + ' −' + removed, added, removed })
-    // A notebook with unsaved work keeps it; the assistant's text becomes a version to choose from.
-    if (isNotebookPath(path)) takeExternal(path, contents, 'agent', sensitive)
-    else commitTabs(previous => previous.map(tab => tab.path === path && !tab.diff ? nextTab(tab, { contents, saved: contents, memory: {}, everSensitive: sensitive }) : tab))
     void refreshFiles(); void refreshGit()
+  }
+  async function agentSave(path: string, contents: string, previous: string | null) {
+    if (agent) return agent.write(path, contents, previous)
+    const exists = await fs.read(path).then(() => true, () => false)
+    if (!exists) await fs.create(path)
+    await fs.save(path, contents, previous ?? '')
+  }
+  /** One save of a file at a time: this waits for one that's running, and the next waits for this. */
+  async function oneSave<T>(path: string, save: () => Promise<T>) {
+    while (saving.current.has(path)) await saving.current.get(path)!.catch(() => {})
+    const task = save()
+    const settled = task.then(() => {}, () => {})
+    saving.current.set(path, settled)
+    try { return await task } finally { if (saving.current.get(path) === settled) saving.current.delete(path) }
+  }
+  /** The assistant's approved change from `before` to `after`. The person may have typed, saved or closed
+   *  the file since it was worked out, so the change is made to the file as it is now. The disk gets
+   *  only the assistant's change: the person's own unsaved edits stay in the tab, unsaved. */
+  async function agentEdit(path: string, before: string, after: string): Promise<'saved' | 'unsaved'> {
+    if (!openTab(path)) {
+      const disk = await (agent ? agent.read(path) : fs.read(path)).then(normalize, () => '')
+      if (disk !== normalize(before) && !openTab(path)) throw new Error(path + ' changed while this edit was waiting, so nothing was applied. Read the file again.')
+    }
+    const tab = openTab(path)
+    if (!tab) {
+      await agentSave(path, after, before)
+      agentSaved(path, before, after, after, false)
+      agentWrote(path, before, after)
+      return 'saved'
+    }
+    const contents = rebaseEdit(before, after, tab.contents)
+    if (contents === null) throw new Error('The person changed the same lines of ' + path + ' while this edit was waiting, so nothing was applied. Read the file again.')
+    const disk = rebaseEdit(before, after, tab.saved)
+    if (disk === null) {
+      putInTab(tab, contents)
+      notify('The assistant’s change to ' + fileName(path) + ' builds on your unsaved edits, so it’s in the editor but not saved yet.')
+      return 'unsaved'
+    }
+    await agentSave(path, disk, tab.saved)
+    // More may have been typed during the save.
+    agentSaved(path, tab.contents, contents, disk, false)
+    agentWrote(path, tab.saved, disk)
+    return 'saved'
   }
   // The browser preview has no Rust: approved operations are kept here (its files are only samples).
   const previewOps = useRef(new Map<string, () => Promise<{ contents?: string | null }>>())
+  // What each approved change to a protected file will do, to check it still fits the open tab.
+  const plannedOps = useRef(new Map<string, { path: string; before: string; after: string }>())
   const agentHost: Omit<AgentHost, 'approve'> = {
     root: workspace.root,
     remote,
@@ -3126,18 +3201,22 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       return result.matches.slice(0, 200).map(match => `${match.path}:${match.line}: ${match.preview.trim()}`).join('\n') + (result.truncated || result.matches.length > 200 ? '\n… more matches not shown' : '')
     },
     write: async (path, contents, before) => {
-      const open = tabsRef.current.find(tab => tab.path === path && !tab.diff)
-      const previous = open ? open.saved : before ?? ''
-      if (agent) await agent.write(path, contents, open ? open.saved : before ?? null)
-      else {
-        const exists = await fs.read(path).then(() => true, () => false)
-        if (!exists) await fs.create(path)
-        await fs.save(path, contents, previous)
+      if (isNotebookPath(path)) {
+        const previous = tabsRef.current.find(tab => tab.path === path && !tab.diff)?.saved ?? before
+        await agentSave(path, contents, previous)
+        // A notebook with unsaved work keeps it; the assistant's text becomes a version to choose from.
+        takeExternal(path, contents, 'agent', false)
+        agentWrote(path, previous, contents)
+        return 'saved'
       }
-      agentWrote(path, previous, contents, false)
+      return oneSave(path, () => agentEdit(path, before, normalize(contents)))
     },
     prepare: async (op, path, payload) => {
-      if (agent) return agent.prepare(op, path, payload ?? null)
+      if (agent) {
+        const prepared = await agent.prepare(op, path, payload ?? null)
+        if (prepared.id && prepared.after !== null) plannedOps.current.set(prepared.id, { path, before: prepared.before ?? '', after: prepared.after })
+        return prepared
+      }
       const before = await fs.read(path).catch(() => null)
       let after: string | null = op === 'write' ? payload?.contents ?? '' : null
       let status: 'ready' | 'not_found' | 'ambiguous' = 'ready'
@@ -3154,17 +3233,38 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         await fs.save(path, after ?? '', before ?? '')
         return {}
       })
+      if (after !== null) plannedOps.current.set(id, { path, before: before ?? '', after })
       return { id, status, before: op === 'read' ? null : before ?? '', after: op === 'read' ? null : after, sensitive: true }
     },
     commit: async id => {
-      if (agent) return agent.commit(id)
-      const run = previewOps.current.get(id)
-      previewOps.current.delete(id)
-      if (!run) throw new Error('This approval is no longer valid.')
-      return run()
+      const planned = plannedOps.current.get(id)
+      plannedOps.current.delete(id)
+      const run = async () => {
+        if (agent) return agent.commit(id)
+        const operation = previewOps.current.get(id)
+        previewOps.current.delete(id)
+        if (!operation) throw new Error('This approval is no longer valid.')
+        return operation()
+      }
+      if (!planned || isNotebookPath(planned.path)) return run()
+      const { path, before, after } = planned
+      return oneSave(path, async () => {
+        const open = openTab(path)
+        if (open && rebaseEdit(before, after, open.contents) === null) {
+          await agentHost.drop(id).catch(() => {})
+          throw new Error('You changed the same lines while this was waiting, so nothing was applied.')
+        }
+        const done = await run()
+        agentSaved(path, before, after, normalize(after), true)
+        return done
+      })
     },
-    drop: async id => { if (agent) await agent.drop(id); else previewOps.current.delete(id) },
-    wrote: (path, before, after) => agentWrote(path, before, after, true),
+    drop: async id => { plannedOps.current.delete(id); if (agent) await agent.drop(id); else previewOps.current.delete(id) },
+    wrote: (path, before, after) => {
+      // Other files' tabs were updated with the save itself (commit).
+      if (isNotebookPath(path)) takeExternal(path, after, 'agent', true)
+      agentWrote(path, before, after)
+    },
     run: async command => {
       if (!desktop) return 'Commands run in the Still desktop app.'
       if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
@@ -3173,7 +3273,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     },
     open: (path, line) => jumpTo({ path, line: line ?? 1 }),
   }
-  const clearAgentOps = () => { if (agent) void agent.clear().catch(() => {}); else previewOps.current.clear() }
+  const clearAgentOps = () => { plannedOps.current.clear(); if (agent) void agent.clear().catch(() => {}); else previewOps.current.clear() }
 
   const debugButton = runnable && active && mode === 'Python' && !remote && desktop && <IconButton glyph={Bug} className={'debug-btn' + (debug ? ' is-on' : '')} label={debug ? 'Debugging · Shift+F5 stops' : 'Debug (F5)'} disabled={Boolean(job) && !debug} onClick={() => { if (debug) debugCommand('stop'); else void startDebug() }} />
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}

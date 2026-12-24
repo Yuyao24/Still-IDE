@@ -48,8 +48,10 @@ export interface AgentHost {
   read: (path: string) => Promise<string>
   /** Searches files that aren't sensitive. */
   search: (query: string) => Promise<string>
-  /** Saves a file that isn't sensitive. Rust refuses a sensitive one. */
-  write: (path: string, contents: string, previous?: string) => Promise<void>
+  /** Makes the change from `previous` to `contents` in a file that isn't sensitive (Rust refuses a
+   *  sensitive one), keeping what the person typed meanwhile; throws when it no longer fits. 'unsaved':
+   *  it builds on text the person hasn't saved, so it's in the editor only. */
+  write: (path: string, contents: string, previous: string) => Promise<'saved' | 'unsaved'>
   /** Records an operation on a sensitive file for the person to approve (nothing happens yet). */
   prepare: (op: 'read' | 'edit' | 'write', path: string, payload?: { oldText?: string; newText?: string; contents?: string }) => Promise<Prepared>
   /** Carries out an approved operation, once. */
@@ -212,6 +214,10 @@ async function isSensitive(host: AgentHost, path: string) {
 export const NOT_APPLIED = 'DECLINED: The change was not applied.'
 /** A save that may have changed the file but didn't finish cleanly (details go to the person only). */
 export const NOT_CLEAN = 'DECLINED: The save didn’t finish cleanly; the person has been told what happened.'
+/** What the model is told after an ordinary edit or write. */
+const written = (path: string, outcome: 'saved' | 'unsaved') => outcome === 'unsaved'
+  ? 'The change to ' + path + ' is in the editor but not saved, because it builds on text the person hasn’t saved yet. The file on disk is unchanged until they save it.'
+  : 'Saved ' + path + '.'
 /** Always added to search results: never a count, so a search can't reveal what a protected file holds. */
 export const PROTECTED_NOTE = '(Protected files, like .env and private keys, are never searched.)'
 
@@ -302,8 +308,7 @@ const toolSpecs: ToolSpec[] = [
       if (count > 1) throw new Error('old_text appears ' + count + ' times in ' + path + '. Include more surrounding lines so it is unique.')
       const after = before.replace(oldText, () => newText)
       if (!await host.approve({ kind: 'edit', path, before, after })) return 'DECLINED: The person did not apply this change.'
-      await host.write(path, after, before)
-      return 'Saved ' + path + '.'
+      return written(path, await host.write(path, after, before))
     },
   },
   {
@@ -322,8 +327,7 @@ const toolSpecs: ToolSpec[] = [
       }
       const before = await host.read(path).catch(() => '')
       if (!await host.approve({ kind: 'edit', path, before, after: contents })) return 'DECLINED: The person did not save this file.'
-      await host.write(path, contents, before)
-      return 'Saved ' + path + '.'
+      return written(path, await host.write(path, contents, before))
     },
   },
   {
