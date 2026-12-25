@@ -457,8 +457,7 @@ fn blob(cwd: &Path, spec: &str) -> Result<String> {
     if output.stdout.len() > 4 * 1024 * 1024 || output.stdout.contains(&0) {
         return Err("Diff opens text files up to 4 MB.".into());
     }
-    let text = String::from_utf8(output.stdout).map_err(err)?;
-    Ok(text)
+    Ok(crate::encoding::decode(output.stdout)?.0)
 }
 
 #[derive(Serialize)]

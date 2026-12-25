@@ -2601,7 +2601,7 @@ struct AppProbes {
 /// canonical path Still stored for the project (`projects::canonical`, `workspace::root`), so the
 /// identity is the same before and after the folder is deleted (P3).
 pub(crate) fn canonical_local_root(root: &str) -> std::result::Result<String, Block> {
-    if let Ok(path) = crate::workspace::root(root) {
+    if let Ok(path) = crate::workspace::folder(root) {
         return Ok(crate::projects::canonical(&path));
     }
     let path = Path::new(root);
@@ -2620,7 +2620,7 @@ impl Probes for AppProbes {
         crate::ssh::effective_destination(&self.app, host_id)
     }
     fn docker(&self, root: &str) -> std::result::Result<dest::DockerIdentity, Block> {
-        let path = crate::workspace::root(root).map_err(|_| Block::new("path-invalid"))?;
+        let path = crate::workspace::folder(root).map_err(|_| Block::new("path-invalid"))?;
         crate::container::daemon_identity(&path)
     }
     fn dotenv(&self) -> std::result::Result<bool, Block> {

@@ -2097,7 +2097,8 @@ pub(crate) fn files_remote(runner: &dyn crate::remote_fs::Runner, root: &str) ->
 
 pub(crate) fn find_remote(runner: &dyn crate::remote_fs::Runner, root: &str, skip: usize, limit: usize) -> Result<(Vec<String>, bool)> {
     let script = format!(
-        "cd -- {} && find . \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | tail -n +{} | head -n {}",
+        // `target` is also an ordinary name: only a build's is left out, as in workspace.rs.
+        "cd -- {} && find . \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target -type d -exec sh -c 'for f in \"$1/CACHEDIR.TAG\" \"${{1%/*}}/Cargo.toml\" \"${{1%/*}}/pom.xml\" \"${{1%/*}}/build.sbt\"; do [ -e \"$f\" ] && exit 0; done; exit 1' sh {{}} \\; \\) -prune -o -type f -print 2>/dev/null | tail -n +{} | head -n {}",
         quote(root), skip + 1, limit + 1
     );
     let out = runner.run(&script, None, 60)?;
@@ -2115,15 +2116,7 @@ pub async fn ssh_read(app: AppHandle, store: State<'_, Store>, id: String, root:
 /// Reads a remote text file inside the project, resolved on the server (remote_fs.rs).
 pub(crate) fn read_remote(app: &AppHandle, host: &SshHost, root: &str, path: &str) -> Result<String> {
     let (bytes, _) = crate::remote_fs::read(&crate::remote_fs::Ssh { app, host }, root, path, false, None)?;
-    text_of(bytes)
-}
-
-/// A remote file's bytes as editor text.
-pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
-    if bytes.contains(&0) {
-        return Err("This file contains binary data.".into());
-    }
-    String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".into())
+    Ok(crate::encoding::decode(bytes)?.0)
 }
 
 /// Saves a remote text file only if the server still has `previous`: in place, with a protected backup

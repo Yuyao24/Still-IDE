@@ -41,7 +41,8 @@ export interface AgentHost {
   root: string
   remote: boolean
   activeFile?: { path: string; text: string; selection?: string; everSensitive: boolean }
-  listFiles: () => Promise<string[]>
+  /** `more`: the project has more files than these. */
+  listFiles: () => Promise<{ files: string[]; more: boolean }>
   /** Whether a file may hold secrets (Rust). A failed check counts as sensitive. */
   check: (path: string) => Promise<{ sensitive: boolean }>
   /** A file that isn't sensitive. Rust refuses a sensitive one. */
@@ -316,9 +317,17 @@ async function approved(host: AgentHost, prepared: Prepared, request: Approval, 
 const toolSpecs: ToolSpec[] = [
   {
     name: 'list_files', changes: false,
-    description: 'List every file in the open project (paths relative to the project root). Call this first when you need to find where something lives.',
-    schema: { type: 'object', properties: {} },
-    run: async (_, host) => { const all = await host.listFiles(); return all.slice(0, 3000).join('\n') + (all.length > 3000 ? `\n… and ${all.length - 3000} more` : '') },
+    description: 'List every file in the open project (paths relative to the project root). Call this first when you need to find where something lives. In a large project the list is cut and says so: pass a folder to list only what is in it.',
+    schema: { type: 'object', properties: { folder: { type: 'string', description: 'Only list files in this folder (path relative to the project root)' } } },
+    run: async (input, host) => {
+      const { files, more } = await host.listFiles()
+      const folder = typeof input.folder === 'string' ? input.folder.replace(/^(\.?\/)+|\/+$/g, '').replace(/^\.$/, '') : ''
+      const inside = folder ? files.filter(path => path.startsWith(folder + '/')) : files
+      const left = inside.length - 3000
+      return [...inside.slice(0, 3000),
+        ...(left > 0 ? [`… and ${left} more${more ? ' or above' : ''}. This list is not complete: pass a folder to see the files in it, or use search_project.`]
+          : more ? ['… The project has more files than Still lists, so some may be missing here. Use search_project to find others.'] : [])].join('\n')
+    },
   },
   {
     name: 'read_file', changes: false,

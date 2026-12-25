@@ -44,7 +44,7 @@ import type { OpenOptions } from './Home'
 import { Explorer, PackagesPanel, Palette, SourceControl, isVirtual, symbolsFor, type PaletteItem } from './Panels'
 import { HostDialog, OpenRemoteDialog, RemotePanel, blankHost } from './Remote'
 import { SearchPanel } from './Search'
-import { useFinder } from './fileFinder'
+import { everyFile, useFinder } from './fileFinder'
 import { BranchMenu } from './BranchMenu'
 import { NewFileWindow } from './NewFileWindow'
 import { copyName, ignoreLine } from './newFile'
@@ -1395,16 +1395,6 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
   const closeSavedTabs = () => closeTabsSafely(() => tabsRef.current.filter(tab => !dirty(tab)), 'Close saved tabs?')
 
-  /** Creates an empty file; it must not exist yet. Missing folders are made too (on a server one by one). */
-  async function createFile(path: string) {
-    try { await fs.create(path) } catch (error) {
-      if (!remote || !parentPath(path)) throw error
-      const parts = parentPath(path).split('/')
-      for (let count = 1; count <= parts.length; count++) await fs.createFolder(parts.slice(0, count).join('/')).catch(() => {})
-      await fs.create(path)
-    }
-  }
-
   /** Saves one tab. `bringBack`: the person asked to save, so a file deleted outside Still is made again;
    *  otherwise that waits for them. */
   async function store(tab?: Tab, bringBack = false): Promise<void> {
@@ -1445,7 +1435,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     // A deleted file is made anew, which fails if something else made it meanwhile. Once it's there, it's an
     // empty file with unsaved text in its tab, whatever happens to the rest of the save.
     const base = target.gone ? '' : target.saved
-    const ready = target.gone ? createFile(target.path).then(() => {
+    const ready = target.gone ? fs.create(target.path).then(() => {
       if (generation.current === id) commitTabs(items => items.map(item => item.id === key ? { ...item, gone: undefined, saved: '' } : item))
     }) : Promise.resolve()
     const task = ready.then(() => fs.save(target.path, target.contents, base)).then(() => {
@@ -1581,7 +1571,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function newFile(folder = '', text?: string) { setNewFileIn({ folder, text }) }
   async function makeFile(path: string, text: string) {
     const id = generation.current
-    await createFile(path)
+    await fs.create(path)
     if (generation.current !== id) return
     if (text) await fs.save(path, text, '').catch(notify.fail)
     // The window has done its part and closes; the file opens behind it.
@@ -1620,21 +1610,26 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!to || to === entry.path || moving.current.has(entry.path)) return
     if (to.startsWith(entry.path + '/')) { notify('A folder can’t move inside itself.'); return }
     let updates: ImportUpdate[] = []
+    let unchecked = false
     moving.current.add(entry.path)
     if (settings.updateImports && (entry.directory || /\.(py|java|m?[jt]sx?|c[jt]s)$/.test(entry.path))) {
       try {
-        const files = (await fs.files()).filter(item => !item.directory).map(item => item.path)
+        const { files, more } = await everyFile(fs)
         const read = async (path: string) => tabsRef.current.find(tab => tab.path === path && !tab.diff)?.contents ?? fs.read(path)
-        updates = await importUpdatesForMove(files, read, entry.path, to, entry.directory)
-      } catch (error) { console.warn('Working out import changes failed', error) }
+        // Reading a file on a server takes far longer.
+        const found = await importUpdatesForMove(files, read, entry.path, to, entry.directory, remote ? 4000 : 20_000)
+        updates = found.updates
+        unchecked = more || found.unread > 0
+      } catch (error) { unchecked = true; console.warn('Working out import changes failed', error) }
     }
     moving.current.delete(entry.path)
     const verb = parentPath(to) === parentPath(entry.path) ? 'Rename' : 'Move'
-    if (!updates.length) { finishMove(entry, to, []); return }
+    const missed = 'Still couldn’t check every file for imports, so some may still point to the old place.'
+    if (!updates.length) { finishMove(entry, to, [], unchecked ? missed : undefined); return }
     const others = updates.filter(update => update.path !== to && !update.path.startsWith(to + '/'))
     setDialog({
       title: verb + ' ' + entry.name,
-      description: others.length ? `${others.length === 1 ? 'One file imports' : others.length + ' files import'} ${entry.directory ? 'from this folder' : 'it'}. Update ${others.length === 1 ? 'its imports' : 'their imports'} to the new place?` : 'Update the imports inside it to match the new place?',
+      description: (others.length ? `${others.length === 1 ? 'One file imports' : others.length + ' files import'} ${entry.directory ? 'from this folder' : 'it'}. Update ${others.length === 1 ? 'its imports' : 'their imports'} to the new place?` : 'Update the imports inside it to match the new place?') + (unchecked ? ' ' + missed : ''),
       list: updates.map(update => update.path),
       label: verb + ' and update imports',
       secondary: { label: 'Just ' + verb.toLowerCase(), action: () => finishMove(entry, to, []) },
@@ -1642,7 +1637,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })
   }
 
-  function finishMove(entry: Entry, to: string, updates: ImportUpdate[]) {
+  /** `note`: something to say once it's done. */
+  function finishMove(entry: Entry, to: string, updates: ImportUpdate[], note?: string) {
         if (moving.current.has(entry.path)) return
         // Pending pane text lands in its tab before the tab follows the file to its new path.
         const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/') || updates.some(update => update.path === tab.path)).map(tab => tab.path))
@@ -1675,6 +1671,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             if (open) commitTabs(previous => previous.map(tab => (tab.id === open.id || tab.id === update.path) && tab.contents === update.before ? { ...tab, contents: update.after, saved: dirty ? tab.saved : update.after } : tab))
           }
           if (updates.length) { tellServers(updates.map(update => ({ path: update.path, type: 'changed' as const }))); notify(`Updated imports in ${updates.length - failed} file${updates.length - failed === 1 ? '' : 's'}${failed ? `; ${failed} couldn’t be changed` : ''}.`) }
+          if (note) notify(note)
           void refreshGit()
         }).catch(notify.fail))
   }
@@ -1990,22 +1987,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     void Promise.all([history.list(workspace.root, path).catch(() => []), history.fileLog(workspace.root, path).catch(() => [] as FileCommit[])])
       .then(([local, commits]) => setHistoryItems({ local, commits }))
   }
-  function restoreVersion(path: string, text: string) {
+  async function restoreVersion(path: string, text: string) {
     setFullView(null)
-    const apply = () => {
-      const open = tabsRef.current.find(tab => tab.id === latest.current.selected)
-      if (open?.path !== path) return
-      // A notebook view has no text editor to undo in: the version goes through the tab store, after any
-      // waiting edit, so nothing typed a moment ago is overwritten.
-      if (isNotebookPath(path) && !open.diff) {
-        const flush = flushPendingFor([path])
-        if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
-        const current = tabsRef.current.find(tab => tab.id === open.id)
-        if (current) edited(current, text, current.contents)
-      } else editor.current?.replaceAll(text)
-    }
-    if (active?.path === path) requestAnimationFrame(apply)
-    else void openFile(path).then(() => setTimeout(apply, 350))
+    const id = generation.current
+    const fileTabNow = () => tabsRef.current.find(tab => tab.id === path && !tab.diff && !tab.binary)
+    const opened = !fileTabNow()
+    await openFile(path)
+    if (generation.current !== id || !fileTabNow()) return // openFile has said why
+    // The new tab's editor, so that the version can be undone there. It isn't there when only a preview is.
+    const shown = () => Object.values(handles.current).some(handle => handle?.file === path)
+    for (let wait = 0; opened && !isNotebookPath(path) && !shown() && wait < 40; wait++) await new Promise(resolve => setTimeout(resolve, 25))
+    // After any waiting edit, so nothing typed a moment ago is overwritten.
+    const flush = flushPendingFor([path])
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
+    const current = fileTabNow()
+    if (generation.current !== id || !current) return
+    // A notebook view has no text editor to undo in: the version goes through the tab store.
+    if (isNotebookPath(path)) edited(current, text, current.contents)
+    else putInTab(current, normalize(text))
     notify.done(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
   }
 
@@ -3149,7 +3148,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else notify('This file is too long for one image. Select the lines you want, then try again.')
   }
 
-  function openLink(href: string) {
+  async function openLink(href: string) {
     if (/^(https?:|mailto:)/i.test(href)) {
       if (desktop) void invoke('open_external', { url: href }).catch(notify.fail)
       else window.open(href, '_blank', 'noopener')
@@ -3158,11 +3157,19 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (href.startsWith('#') || !active) return
     // A link to another file in the project, relative to this file.
     const parts = (parentPath(active.path) ? parentPath(active.path).split('/') : [])
-    for (const part of decodeURIComponent(href.split('#')[0]).split('/')) {
+    let target = href.split('#')[0]
+    try { target = decodeURIComponent(target) } catch { /* a stray %: taken as written */ }
+    for (const part of target.split('/')) {
       if (part === '..') parts.pop()
       else if (part && part !== '.') parts.push(part)
     }
-    if (parts.length) void openFile(parts.join('/'))
+    if (!parts.length) return
+    const path = parts.join('/')
+    const id = generation.current
+    const [stamp] = tabsRef.current.some(tab => tab.id === path) ? [] : await fs.stamps([path]).catch(() => [])
+    if (generation.current !== id) return
+    if (stamp?.state === 'missing') notify('This link leads to “' + path + '”, which isn’t in the project.')
+    else void openFile(path)
   }
 
   const cursorLine = useRef(1)
@@ -3288,7 +3295,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       try { await store(tab, true); refocus(); return null } catch (error) { return errorText(error) }
     }
     try {
-      if (!madeEmpty.current.has(path)) await createFile(path)
+      if (!madeEmpty.current.has(path)) await fs.create(path)
       madeEmpty.current.add(path)
       await fs.save(path, tab.contents, '')
       madeEmpty.current.delete(path)
@@ -3959,7 +3966,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     root: workspace.root,
     remote,
     activeFile: active && !active.diff ? { path: active.path, text: active.contents, selection: editor.current?.selection() || undefined, everSensitive: active.everSensitive !== false } : undefined,
-    listFiles: async () => agent ? agent.list() : (await fs.files()).map(entry => entry.path).filter(path => !stillFileHint(path)),
+    listFiles: async () => {
+      if (agent) return agent.list()
+      const { files, more } = await everyFile(fs)
+      return { files: files.filter(path => !stillFileHint(path)), more }
+    },
     check: async path => ({ sensitive: await markIfSensitive(path) }),
     read: async path => {
       // An open tab's unsaved text is used only if the tab has never been judged sensitive.

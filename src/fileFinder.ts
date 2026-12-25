@@ -64,6 +64,17 @@ export function useFinder(fs: FileSystem) {
   return { finder, start, more, stop }
 }
 
+/** All the project's files, up to `STEP`. `more`: there were more than that. */
+export async function everyFile(fs: Pick<FileSystem, 'find' | 'findPage'>) {
+  let files: string[] = [], rest: Walked['rest'] = null
+  do {
+    const page = await fs.find(rest, fs.findPage ?? PAGE)
+    files = files.concat(page.files)
+    rest = page.rest
+  } while (rest && files.length < STEP)
+  return { files, more: Boolean(rest) }
+}
+
 /** How well a name fits what was typed: lower is better, Infinity is not at all. */
 export function score(term: string, candidate: string) {
   const text = candidate.toLowerCase()

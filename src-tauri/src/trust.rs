@@ -5,7 +5,7 @@
 use crate::{
     config::{now, Store},
     projects::plain,
-    workspace::{err, root, Result},
+    workspace::{err, folder, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -261,7 +261,7 @@ pub async fn trust_check(root_path: String, host: Option<String>) -> Result<Chec
         if host.is_some() {
             return Ok(Check { state: answer(host.as_deref(), &root_path), parent: None, found: Vec::new() });
         }
-        let cwd = root(&root_path)?;
+        let cwd = folder(&root_path)?;
         let state = answer(None, &root_path);
         let parent = cwd.parent().and_then(Path::to_str).map(plain);
         Ok(Check { state, parent, found: if state == Answer::New { findings(&cwd) } else { Vec::new() } })
@@ -274,7 +274,7 @@ pub async fn trust_check(root_path: String, host: Option<String>) -> Result<Chec
 /// `project`: put it on Home's list, as opening it does (not for a single file's folder).
 #[tauri::command]
 pub fn trust_answer(store: State<Store>, root_path: String, host: Option<String>, trusted: bool, parent: bool, project: bool) -> Result<()> {
-    if project && host.is_none() { crate::projects::record_open(&store, &crate::projects::canonical(&root(&root_path)?))?; }
+    if project && host.is_none() { crate::projects::record_open(&store, &crate::projects::canonical(&folder(&root_path)?))?; }
     let path = place(host.as_deref(), &root_path).ok_or("Still can't trust a folder with this name.")?;
     let above = if parent && trusted && host.is_none() {
         Some(Path::new(&path).parent().and_then(Path::to_str).ok_or("This folder isn't in another one.")?.to_owned())
@@ -310,7 +310,7 @@ pub fn trust_list() -> Result<Vec<Trusted>> {
 /// Trusts a folder picked in Settings, with every folder inside it.
 #[tauri::command]
 pub fn trust_add(path: String) -> Result<()> {
-    let path = local(&root(&path)?).ok_or("Still can't trust a folder with this name.")?;
+    let path = local(&folder(&path)?).ok_or("Still can't trust a folder with this name.")?;
     change(|records| set(records, None, path, true, false))
 }
 

@@ -64,7 +64,7 @@ const bundled = await build({ entryPoints: [root + 'src/ai.ts'], bundle: true, w
 const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'))
 
 const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'm', githubModel: 'openai/gpt-4.1', autoApproveEdits: false }
-const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => [], readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
+const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => ({ files: [], more: false }), readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
 const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {}, note: text => { out.note = text } } }
 const redactor = () => new ai.Redactor()
 /** What follows the status when the provider itself failed. */
