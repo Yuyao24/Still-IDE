@@ -706,7 +706,9 @@ function breakpointGutter(toggle: (line: number) => void, menu: (line: number, e
 /** Marks a change copied in from the same file open in another pane. */
 const synced = Annotation.define<boolean>()
 
-const minimalChanges = (current: string, next: string) => textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+/** The limits are for a large file rewritten from end to end: finding its smallest difference would freeze
+ *  Still for minutes, and a coarser one does as well. */
+const minimalChanges = (current: string, next: string) => textDiff(current, next, { scanLimit: 500, timeout: 200 }).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
 /** Brings an editor up to `text` without a step in its undo history. */
 const syncTo = (state: EditorState, text: string): TransactionSpec => ({ changes: minimalChanges(state.doc.toString(), normalize(text)), annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
 /** An outside change as transactions: first anything the editor hadn't caught up with, then the change
@@ -932,6 +934,8 @@ export interface EditorHandle {
   file: string | null
   /** Makes a change that came from outside (the assistant) as one undo step of its own. */
   applyOutside: (change: OutsideChange) => void
+  /** Takes the tab's new text at once, without an undo step. */
+  follow: (text: string) => void
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
@@ -1023,6 +1027,7 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
     text: () => editor.state.doc.toString(),
     file: editor.state.readOnly ? null : path,
     applyOutside: change => editor.dispatch(outsideTransactions(editor.state, change)),
+    follow: next => editor.dispatch(syncTo(editor.state, next)),
     replaceAll: next => {
       const current = editor.state.doc.toString()
       if (current === next || editor.state.readOnly) return
