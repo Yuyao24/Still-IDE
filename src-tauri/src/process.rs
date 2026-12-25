@@ -42,8 +42,18 @@ pub fn check(output: Output) -> Result<Output> {
     }
 }
 
+/// One of the person's own programs, by name. On Windows a program missing from the PATH given to it is
+/// looked for on Still's own, so when that leads into a restricted project the full path is found here.
+fn own_program(name: &str, cwd: &Path) -> Option<PathBuf> {
+    let everywhere = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).count();
+    if crate::trust::search_path(cwd).len() == everywhere { return Some(PathBuf::from(name)) }
+    crate::tools::installed(cwd, name)
+}
+
 fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let mut child = command(program, cwd)
+    let mut cmd = command(program, &crate::trust::tool_dir(cwd));
+    crate::trust::confine(&mut cmd, cwd);
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -87,10 +97,15 @@ fn venv_python(path: &Path) -> PathBuf {
     }
 }
 
+/// The project's Python: its virtual environment when the folder is trusted, or else the one on PATH
+/// (start that with `trust::tool_dir` and `trust::confine` in a folder that may be restricted).
 pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
     let mut envs = vec![cwd.join(".venv"), cwd.join("venv")];
     if let Some(path) = std::env::var_os("VIRTUAL_ENV") {
         envs.push(PathBuf::from(path));
+    }
+    if !crate::trust::is_trusted(cwd) {
+        envs.retain(|env| env.is_absolute() && !crate::trust::within(env, cwd));
     }
     for env in envs {
         let path = venv_python(&env);
@@ -106,7 +121,7 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
         ["python3", "python"]
     };
     for name in names {
-        let path = PathBuf::from(name);
+        let Some(path) = own_program(name, cwd) else { continue };
         if let Some(version) =
             probe(&path, &["--version"], cwd).filter(|version| version.starts_with("Python 3."))
         {
@@ -118,9 +133,10 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
 
 fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let suffix = std::env::consts::EXE_SUFFIX;
-    let path = |name: &str| PathBuf::from(format!("{name}{suffix}"));
+    let path = |name: &str| format!("{name}{suffix}");
     let options = std::env::var_os("JAVA_HOME")
         .map(PathBuf::from)
+        .filter(|home| crate::trust::is_trusted(cwd) || home.is_absolute() && !crate::trust::within(home, cwd))
         .into_iter()
         .map(|home| {
             (
@@ -128,7 +144,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
                 home.join("bin").join(path("java")),
             )
         })
-        .chain([(path("javac"), path("java"))]);
+        .chain(own_program("javac", cwd).zip(own_program("java", cwd)));
     for (javac, java) in options {
         if let Some(version) = probe(&javac, &["-version"], cwd) {
             if probe(&java, &["-version"], cwd).is_some() {
@@ -140,7 +156,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
 }
 
 pub fn node(cwd: &Path) -> Option<(PathBuf, String)> {
-    let path = PathBuf::from(format!("node{}", std::env::consts::EXE_SUFFIX));
+    let path = own_program("node", cwd)?;
     probe(&path, &["--version"], cwd).map(|version| (path, format!("Node {}", version.trim_start_matches('v'))))
 }
 
@@ -682,6 +698,7 @@ pub fn run_file(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let file = resolve(&cwd, &path)?;
     if !file.is_file() {
         return Err("Select a source file to run.".into());

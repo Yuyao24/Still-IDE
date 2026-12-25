@@ -2,7 +2,7 @@
 //! version can be restored even without Git. Stored in Still's own data folder, never in
 //! the project. Also the Git history pieces the editor shows: blame and a file's commits.
 use crate::{
-    git::{background_git_reading_files, git},
+    git::{background_git, background_git_reading_files},
     quarantine, sensitive,
     workspace::{err, relative, root, Result},
 };
@@ -307,11 +307,11 @@ pub async fn git_file_log(root_path: String, path: String) -> Result<Vec<FileCom
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         relative(&path)?;
-        let output = git(&cwd).args(["log", "--follow", "-n", "300", "--name-only", "--format=%x1e%H%x1f%s%x1f%an%x1f%at", "--", &path]).output().map_err(err)?;
+        let output = background_git(&cwd).args(["log", "--follow", "-n", "300", "--name-only", "--format=%x1e%H%x1f%s%x1f%an%x1f%at", "--", &path]).output().map_err(err)?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
-        let prefix = git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
+        let prefix = background_git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
         Ok(String::from_utf8_lossy(&output.stdout).split('\u{1e}').filter(|chunk| !chunk.trim().is_empty()).filter_map(|chunk| {
             let mut lines = chunk.trim().lines();
             let mut fields = lines.next()?.split('\u{1f}');
@@ -334,8 +334,8 @@ pub async fn git_show_at(root_path: String, rev: String, path: String) -> Result
         if rev.starts_with('-') || rev.chars().any(char::is_whitespace) {
             return Err("Unknown commit.".into());
         }
-        let prefix = git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
-        let output = git(&cwd).args(["cat-file", "blob", &format!("{rev}:{prefix}{path}")]).output().map_err(err)?;
+        let prefix = background_git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
+        let output = background_git(&cwd).args(["cat-file", "blob", &format!("{rev}:{prefix}{path}")]).output().map_err(err)?;
         Ok(if output.status.success() { String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n") } else { String::new() })
     })
     .await
