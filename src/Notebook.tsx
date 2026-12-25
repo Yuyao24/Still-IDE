@@ -237,6 +237,10 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   openRef.current = onOpenOutput
   const openOutput = useCallback((text: string) => openRef.current?.(text), [])
   const counter = useRef(Math.max(0, ...(book?.cells.map(cell => cell.execution_count ?? 0) ?? [0])))
+  /** The run that goes on although it was interrupted. */
+  const [stuck, setStuck] = useState<number | null>(null)
+  const stuckTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useEffect(() => () => clearTimeout(stuckTimer.current), [])
   const bookRef = useRef(book)
   bookRef.current = book
   // The queue is read from kernel events, which can arrive before React re-renders, so the ref is
@@ -359,12 +363,17 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   }
   async function restart() {
     await invoke('notebook_stop', { id }).catch(() => {})
+    clearTimeout(stuckTimer.current); setStuck(null)
     setQueueNow([]); setKernel('off'); counter.current = 0
     await ensureKernel()
   }
   async function interrupt() {
+    const count = counter.current
     const ok = await invoke<boolean>('notebook_interrupt', { id }).catch(() => false)
-    if (!ok) await restart()
+    if (!ok) { await restart(); return }
+    // Some calls can't be interrupted (waiting for another program on Windows, say): say what does stop them.
+    clearTimeout(stuckTimer.current)
+    stuckTimer.current = setTimeout(() => setStuck(count), 3000)
   }
   function insert(at: number, type: Cell['cell_type']) {
     const cell: Cell = { id: newId(), cell_type: type, source: '', outputs: [], execution_count: null, metadata: {} }
@@ -464,7 +473,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     </div>
   </div>
   if (!book) { const problem = parse(text); return <div className="nb">{banner}<p className="doc-message">{typeof problem === 'string' ? problem : ''} Use the Edit view to see the raw file.</p></div> }
-  const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
+  const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : kernel === 'busy' && stuck === counter.current ? 'Still running. Restart the kernel to stop it (clears variables).' : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
 
   return <div className="nb" ref={root} tabIndex={-1} onKeyDownCapture={undoDelete}>
     <div className="nb-bar">
