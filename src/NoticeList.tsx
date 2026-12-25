@@ -130,8 +130,8 @@ function NoticeList({ bell }: { bell: React.RefObject<HTMLButtonElement | null> 
     return () => { removeEventListener('mousedown', outside, true); removeEventListener('keydown', key, true); notices.close() }
   }, [])
   return <section ref={ref} className="note-list" role="dialog" aria-label="Notifications" tabIndex={-1}>
-    <header><h2>Notifications</h2>{list.length > 0 && <button type="button" className="quiet-link" onClick={() => { notices.clear(); ref.current?.focus() }}>Clear all</button>}
-      <IconButton glyph={X} label="Close" onClick={() => notices.close()} /></header>
+    <div className="note-head"><h2>Notifications</h2>{list.length > 0 && <button type="button" className="quiet-link" onClick={() => { notices.clear(); ref.current?.focus() }}>Clear all</button>}
+      <IconButton glyph={X} label="Close" onClick={() => notices.close()} /></div>
     {list.length ? <ul>{list.map(notice => <li key={notice.id} className={'note is-' + notice.kind + (notice.seen ? '' : ' is-new')}>
       <Icon glyph={notice.icon ?? glyphs[notice.kind]} /><Words notice={notice} times />
       <time dateTime={new Date(notice.time).toISOString()}>{new Date(notice.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>

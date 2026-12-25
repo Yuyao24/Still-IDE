@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import {
   ArrowDownToLine, ArrowUpFromLine, Box, Braces, ChevronDown, ChevronRight, CircleAlert, CodeXml, FilePlus2, Folder, FolderOpen, FolderPlus,
   GitBranch, GitCommitHorizontal, GitPullRequestArrow, History, Minus, Package, Plus, RefreshCw, Search, Server, Undo2, type LucideIcon,
@@ -113,8 +113,45 @@ export function Explorer(props: ExplorerProps) {
     window.addEventListener('pointerup', up)
     window.addEventListener('keydown', key, true)
   }
+  // ---- The keyboard: one Tab stop, the arrow keys move and open, letters go to a name ----
+  const tree = useRef<HTMLDivElement>(null)
+  const [stop, setStop] = useState<string | null>(null)
+  /** The row with the focus, so the next one can take over if its file goes away. */
+  const held = useRef<{ row: HTMLElement; at: number } | null>(null)
+  const typed = useRef({ text: '', at: 0 })
+  const treeRows = () => [...tree.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []]
+  const shows = (path: string) => { for (let folder = parentPath(path); folder; folder = parentPath(folder)) if (!props.expanded.has(folder)) return false; return rootOpen && Boolean(props.directories[parentPath(path)]?.some(item => item.path === path)) }
+  const tabStop = stop !== null && (stop === '' || shows(stop)) ? stop : props.active && shows(props.active) ? props.active : ''
+  useLayoutEffect(() => {
+    if (!held.current || held.current.row.isConnected || document.activeElement !== document.body) return
+    const list = treeRows()
+    list[Math.min(held.current.at, list.length - 1)]?.focus()
+  }, [props.directories, props.expanded])
+  function treeKey(event: React.KeyboardEvent) {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+    const list = treeRows()
+    const at = list.indexOf((event.target as Element).closest('[role="treeitem"]') as HTMLElement)
+    if (at < 0) return
+    const row = list[at], open = row.getAttribute('aria-expanded'), level = (item?: HTMLElement) => Number(item?.getAttribute('aria-level') ?? 0)
+    const go = (item?: HTMLElement) => { event.preventDefault(); item?.focus() }
+    if (event.key === 'ArrowDown') go(list[at + 1])
+    else if (event.key === 'ArrowUp') go(list[at - 1])
+    else if (event.key === 'Home') go(list[0])
+    else if (event.key === 'End') go(list.at(-1))
+    else if (event.key === 'ArrowRight') { if (open === 'false') { event.preventDefault(); row.click() } else go(level(list[at + 1]) > level(row) ? list[at + 1] : undefined) }
+    else if (event.key === 'ArrowLeft') { if (open === 'true') { event.preventDefault(); row.click() } else go(list.slice(0, at).filter(item => level(item) < level(row)).at(-1)) }
+    else if (event.key.length === 1 && event.key !== ' ') {
+      const now = Date.now(), before = now - typed.current.at < 700 ? typed.current.text : ''
+      const text = before + event.key.toLowerCase()
+      typed.current = { text, at: now }
+      // The same letter again goes on to the next name that starts with it.
+      const same = [...text].every(letter => letter === text[0]), word = same ? text[0] : text
+      const from = same ? at + 1 : at
+      go([...list.slice(from), ...list.slice(0, from)].find(item => item.dataset.name?.toLowerCase().startsWith(word)))
+    }
+  }
   function rows(path: string, depth: number) {
-    return props.directories[path]?.map((item): React.ReactNode => {
+    return props.directories[path]?.map((item, index, all): React.ReactNode => {
       const expanded = props.expanded.has(item.path)
       const change = changes.get(item.path)
       const mark = change?.worktree === '?' ? 'U' : (change?.worktree.trim() || change?.index.trim())
@@ -124,8 +161,10 @@ export function Explorer(props: ExplorerProps) {
           data-folder={item.directory ? item.path : parentPath(item.path)} data-folder-row={item.directory ? item.path : undefined}
           onPointerDown={event => rowPointerDown(event, item)}
           onClickCapture={event => { if (suppressClick.current) { event.preventDefault(); event.stopPropagation() } }}
+          role="treeitem" aria-level={depth + 2} aria-posinset={index + 1} aria-setsize={all.length} tabIndex={tabStop === item.path ? 0 : -1} data-name={item.name}
           aria-expanded={item.directory ? expanded : undefined}
-          aria-current={props.active === item.path ? 'true' : undefined}
+          aria-selected={props.active === item.path}
+          onFocus={event => { setStop(item.path); held.current = { row: event.currentTarget, at: treeRows().indexOf(event.currentTarget) } }} onBlur={() => { held.current = null }}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, item) }}
           onKeyDown={event => props.onKey(event, item)}
           onClick={() => item.directory ? props.onExpand(item.path) : props.onOpen(item.path)}>
@@ -153,12 +192,14 @@ export function Explorer(props: ExplorerProps) {
     </div>
     <div className="tree-scroll" onContextMenu={event => { if (event.target === event.currentTarget) { event.preventDefault(); props.onContext(event, null) } }}>
       {props.workspace && <>
-        <button className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => setRootOpen(open => !open)} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
+        <div ref={tree} role="tree" aria-label="Files" onKeyDown={treeKey}>
+        <button role="treeitem" aria-level={1} aria-posinset={1} aria-setsize={1} aria-selected={false} tabIndex={tabStop === '' ? 0 : -1} data-name={props.workspace.name} onFocus={() => setStop('')} className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => setRootOpen(open => !open)} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, null) }}>
           <Icon glyph={rootOpen ? ChevronDown : ChevronRight} size={12} /><Icon glyph={props.workspace.remote ? Server : Folder} className="project-folder" />
           <span className="truncate">{props.workspace.name}</span>
         </button>
         {rootOpen && rows('', 0)}
+        </div>
         {drag && <div className="tree-drag-ghost" style={{ left: drag.x + 12, top: drag.y + 10 }}>
           {drag.entry.name}{drag.folder !== null ? <span> → {drag.folder ? drag.folder.split('/').at(-1) : props.workspace.name}</span> : null}
         </div>}

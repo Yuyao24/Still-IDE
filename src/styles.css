@@ -208,6 +208,7 @@ button.chrome-branch:hover { color: var(--ink); }
 /* Editor island */
 .tab-strip { display: flex; align-items: stretch; flex: 0 0 50px; min-width: 0; padding: 0 12px 0 28px; border-bottom: 1px solid var(--line); user-select: none; }
 .tab-scroll { position: relative; display: flex; align-items: stretch; gap: 24px; min-width: 0; overflow: auto hidden; scrollbar-width: none; }
+.tab-list { display: contents; }
 .tab { display: flex; align-items: center; gap: 2px; flex-shrink: 0; color: var(--muted); font-size: 13px; transition: color var(--fast) var(--ease); }
 .tab:hover { color: var(--ink); }
 .tab.is-active { color: var(--ink); font-weight: 500; }
@@ -856,8 +857,8 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .bell b { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--amber); }
 .bell.is-open { color: var(--ink); }
 .note-list { position: fixed; z-index: 56; right: 24px; bottom: 40px; width: min(400px, calc(100% - 48px)); max-height: min(560px, calc(100% - 96px)); display: flex; flex-direction: column; border: 1px solid var(--float-line); background: var(--float); box-shadow: var(--lift-menu); outline: none; animation: rise var(--fast) var(--ease); }
-.note-list header { position: relative; display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 10px 0 18px; flex: none; }
-.note-list header::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 0; height: 1px; background: var(--line); }
+.note-list .note-head { position: relative; display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 10px 0 18px; flex: none; }
+.note-list .note-head::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 0; height: 1px; background: var(--line); }
 .note-list h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
 .note-list ul { margin: 0; padding: 4px 18px 8px; list-style: none; overflow: auto; }
 .note-list > p { margin: 0; padding: 34px 18px 38px; text-align: center; color: var(--muted); font-size: 12.5px; }
@@ -927,6 +928,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .doc-divider:hover::after, .doc-divider.is-dragging::after { background: var(--ink); }
 .pdf-tools { transition: opacity 260ms var(--ease), transform 260ms var(--ease); }
 .pdf-tools.is-idle { opacity: 0; transform: translateY(4px); pointer-events: none; }
+.doc-preview:focus-visible { outline-offset: -1px; }
 .doc-preview { position: absolute; inset: 0; overflow: auto; padding: 44px 48px 64px; background: var(--editor); }
 .doc-body { max-width: 72ch; margin: 0 auto; color: var(--ink); font-size: 15px; line-height: 1.75; overflow-wrap: break-word; }
 .doc-text { white-space: pre-wrap; font-family: var(--font-sans); }
@@ -1511,6 +1513,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .nb-editor .cm-line { padding: 0 12px; }
 .nb-editor .cm-gutters { display: none; }
 .nb-markdown { padding: 4px 12px; min-height: 28px; cursor: text; }
+.nb-markdown:focus-visible { outline-offset: -1px; }
 .nb-markdown .nb-empty { color: var(--muted); }
 .nb-outputs { display: flex; flex-direction: column; gap: 4px; padding: 8px 0 4px 12px; }
 .nb-out { margin: 0; max-height: 520px; overflow: auto; }
@@ -1526,7 +1529,7 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .nb-tools .icon-btn { width: 24px; height: 22px; }
 .nb-cell:hover .nb-tools, .nb-cell.is-current .nb-tools { opacity: 1; pointer-events: auto; }
 .nb-add { position: absolute; left: 66px; right: 0; bottom: -11px; display: flex; justify-content: center; gap: 8px; z-index: 2; opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
-.nb-cell:hover .nb-add { opacity: 1; pointer-events: auto; }
+.nb-cell:hover .nb-add, .nb-add:focus-within { opacity: 1; pointer-events: auto; }
 .nb-add button { height: 20px; display: flex; align-items: center; gap: 4px; padding: 0 8px; font-size: 11.5px; line-height: 1; color: var(--muted); background: var(--editor-solid, var(--editor)); border: 1px solid var(--line); }
 .nb-add button:hover { color: var(--ink); border-color: var(--dash); }
 

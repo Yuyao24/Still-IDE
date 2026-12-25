@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test'
 
 // Closing editor tabs in the browser preview (files live in localStorage there). A tab with unsaved
 // work always asks before it closes, however it's closed, including a notebook edit still waiting for
-// its debounce; a clean tab closes at once. The unsaved dot turns into the close X on hover and focus.
+// its debounce; a clean tab closes at once. The unsaved dot turns into the close X on hover.
 
 const book = (source: string) => JSON.stringify({
   cells: [{ cell_type: 'code', execution_count: null, id: 'c0', metadata: {}, outputs: [], source: [source] }],
@@ -91,7 +91,7 @@ test('a clean tab closes at once with no question', async ({ page }) => {
   await expect(prompt(page)).toBeHidden()
 })
 
-test('the unsaved dot turns into the close X on hover and keyboard focus', async ({ page }) => {
+test('the unsaved dot turns into the close X on hover, and Delete closes from the keyboard', async ({ page }) => {
   await openNotebook(page)
   await editNotebook(page, true)
   const button = closeButton(page)
@@ -108,14 +108,12 @@ test('the unsaved dot turns into the close X on hover and keyboard focus', async
   await page.mouse.move(5, 5)
   await expect(dot).toBeVisible()
   await expect(x).toBeHidden()
-  // Reached with the keyboard (Tab from the tab's name): the X.
+  // With the keyboard the tab itself closes, as safely; the X is not a stop of its own.
   await notebookTab(page).locator('.tab-select').focus()
   await page.keyboard.press('Tab')
-  await expect(button).toBeFocused()
-  await expect(x).toBeVisible()
-  await expect(dot).toBeHidden()
-  // Enter on the focused button closes safely.
-  await page.keyboard.press('Enter')
+  await expect(button).not.toBeFocused()
+  await notebookTab(page).locator('.tab-select').focus()
+  await page.keyboard.press('Delete')
   await expectPromptThenCancel(page)
 })
 

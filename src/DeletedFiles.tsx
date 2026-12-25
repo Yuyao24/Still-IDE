@@ -97,8 +97,8 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
     </div>
     <div className="full-main">
       {shown && index >= 0 && <>
-        <header className="full-main-head"><b>{shown.path}</b><span className="muted">{index ? 'Saved' : 'Last version, saved'} {savedOn(versions[index].time)}</span>
-          <button type="button" className="text-btn primary" disabled={busy} onClick={() => { void restore(shown.path) }}>Restore this version</button></header>
+        <div className="full-main-head"><b>{shown.path}</b><span className="muted">{index ? 'Saved' : 'Last version, saved'} {savedOn(versions[index].time)}</span>
+          <button type="button" className="text-btn primary" disabled={busy} onClick={() => { void restore(shown.path) }}>Restore this version</button></div>
         <div className="full-editor"><Editor key={shown.path + shown.id} path={shown.path} text={shown.text} readOnly options={{ ...options, changes: false, errors: false }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
       </>}
     </div>

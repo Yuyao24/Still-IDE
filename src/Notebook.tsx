@@ -149,6 +149,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   const [queue, setQueue] = useState<string[]>([])
   const [focusId, setFocusId] = useState<string | null>(null)
   const id = useMemo(() => 'nb-' + Math.random().toString(36).slice(2), [])
+  const cellList = useRef<HTMLDivElement>(null)
   const counter = useRef(Math.max(0, ...(book?.cells.map(cell => cell.execution_count ?? 0) ?? [0])))
   const bookRef = useRef(book)
   bookRef.current = book
@@ -286,6 +287,18 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     setFocusId(cell.id)
     if (type === 'markdown') setEditing(cell.id)
   }
+  /** Puts the keyboard in a cell: in its text, or on a Markdown cell as it reads. */
+  function focusCell(cellId: string) {
+    requestAnimationFrame(() => {
+      const cell = cellList.current?.querySelector(`[data-cell="${CSS.escape(cellId)}"]`)
+      cell?.querySelector<HTMLElement>('.nb-editor .cm-content, .nb-markdown')?.focus()
+    })
+  }
+  /** Runs a cell, or shows a Markdown cell as it reads again. `stay`: the keyboard doesn't go on to another cell. */
+  function finish(cell: Cell, stay = false) {
+    if (cell.cell_type === 'markdown') { setEditing(null); if (stay) focusCell(cell.id) } else void run([cell.id])
+  }
+  function edit(cellId: string) { setEditing(cellId); setFocusId(cellId) }
   function move(index: number, by: number) {
     update(value => {
       const cells = value.cells.slice()
@@ -370,11 +383,11 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
       <span className={'nb-status is-' + kernel}><i />{status}</span>
     </div>
     {banner}
-    <div className="nb-cells">
+    <div className="nb-cells" ref={cellList}>
       {book.cells.map((cell, index) => {
         const queued = queue.includes(cell.id)
         const running = queue[0] === cell.id && kernel === 'busy'
-        return <section key={cell.id} data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)}>
+        return <section key={cell.id} data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)} onFocus={() => setCurrent(index)}>
           <div className="nb-gutter">
             {cell.cell_type === 'code' && <>
               <button className="nb-run" title="Run this cell (Shift+Enter)" disabled={!canRun} onClick={() => { void run([cell.id]) }}><Icon glyph={running ? Square : Play} size={11} /></button>
@@ -383,13 +396,14 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
           </div>
           <div className="nb-body">
             {cell.cell_type === 'markdown' && editing !== cell.id
-              ? <div className="nb-markdown doc-markdown" onDoubleClick={() => { setEditing(cell.id); setFocusId(cell.id) }} title="Double-click to edit"
-                  dangerouslySetInnerHTML={{ __html: cell.source.trim() ? renderMarkdown(cell.source) : '<p class="nb-empty">Empty Markdown cell. Double-click to write.</p>' }} />
+              ? <div className="nb-markdown doc-markdown" role="group" aria-label="Markdown cell" aria-description="Press Enter to edit" tabIndex={0} onDoubleClick={() => edit(cell.id)} title="Double-click or press Enter to edit"
+                  onKeyDown={event => { if (event.key === 'Enter' && event.target === event.currentTarget && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { event.preventDefault(); edit(cell.id) } }}
+                  dangerouslySetInnerHTML={{ __html: cell.source.trim() ? renderMarkdown(cell.source) : '<p class="nb-empty">Empty Markdown cell. Double-click or press Enter to write.</p>' }} />
               : <CellEditor value={cell.source} autoFocus={focusId === cell.id} onFocus={() => setCurrent(index)} onChange={source => setCell(cell.id, value => ({ ...value, source }))} keys={[
-                  { key: 'Shift-Enter', run: () => { if (cell.cell_type === 'markdown') setEditing(null); else void run([cell.id]); if (index === book.cells.length - 1) insert(index + 1, 'code'); else { setCurrent(index + 1); setFocusId(book.cells[index + 1].id) } return true } },
-                  { key: 'Mod-Enter', run: () => { if (cell.cell_type === 'markdown') setEditing(null); else void run([cell.id]); return true } },
-                  { key: 'Alt-Enter', run: () => { if (cell.cell_type === 'markdown') setEditing(null); else void run([cell.id]); insert(index + 1, 'code'); return true } },
-                  { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { setEditing(null); return true } return false } },
+                  { key: 'Shift-Enter', run: () => { finish(cell); if (index === book.cells.length - 1) insert(index + 1, 'code'); else { setCurrent(index + 1); focusCell(book.cells[index + 1].id) } return true } },
+                  { key: 'Mod-Enter', run: () => { finish(cell, true); return true } },
+                  { key: 'Alt-Enter', run: () => { finish(cell); insert(index + 1, 'code'); return true } },
+                  { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { finish(cell, true); return true } return false } },
                 ]} />}
             {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} onOpen={onOpenOutput} />)}</div>}
           </div>
