@@ -229,7 +229,7 @@ test.describe('desktop', () => {
         ai_fetch_read: ({ id }) => {
           if (answered.has(id)) return new ArrayBuffer(0)
           answered.add(id)
-          return new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'It is **bold**.' } }] }) + '\n\ndata: [DONE]\n\n').buffer
+          return new TextEncoder().encode('data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'It is **bold**.' }) + '\n\ndata: {"type":"response.completed"}\n\n').buffer
         },
       }
       Object.assign(window, {

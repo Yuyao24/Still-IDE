@@ -8,7 +8,7 @@ const between = (low: number, high: number) => (value: unknown) => typeof value 
 const whole = (low: number, high: number) => (value: unknown) => Number.isInteger(value) && between(low, high)(value)
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const isObject = (value: unknown) => Boolean(value) && typeof value === 'object'
-const providers = oneOf('anthropic', 'ollama', 'github', 'openai', 'gemini', 'deepseek', 'kimi')
+const providers = oneOf('anthropic', 'ollama', 'openai', 'gemini', 'deepseek', 'kimi')
 
 /** Settings with fewer possible values than their type. The rest are checked against their default's type. */
 const allowed: Partial<Record<keyof Settings, (value: unknown) => boolean>> = {
@@ -58,6 +58,8 @@ function wholeTheme(value: unknown): Theme[] {
 export function clean(settings: Settings, defaults: Settings): Settings {
   const result = { ...settings }
   const set = (key: keyof Settings, value: unknown) => { (result as unknown as Record<string, unknown>)[key] = value }
+  // The model belongs to its provider (GitHub Models, which has closed, was one).
+  if (!usable('aiCompleteProvider', result.aiCompleteProvider, defaults)) set('aiCompleteModel', defaults.aiCompleteModel)
   for (const key of Object.keys(defaults) as (keyof Settings)[]) if (!usable(key, result[key], defaults)) set(key, defaults[key])
   result.customThemes = result.customThemes.flatMap(wholeTheme)
   result.spellWords = result.spellWords.filter(word => typeof word === 'string')

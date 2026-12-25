@@ -1,7 +1,6 @@
 // Pull requests on GitHub for this repository: read the description, the changed files and the
 // conversation, check one out locally to try it, and reply. Uses the GitHub account git is signed in
-// to (Settings → Git and GitHub), read by Rust just before each request; never the GitHub Models token from
-// Settings → AI. Signing in is needed for private repositories and for commenting; public ones can be
+// to (Settings → Git and GitHub), read by Rust just before each request. Signing in is needed for private repositories and for commenting; public ones can be
 // read without it.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'

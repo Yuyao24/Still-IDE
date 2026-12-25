@@ -6,7 +6,6 @@
     "gemini": { "hosts": ["generativelanguage.googleapis.com"], "headers": ["accept", "content-type"], "key": "gemini", "keyRequired": true },
     "deepseek": { "hosts": ["api.deepseek.com"], "headers": ["accept", "content-type"], "key": "deepseek", "keyRequired": true },
     "kimi": { "hosts": ["api.moonshot.ai"], "headers": ["accept", "content-type"], "key": "kimi", "keyRequired": true },
-    "github-models": { "hosts": ["models.github.ai"], "headers": ["accept", "content-type", "x-github-api-version"], "key": "github", "keyRequired": true },
     "github-api": {
       "hosts": ["api.github.com"],
       "headers": ["accept", "content-type", "x-github-api-version"],

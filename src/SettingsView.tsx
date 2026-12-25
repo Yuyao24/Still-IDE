@@ -13,7 +13,7 @@ import { findUpdate } from './updates'
 import { updateProblem } from './updateProblem'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
-import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, currentModel, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
+import { type CompatibleProvider, claudeModels, compatModels, compatible, currentModel, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
 import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
@@ -797,7 +797,7 @@ function AiSettingsView() {
   return <>
     <section className="settings-group">
       <h3>Assistant</h3>
-      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude, OpenAI, Gemini, DeepSeek and Kimi run on their makers' servers with your API key. GitHub Models gives your GitHub account access to GPT, Llama, DeepSeek and others. Ollama runs a model on this computer.</small></span>
+      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude, OpenAI, Gemini, DeepSeek and Kimi run on their makers' servers with your API key. Ollama runs a model on this computer.</small></span>
         <select className="field" style={{ width: 200 }} aria-label="Provider" value={settings.aiProvider} onChange={event => update({ aiProvider: event.target.value as typeof settings.aiProvider })}>
           {providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
         </select></div>
@@ -826,8 +826,7 @@ function AiSettingsView() {
         <Segmented label="Effort" value={settings.aiEffort} onChange={value => update({ aiEffort: value })} options={[{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }]} /></div>
       <p className="help">Requests go straight from Still to Anthropic with your key and are billed to your account. The key is kept in your system's keychain, not in Still's settings file.</p>
     </section>}
-    {settings.aiProvider === 'github' && <GithubSettings />}
-    {isCompatible(settings.aiProvider) && settings.aiProvider !== 'github' && <CompatibleSettings key={settings.aiProvider} provider={settings.aiProvider} />}
+    {isCompatible(settings.aiProvider) && <CompatibleSettings key={settings.aiProvider} provider={settings.aiProvider} />}
     <InlineSuggestionSettings ollama={models} />
     {settings.aiProvider === 'ollama' && <section className="settings-group">
       <h3>Ollama</h3>
@@ -843,43 +842,11 @@ function AiSettingsView() {
   </>
 }
 
-function GithubSettings() {
-  const { settings, update } = useSettings()
-  const [hasToken, setHasToken] = useState<boolean | null>(null)
-  const [draft, setDraft] = useState('')
-  const [message, setMessage] = useState('')
-  const [models, setModels] = useState<GithubModel[]>(githubFallbackModels)
-  const load = () => { void keys.status('github').then(saved => saved ? githubModels().then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
-  useEffect(() => { void keys.status('github').then(value => { setHasToken(value); if (value) load() }).catch(() => setHasToken(false)) }, [])
-  return <section className="settings-group">
-    <h3>GitHub Models</h3>
-    <form className="form-grid" onSubmit={event => {
-      event.preventDefault()
-      const token = draft
-      setDraft('')
-      void keys.set(token, 'github').then(() => { setHasToken(true); setMessage('Saved in the system keychain.'); load() })
-        .catch(error => { setMessage(notSaved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) })
-    }}>
-      <label>GitHub token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
-      <div className="flex items-center gap-2">
-        <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save token</button>
-        {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) }) }}>Remove token</button>}
-        <span className="help">{message || (hasToken ? 'A token is saved.' : 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.')}</span>
-      </div>
-    </form>
-    <div className="setting-row"><span className="setting-text"><span>Model</span><small>Models marked “tools” can act as the agent (edit files, run commands); others answer questions. Copilot plans get higher limits.</small></span>
-      <select className="field" style={{ width: 240 }} aria-label="Model" value={settings.githubModel} onChange={event => update({ githubModel: event.target.value })}>
-        {!models.some(model => model.id === settings.githubModel) && <option value={settings.githubModel}>{settings.githubModel}</option>}
-        {models.map(model => <option key={model.id} value={model.id}>{model.name}{model.publisher ? ' · ' + model.publisher : ''}{model.tools ? ' · tools' : ''}</option>)}
-      </select></div>
-  </section>
-}
-
 const providerChoices = [{ value: 'anthropic', label: 'Claude (Anthropic)' }, { value: 'openai', label: 'OpenAI' }, { value: 'gemini', label: 'Gemini (Google)' }, { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'kimi', label: 'Kimi (Moonshot)' }, { value: 'github', label: 'GitHub Models' }, { value: 'ollama', label: 'Ollama (this computer)' }] as const
+  { value: 'kimi', label: 'Kimi (Moonshot)' }, { value: 'ollama', label: 'Ollama (this computer)' }] as const
 
 /** A key and a model for OpenAI, Gemini, DeepSeek or Kimi (all speak the same chat API). */
-function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider, 'github'> }) {
+function CompatibleSettings({ provider }: { provider: CompatibleProvider }) {
   const { settings, update } = useSettings()
   const info = compatible[provider]
   const [hasKey, setHasKey] = useState<boolean | null>(null)
@@ -921,22 +888,21 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   // With a key saved for OpenAI, Gemini, DeepSeek or Kimi, list the models that key can use.
   const [fetched, setFetched] = useState<{ provider: string; models: string[] } | null>(null)
   useEffect(() => {
-    if (!isCompatible(provider) || provider === 'github') return
+    if (!isCompatible(provider)) return
     let live = true
     void keys.status(provider).then(saved => saved ? compatModels(provider) : []).then(models => { if (live && models.length) setFetched({ provider, models }) }).catch(() => {})
     return () => { live = false }
   }, [provider])
   const choices = provider === 'anthropic' ? claudeModels.map(model => ({ id: model.id, label: model.label + (model.id.includes('haiku') ? ' (fastest)' : '') }))
-    : provider === 'github' ? githubFallbackModels.map(model => ({ id: model.id, label: model.name + ' · ' + model.publisher }))
     : isCompatible(provider) ? (fetched?.provider === provider ? fetched.models : compatible[provider].models).map(name => ({ id: name, label: name + (name === compatible[provider].fast ? ' (fast)' : '') }))
     : (ollama ?? []).map(name => ({ id: name, label: name }))
   return <section className="settings-group">
     <h3>Inline suggestions</h3>
     <Toggle label="Suggest code as you type (AI)" description="Grey text appears after the caret, from a whole line to a whole function. Tab accepts it, Esc dismisses it. Word suggestions work without this." checked={settings.aiComplete} onChange={value => update({ aiComplete: value })} />
-    <div className="setting-row"><span className="setting-text"><span>Suggestions come from</span><small>Uses the key or token saved above. Ollama works offline; coding models such as qwen2.5-coder fill in the middle of code best.</small></span>
+    <div className="setting-row"><span className="setting-text"><span>Suggestions come from</span><small>Uses the key saved above. Ollama works offline; coding models such as qwen2.5-coder fill in the middle of code best.</small></span>
       <select className="field" style={{ width: 200 }} aria-label="Suggestion provider" value={provider} onChange={event => {
         const value = event.target.value as typeof provider
-        update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
+        update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
       }}>{providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></div>
     <div className="setting-row"><span className="setting-text"><span>Suggestion model</span><small>Smaller models answer faster, which matters more here than in chat.</small></span>
       <select className="field" style={{ width: 240 }} aria-label="Suggestion model" value={model} onChange={event => update({ aiCompleteModel: event.target.value })}>
