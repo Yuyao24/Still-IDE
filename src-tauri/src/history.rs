@@ -12,7 +12,7 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
@@ -48,6 +48,23 @@ pub(crate) fn key(path: &str) -> String {
 
 fn base(app: &AppHandle) -> Result<PathBuf> {
     Ok(app.path().app_data_dir().map_err(err)?.join("history"))
+}
+
+/// The history folders of a project, however its path was written: the one new copies go in (no `\\?\` and
+/// no slash at the end), then any that older versions of Still made for the path as they were given it.
+fn homes(base: &Path, root_path: &str) -> Vec<PathBuf> {
+    let mut names = vec![hash_root(&tidy_root(root_path))];
+    for variant in quarantine::root_variants(root_path) {
+        let name = hash_root(&variant);
+        if !names.contains(&name) { names.push(name) }
+    }
+    names.into_iter().map(|name| base.join(name)).collect()
+}
+
+fn tidy_root(root_path: &str) -> String {
+    let plain = crate::projects::plain(root_path);
+    let trimmed = plain.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() { plain } else { trimmed.to_owned() }
 }
 
 /// The path as history names it, so the same file always gets the same folder: `/` between its parts and,
@@ -126,34 +143,46 @@ fn older(dir: &Path, root_path: &str, path: &str) -> Vec<(u128, PathBuf)> {
 /// Every copy of a file (its tidy path), newest first: its own folder's, then those from before each
 /// file had its own.
 fn copies(base: &Path, root_path: &str, path: &str) -> Vec<(u128, PathBuf)> {
-    let project = base.join(hash_root(root_path));
-    let mut list = versions(&project.join(key(path)));
-    list.extend(older(&project.join(mangle(path)), root_path, path));
+    let mut list = Vec::new();
+    for project in homes(base, root_path) {
+        list.extend(versions(&project.join(key(path))));
+        list.extend(older(&project.join(mangle(path)), root_path, path));
+    }
     list.sort_by(|a, b| b.0.cmp(&a.0));
     list
 }
 
+/// Held while copies are added or moved, so two saves (or a save and a rename) of a file take turns.
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Makes the folder a file's new copies go in, with its record (its name doesn't give the exact path).
+fn make_folder(base: &Path, root_path: &str, path: &str) -> Result<PathBuf> {
+    let root = tidy_root(root_path);
+    let project = base.join(hash_root(&root));
+    let dir = project.join(key(path));
+    quarantine::private_dir(base)?;
+    quarantine::private_dir(&project)?;
+    quarantine::private_dir(&dir)?;
+    if quarantine::read_meta(&dir).is_none() {
+        let meta = serde_json::json!({ "root": root, "paths": [path] });
+        quarantine::write_atomic(&dir.join(META), &dir.join(format!("{META}.partial")), meta.to_string().as_bytes())?;
+    }
+    Ok(dir)
+}
+
 /// Keeps a copy of what was just saved, in owner-only folders and files. Nothing is kept for protected
 /// files or for a tab that was ever judged protected (`ever_sensitive`), for files over 2 MB, or when
-/// it equals the newest copy. Returns whether a copy was kept. One save at a time: two of the same file
-/// would otherwise write its record over each other.
+/// it equals the newest copy. Returns whether a copy was kept.
 pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, ever_sensitive: bool) -> Result<bool> {
     let path = &tidy(root_path, path)?;
     if ever_sensitive || protected(root_path, path) || contents.len() > 2 * 1024 * 1024 {
         return Ok(false);
     }
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _saving = SAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let project = base.join(hash_root(root_path));
-    let dir = project.join(key(path));
-    quarantine::private_dir(base)?;
-    quarantine::private_dir(&project)?;
-    quarantine::private_dir(&dir)?;
-    // Record which file this folder holds, since its name doesn't give the exact path.
-    if quarantine::read_meta(&dir).is_none() {
-        let meta = serde_json::json!({ "root": root_path, "paths": [path] });
-        quarantine::write_atomic(&dir.join(META), &dir.join(format!("{META}.partial")), meta.to_string().as_bytes())?;
-    }
+    let _turn = turn();
+    let dir = make_folder(base, root_path, path)?;
     let existing = copies(base, root_path, path);
     if let Some((_, newest)) = existing.first() {
         if fs::read_to_string(newest).is_ok_and(|text| text == contents) {
@@ -177,10 +206,69 @@ pub(crate) fn save_in(base: &Path, root_path: &str, path: &str, contents: &str, 
         }
     }
     // Older copies that may be another file's aren't offered, but still go after a week.
-    for (_, file) in versions(&project.join(mangle(path))).into_iter().filter(|(stamp, _)| *stamp < cutoff) {
+    let shared = homes(base, root_path).into_iter().flat_map(|project| versions(&project.join(mangle(path))));
+    for (_, file) in shared.filter(|(stamp, _)| *stamp < cutoff) {
         let _ = fs::remove_file(file);
     }
     Ok(true)
+}
+
+/// Every path with a record of its own at `from` or below it (a renamed folder), as history names them now.
+fn recorded(base: &Path, root_path: &str, from: &str) -> Vec<String> {
+    let below = format!("{from}/");
+    let mut list = vec![from.to_owned()];
+    for folder in homes(base, root_path).iter().filter_map(|project| fs::read_dir(project).ok()).flatten().flatten() {
+        for path in quarantine::read_meta(&folder.path()).map(|(_, paths)| paths).unwrap_or_default() {
+            if !path.to_lowercase().starts_with(&below.to_lowercase()) { continue }
+            let Ok(path) = tidy(root_path, &path) else { continue };
+            if path.starts_with(&below) && !list.contains(&path) { list.push(path) }
+        }
+    }
+    list
+}
+
+/// Renames or moves a project file or folder with `rename`, and its history with it. A file that is
+/// protected under its old or its new name leaves its history behind: copies an older Still made of a
+/// protected file must stay where nothing offers them and the clean-up finds them. Trouble with the history never stops the
+/// rename: copies that couldn't be moved stay under the old path.
+pub(crate) fn rename_in(base: &Path, root_path: &str, from: &str, to: &str, rename: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _turn = turn();
+    // Whose the older copies are, and what's protected, depend on what's in the project now.
+    let from = tidy(root_path, from)?;
+    let found: Vec<_> = recorded(base, root_path, &from).into_iter()
+        .filter(|path| !protected(root_path, path))
+        .map(|path| { let list = copies(base, root_path, &path); (path, list) })
+        .filter(|(_, list)| !list.is_empty()).collect();
+    rename()?;
+    for (path, list) in found {
+        let _ = carry(base, root_path, &path, &format!("{to}{}", &path[from.len()..]), list);
+    }
+    Ok(())
+}
+
+/// Moves a file's copies to its new path's folder, beside any kept for a file that was there before.
+fn carry(base: &Path, root_path: &str, old: &str, new: &str, list: Vec<(u128, PathBuf)>) -> Result<()> {
+    if protected(root_path, new) { return Ok(()) }
+    let dir = make_folder(base, root_path, &tidy(root_path, new)?)?;
+    for (mut stamp, file) in list.into_iter().rev() {
+        while dir.join(format!("{stamp}.txt")).exists() { stamp += 1 }
+        fs::rename(file, dir.join(format!("{stamp}.txt"))).map_err(err)?;
+    }
+    for left in homes(base, root_path).into_iter().map(|project| project.join(key(old))).filter(|left| *left != dir && versions(left).is_empty()) {
+        let _ = fs::remove_file(left.join(META));
+        let _ = fs::remove_dir(left);
+    }
+    Ok(())
+}
+
+/// `rename_in` for the app. While old copies are being cleaned up for too long, only the file is renamed.
+pub(crate) fn renaming(app: &AppHandle, root_path: &str, from: &str, to: &str, rename: impl FnOnce() -> Result<()>) -> Result<()> {
+    let gate = quarantine::gate(app);
+    let guard = gate.shared();
+    match base(app) {
+        Ok(base) if guard.is_ok() => rename_in(&base, root_path, from, to, rename),
+        _ => rename(),
+    }
 }
 
 /// The saved copies of a file, newest first; none for protected files.

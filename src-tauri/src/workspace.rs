@@ -321,14 +321,21 @@ pub fn create_folder(root_path: String, path: String) -> Result<()> {
     fs::create_dir_all(target).map_err(err)
 }
 
+/// Renames or moves a file or folder; its local history goes with it.
 #[tauri::command]
-pub fn rename_path(root_path: String, from: String, to: String) -> Result<()> {
-    let base = root(&root_path)?;
-    let source = resolve(&base, &from)?;
+pub async fn rename_path(app: tauri::AppHandle, root_path: String, from: String, to: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::history::renaming(&app, &root_path, &from, &to, || rename_item(&root_path, &from, &to))
+    }).await.map_err(err)?
+}
+
+pub(crate) fn rename_item(root_path: &str, from: &str, to: &str) -> Result<()> {
+    let base = root(root_path)?;
+    let source = resolve(&base, from)?;
     if source == base {
         return Err("The workspace folder itself cannot be renamed here.".into());
     }
-    let target = inside(&base, &to)?;
+    let target = inside(&base, to)?;
     if target.exists() {
         return Err("Something with this name already exists.".into());
     }
