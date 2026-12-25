@@ -19,6 +19,7 @@ mod tools;
 mod trust;
 mod config;
 mod git;
+mod git_account;
 mod packages;
 mod process;
 mod process_tree;
@@ -58,6 +59,8 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(db::Queries::default())
+        .manage(ssh::Sharing::default())
         .manage(agent::Ops::default())
         .manage(ai_http::Requests::default())
         .manage(ai_http::DeviceFlows::default())
@@ -66,6 +69,7 @@ fn main() {
         .setup(|app| {
             let store = config::Store::load(app.handle());
             trust::start(store.file());
+            git_account::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
@@ -194,6 +198,8 @@ fn main() {
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_stop,
+            terminal::terminal_drew,
+            terminal::terminal_running,
             git::git_status,
             git::git_diff,
             git::git_stage,
@@ -218,7 +224,7 @@ fn main() {
             ssh::ssh_resolve,
             ssh::ssh_browse,
             ssh::ssh_prompt_answer,
-            ssh::ssh_before_update,
+            stop_before_update,
             ssh::ssh_list,
             ssh::ssh_files,
             ssh::ssh_find_files,
@@ -243,6 +249,9 @@ fn main() {
             container::container_tests,
             db::db_tables,
             db::db_query,
+            db::db_more,
+            db::db_stop,
+            db::db_release,
             db::db_save_password,
             db::db_forget_password,
             backup::backup_write,
@@ -260,6 +269,8 @@ fn main() {
             backup::shell_integration,
             git::git_graph,
             git::git_identity,
+            git::git_identity_everywhere,
+            git_account::github_sign_in_asks,
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
@@ -285,16 +296,33 @@ fn main() {
         .expect("could not initialize Still")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                let _ = app.state::<terminal::TerminalState>().stop(None);
-                let _ = app.state::<process::Jobs>().stop_for_quit();
-                app.state::<lsp::Servers>().stop_all();
-                app.state::<notebook::Kernels>().stop_all();
-                app.state::<ssh::Forwards>().stop_all();
+                stop_programs(app);
                 ssh::shut_down(app);
                 ai_http::shut_down(app);
                 run_env::shutdown();
+                git_account::shut_down();
             }
         });
+}
+
+/// Stops everything started from Still.
+fn stop_programs(app: &tauri::AppHandle) {
+    let _ = app.state::<terminal::TerminalState>().stop(None);
+    app.state::<process::Jobs>().stop_for_quit();
+    app.state::<lsp::Servers>().stop_all();
+    app.state::<notebook::Kernels>().stop_all();
+    app.state::<ssh::Forwards>().stop_all();
+}
+
+/// Called by the page just before an update is installed. On Windows the updater closes Still
+/// straight away to run the installer, so `RunEvent::Exit` never comes; what runs is stopped here.
+/// Elsewhere Still restarts after installing, which runs the usual clean-up as well.
+#[tauri::command]
+async fn stop_before_update(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        stop_programs(&app);
+        ssh::before_update(&app);
+    }).await;
 }
 
 /// Asks Windows 11 not to round the window's corners (older Windows ignores the request).

@@ -11,7 +11,7 @@ import DOMPurify from 'dompurify'
 import { ChevronDown, ChevronUp, CirclePlay, Code2, Eraser, Play, Plus, RotateCcw, Square, Trash2, Type } from 'lucide-react'
 import { cellExtensions } from './Editor'
 import { renderMarkdown } from './Preview'
-import { desktop } from './bridge'
+import { count, desktop } from './bridge'
 import type { Theirs } from './conflicts'
 import { Icon, IconButton } from './ui'
 
@@ -81,15 +81,46 @@ function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: stri
   return <div className="nb-editor" ref={host} />
 }
 
-function OutputView({ output }: { output: Output }) {
-  if (output.output_type === 'stream') return <pre className={'nb-out nb-stream' + (output.name === 'stderr' ? ' is-err' : '')}>{joined(output.text)}</pre>
-  if (output.output_type === 'error') return <pre className="nb-out nb-error"><b>{output.ename}</b>{output.evalue ? ': ' + output.evalue : ''}{output.traceback.length ? '\n' + output.traceback.map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n') : ''}</pre>
+/** Outputs over `longOutput` lines show their first and last lines; the notebook file keeps all of them. */
+const longOutput = 100, firstLines = 10, lastLines = 5
+
+/** Where the lines after `count` line breaks begin, from the start or (exclusive end) from the end. */
+function cut(text: string, count: number, fromEnd = false) {
+  let at = fromEnd ? text.length : -1
+  for (let found = 0; found < count; found++) at = fromEnd ? text.lastIndexOf('\n', at - 1) : text.indexOf('\n', at + 1)
+  return at
+}
+
+/** Text a cell printed. `lead`: an error's name, shown in bold before the text. */
+function TextOutput({ text: whole, className, lead, onOpen }: { text: string; className: string; lead?: string; onOpen?: (text: string) => void }) {
+  const [all, setAll] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  const text = whole.endsWith('\n') ? whole.slice(0, -1) : whole
+  const lines = useMemo(() => { let found = 1; for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) found++; return found }, [text])
+  const bold = lead && <b>{lead}</b>
+  if (lines <= longOutput) return <pre className={className}>{bold}{whole}</pre>
+  // The button that was pressed goes away: focus moves to the one that takes its place.
+  const show = (next: boolean) => { setAll(next); requestAnimationFrame(() => box.current?.querySelector('button')?.focus()) }
+  const actions = <><button className="more-link" onClick={() => show(!all)}>{all ? 'Show less' : 'Show all'}</button>
+    {onOpen && <button className="more-link" onClick={() => onOpen((lead ?? '') + whole)}>Open in a tab</button>}</>
+  return <div className="nb-long" ref={box}>
+    {all ? <><div className="nb-cut"><span>{count(lines)} lines</span>{actions}</div>
+        <pre className={className} tabIndex={0} role="region" aria-label="The whole output">{bold}{whole}</pre></>
+      : <><pre className={className + ' is-part'}>{bold}{text.slice(0, cut(text, firstLines))}</pre>
+        <div className="nb-cut"><span>{count(lines - firstLines - lastLines)} lines hidden</span>{actions}</div>
+        <pre className={className + ' is-part'}>{text.slice(cut(text, lastLines, true) + 1)}</pre></>}
+  </div>
+}
+
+function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string) => void }) {
+  if (output.output_type === 'stream') return <TextOutput className={'nb-out nb-stream' + (output.name === 'stderr' ? ' is-err' : '')} text={joined(output.text)} onOpen={onOpen} />
+  if (output.output_type === 'error') return <TextOutput className="nb-out nb-error" lead={output.ename} text={(output.evalue ? ': ' + output.evalue : '') + (output.traceback.length ? '\n' + output.traceback.map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n') : '')} onOpen={onOpen} />
   const data = output.data
   if (data['image/png']) return <img className="nb-out nb-image" alt="Output" src={'data:image/png;base64,' + joined(data['image/png']).replace(/\s/g, '')} />
   if (data['image/svg+xml']) return <div className="nb-out nb-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(joined(data['image/svg+xml']), { USE_PROFILES: { svg: true } }) }} />
   if (data['text/html']) return <div className="nb-out nb-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(joined(data['text/html'])) }} />
   if (data['text/markdown']) return <div className="nb-out nb-html doc-markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(joined(data['text/markdown'])) }} />
-  return <pre className="nb-out nb-result">{joined(data['text/plain'])}</pre>
+  return <TextOutput className="nb-out nb-result" text={joined(data['text/plain'])} onOpen={onOpen} />
 }
 
 const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk', agent: 'Assistant\u2019s version', pane: 'Version from another view', restored: 'Version brought back from last time' }
@@ -104,9 +135,10 @@ const deletedCells = new Map<string, Deleted[]>()
  *  older text can't overwrite newer text (see conflicts.ts). `theirs`: other versions waiting for a
  *  choice, shown in a banner; `onResolve` keeps one (null keeps the text on screen). `registerFlush`
  *  lets the editor collect edits still waiting for the debounce before it saves, closes or replaces. */
-export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, tabId, theirs, onResolve, registerFlush }: {
+export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, tabId, theirs, onResolve, registerFlush, onOpenOutput }: {
   text: string; path: string; rootPath: string; canRun: boolean; /** Asked before Python starts. */ allow?: () => Promise<boolean>; why?: string; onChange: (text: string, base: string) => void
   tabId?: string; theirs?: Theirs[]; onResolve?: (keep: string | null) => void; registerFlush?: (tabId: string, flush: () => void) => () => void
+  /** Shows a long output in a tab of its own. */ onOpenOutput?: (text: string) => void
 }) {
   const parsed = useMemo(() => parse(text), [text])
   const [book, setBook] = useState<Book | null>(() => { const first = parse(text); return typeof first === 'string' ? null : first })
@@ -359,7 +391,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
                   { key: 'Alt-Enter', run: () => { if (cell.cell_type === 'markdown') setEditing(null); else void run([cell.id]); insert(index + 1, 'code'); return true } },
                   { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { setEditing(null); return true } return false } },
                 ]} />}
-            {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} />)}</div>}
+            {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} onOpen={onOpenOutput} />)}</div>}
           </div>
           <div className="nb-tools">
             <IconButton glyph={cell.cell_type === 'code' ? Type : Code2} label={cell.cell_type === 'code' ? 'Make this a Markdown cell' : 'Make this a code cell'} onClick={() => setCell(cell.id, value => ({ ...value, cell_type: value.cell_type === 'code' ? 'markdown' : 'code', outputs: [] }))} />
