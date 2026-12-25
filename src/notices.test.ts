@@ -1,0 +1,56 @@
+import { beforeEach, expect, test, vi } from 'vitest'
+import { notices, notify, split, watchSave, writeProblem } from './notices'
+
+const titles = () => notices.get().shown.map(id => notices.get().list.find(item => item.id === id)!.title)
+beforeEach(() => { notices.close(); notices.clear() })
+
+test('at most three are on screen, and an error gives way last', () => {
+  notify.fail('First went wrong')
+  for (const text of ['one', 'two', 'three']) notify(text)
+  expect(titles()).toEqual(['First went wrong', 'two', 'three'])
+  notify.fail('Second went wrong'); notify.fail('Third went wrong'); notify.fail('Fourth went wrong')
+  expect(titles()).toEqual(['Second went wrong', 'Third went wrong', 'Fourth went wrong'])
+  expect(notices.get().list).toHaveLength(7)
+})
+test('the same message again is counted, comes last and is new again', () => {
+  notify('one'); notices.hide(notices.get().shown[0], true)
+  expect(notices.unseen()).toBe(0)
+  notify('two'); notify('one')
+  expect(notices.get().list.map(item => [item.title, item.times])).toEqual([['one', 2], ['two', 1]])
+  expect(titles()).toEqual(['two', 'one'])
+  expect(notices.unseen()).toBe(2)
+})
+test('one that fades still counts; opening the list sees them all', () => {
+  notify('one'); notify('two')
+  notices.hide(notices.get().shown[0], false)
+  expect(notices.unseen()).toBe(2)
+  notices.open()
+  expect(notices.get().shown).toEqual([])
+  notify('three')
+  expect(notices.get().shown).toEqual([])
+  notices.close()
+  expect(notices.unseen()).toBe(0)
+})
+test('a failed save is over once it works', async () => {
+  const run = vi.fn()
+  notify.fail('app.py couldn’t be saved', { about: 'save:app.py', actions: [{ label: 'Try again', run }] })
+  notices.settle('save:app.py')
+  expect(titles()).toEqual([])
+  expect(notices.get().list[0].actions).toEqual([])
+})
+test('a save that happens by itself reports its first failure only, until it works again', async () => {
+  const fail = () => watchSave('history', Promise.reject(new Error('No space left on device (os error 28)')), 'History isn’t being kept', 'Files are fine.')
+  await fail(); await fail()
+  expect(notices.get().list.map(item => [item.title, item.detail, item.times])).toEqual([['History isn’t being kept', 'The disk is full. Files are fine.', 1]])
+  await watchSave('history', Promise.resolve(), '', '')
+  expect(titles()).toEqual([])
+  await fail()
+  expect(titles()).toEqual(['History isn’t being kept'])
+})
+test('several sentences become a title and a quieter line', () => {
+  expect(split('Saved a.py. b.py has newer edits.')).toEqual({ title: 'Saved a.py. b.py has newer edits.', detail: '' })
+  expect(split('The shell stopped. Open a new one.')).toEqual({ title: 'The shell stopped', detail: 'Open a new one.' })
+  expect(split('Which one? Pick it.')).toEqual({ title: 'Which one?', detail: 'Pick it.' })
+  expect(writeProblem('Access is denied. (os error 5)')).toBe('Still isn’t allowed to write there.')
+  expect(writeProblem(new Error('Something else'))).toBe('Something else.')
+})

@@ -3,6 +3,7 @@
 import { type RefObject, useEffect, useRef, useState } from 'react'
 import { type TrustCheck, type TrustedFolder, type Workspace, desktop, hostName, nameHost, pickFolder, ssh, trust } from './bridge'
 import { Modal } from './ui'
+import type { Notify } from './notices'
 
 export interface TrustAnswer { trusted: boolean; parent: boolean }
 
@@ -77,7 +78,7 @@ function RestrictedInfo({ button, onClose, onLeave, onTrust }: { button: RefObje
 const day = (time: number) => new Date(time).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
 /** Settings → Projects → Trusted folders. */
-export function TrustedFolders({ notify }: { notify: (message: unknown) => void }) {
+export function TrustedFolders({ notify }: { notify: Notify }) {
   const [folders, setFolders] = useState<TrustedFolder[]>([])
   const refresh = () => {
     if (!desktop) return
@@ -85,11 +86,11 @@ export function TrustedFolders({ notify }: { notify: (message: unknown) => void 
       // Servers are shown by the name the person gave them.
       if (list.some(item => item.host)) await ssh.hosts().then(({ saved, imported }) => [...saved, ...imported].forEach(host => nameHost(host.id, host.name))).catch(() => {})
       setFolders(list)
-    }).catch(notify)
+    }).catch(notify.fail)
   }
   useEffect(refresh, [])
   async function change(work: () => Promise<unknown>) {
-    try { await work() } catch (error) { notify(error) }
+    try { await work() } catch (error) { notify.fail(error) }
     refresh()
   }
   return <section className="settings-group">

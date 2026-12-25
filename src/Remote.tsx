@@ -3,6 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { ArrowRight, ArrowUp, Check, Copy, Ellipsis, ExternalLink, File, FileKey, Folder, FolderOpen, Pencil, Plug, Plus, RefreshCw, Server, SquareTerminal, Trash2, X } from 'lucide-react'
 import { type ForwardedPort, type ListeningPort, type RemoteListing, type SshHost, type SshOverview, desktop, hostLabel, nameHost, ssh } from './bridge'
 import { Icon, IconButton, Modal, type MenuEntry } from './ui'
+import type { Notify } from './notices'
 
 export const blankHost: SshHost = { id: '', name: '', host: '', user: '', port: null, identityFile: '', jump: '', forwards: [], remotePath: '', source: 'saved' }
 
@@ -235,11 +236,11 @@ interface PanelProps {
   /** For a project on a server: the server, so its ports can be forwarded here. */
   hostId?: string | null
   onOpenUrl?: (url: string) => void
-  notify?: (message: unknown) => void
+  notify?: Notify
 }
 
 /** Ports on the server reachable here: what's listening there, and what's forwarded. */
-function PortsSection({ hostId, onOpenUrl, notify }: { hostId: string; onOpenUrl: (url: string) => void; notify: (message: unknown) => void }) {
+function PortsSection({ hostId, onOpenUrl, notify }: { hostId: string; onOpenUrl: (url: string) => void; notify: Notify }) {
   const [listening, setListening] = useState<ListeningPort[] | null>(null)
   const [forwards, setForwards] = useState<ForwardedPort[]>([])
   const [port, setPort] = useState('')
@@ -254,10 +255,10 @@ function PortsSection({ hostId, onOpenUrl, notify }: { hostId: string; onOpenUrl
     setBusy(remote)
     try {
       const made = await ssh.forward(hostId, remote)
-      notify(made.localPort === remote ? `Port ${remote} on the server is now at localhost:${remote}.` : `Port ${remote} on the server is now at localhost:${made.localPort} (${remote} was taken here).`)
+      notify.done(made.localPort === remote ? `Port ${remote} on the server is now at localhost:${remote}.` : `Port ${remote} on the server is now at localhost:${made.localPort} (${remote} was taken here).`)
       setPort('')
       await refresh()
-    } catch (error) { notify(error) } finally { setBusy(null) }
+    } catch (error) { notify.fail(error) } finally { setBusy(null) }
   }
   const forwarded = new Map(forwards.map(item => [item.remotePort, item]))
   return <section className="panel-group">
@@ -266,7 +267,7 @@ function PortsSection({ hostId, onOpenUrl, notify }: { hostId: string; onOpenUrl
       <button className="port-link" onClick={() => onOpenUrl('http://localhost:' + item.localPort)} title={'Open http://localhost:' + item.localPort}>
         <span className="port-number">{item.remotePort}</span><span className="port-arrow">→</span><span>localhost:{item.localPort}</span><Icon glyph={ExternalLink} size={12} />
       </button>
-      <IconButton glyph={X} label={'Stop forwarding port ' + item.remotePort} size={12} onClick={() => { void ssh.unforward(item.id).then(refresh).catch(notify) }} />
+      <IconButton glyph={X} label={'Stop forwarding port ' + item.remotePort} size={12} onClick={() => { void ssh.unforward(item.id).then(refresh).catch(notify.fail) }} />
     </div>)}
     {listening?.filter(item => !forwarded.has(item.port)).map(item => <div key={item.port} className="port-row">
       <span className="port-number">{item.port}</span><span className="port-process">{item.process || 'listening'}</span>

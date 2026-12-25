@@ -7,6 +7,7 @@ import type { CodeCapture, TokenKind } from './Editor'
 import { useSettings } from './settings'
 import { resolve } from './themes'
 import { Icon, Modal, Segmented, Toggle } from './ui'
+import type { Notify } from './notices'
 
 type Background = 'dots' | 'paper' | 'stone' | 'ink' | 'theme' | 'none'
 const backgrounds: { value: Background; label: string }[] = [
@@ -124,7 +125,7 @@ function draw(canvas: HTMLCanvasElement, capture: CodeCapture, options: Options,
 }
 
 /** Turns the selected code into a framed image to copy or save. */
-export default function CodeShot({ capture, onClose, notify }: { capture: CodeCapture; onClose: () => void; notify: (message: unknown) => void }) {
+export default function CodeShot({ capture, onClose, notify }: { capture: CodeCapture; onClose: () => void; notify: Notify }) {
   const { settings, theme } = useSettings()
   const canvas = useRef<HTMLCanvasElement>(null)
   const [options, setOptions] = useState<Options>(() => {
@@ -152,7 +153,7 @@ export default function CodeShot({ capture, onClose, notify }: { capture: CodeCa
     try {
       const blob = await new Promise<Blob>((done, fail) => node.toBlob(value => value ? done(value) : fail(new Error('Could not create the image.')), 'image/png'))
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-      notify('Image copied to the clipboard.')
+      notify.done('Image copied to the clipboard.')
     } catch {
       notify('Copying images is not supported here. Use Save image instead.')
     }
@@ -174,8 +175,8 @@ export default function CodeShot({ capture, onClose, notify }: { capture: CodeCa
       const path = await save({ defaultPath: name + '.png', filters: [{ name: 'PNG image', extensions: ['png'] }] })
       if (!path) return
       await invoke('save_png', { path: path.toLowerCase().endsWith('.png') ? path : path + '.png', data })
-      notify('Saved ' + fileName(path.replace(/\\/g, '/')))
-    } catch (error) { notify(error) }
+      notify.done('Saved ' + fileName(path.replace(/\\/g, '/')))
+    } catch (error) { notify.fail(error) }
   }
 
   return <Modal title="Code image" onClose={onClose} wide className="shot-sheet">

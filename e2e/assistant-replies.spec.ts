@@ -83,17 +83,17 @@ test('a reply that is cut off says so', async ({ page }) => {
   await page.evaluate(() => window.reply(['The answer ', 'is'], { end: 'closes' }))
   await ask(page)
   await expect(page.locator('.chat-text')).toHaveText('The answer is')
-  await expect(page.getByRole('alert')).toContainText('This reply is incomplete: the connection to OpenAI dropped')
+  await expect(page.locator('.chat').getByRole('alert')).toContainText('This reply is incomplete: the connection to OpenAI dropped')
   await ask(page, 'continue')
   await expect(page.locator('.chat-text').last()).toHaveText('Done.')
-  await expect(page.getByRole('alert')).toHaveCount(1)
+  await expect(page.locator('.chat').getByRole('alert')).toHaveCount(1)
 })
 
 test('the step limit is said', async ({ page }) => {
   await start(page)
   await page.evaluate(() => { for (let n = 0; n < 20; n++) window.tool('list_files', {}) })
   await ask(page)
-  await expect(page.getByRole('alert')).toContainText('limit of 16 steps')
+  await expect(page.locator('.chat').getByRole('alert')).toContainText('limit of 16 steps')
   expect(await page.evaluate(() => window.chatRequests)).toBe(16)
 })
 
@@ -124,7 +124,7 @@ test('Stop keeps the focus in the chat', async ({ page }) => {
   await expect(page.locator('.chat-text')).toHaveText('Working on')
   await page.getByRole('button', { name: 'Stop' }).focus()
   await page.keyboard.press('Enter')
-  await expect(page.getByRole('alert')).toHaveText('Stopped.')
+  await expect(page.locator('.chat').getByRole('alert')).toHaveText('Stopped.')
   await expect(box(page)).toBeFocused()
 })
 

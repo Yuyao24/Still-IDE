@@ -195,6 +195,8 @@ fn main() {
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_stop,
+            terminal::terminal_drew,
+            terminal::terminal_running,
             git::git_status,
             git::git_diff,
             git::git_stage,
@@ -219,7 +221,7 @@ fn main() {
             ssh::ssh_resolve,
             ssh::ssh_browse,
             ssh::ssh_prompt_answer,
-            ssh::ssh_before_update,
+            stop_before_update,
             ssh::ssh_list,
             ssh::ssh_files,
             ssh::ssh_find_files,
@@ -286,17 +288,33 @@ fn main() {
         .expect("could not initialize Still")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                let _ = app.state::<terminal::TerminalState>().stop(None);
-                let _ = app.state::<process::Jobs>().stop_for_quit();
-                ai::stop_commands();
-                app.state::<lsp::Servers>().stop_all();
-                app.state::<notebook::Kernels>().stop_all();
-                app.state::<ssh::Forwards>().stop_all();
+                stop_programs(app);
                 ssh::shut_down(app);
                 ai_http::shut_down(app);
                 run_env::shutdown();
             }
         });
+}
+
+/// Stops everything started from Still.
+fn stop_programs(app: &tauri::AppHandle) {
+    let _ = app.state::<terminal::TerminalState>().stop(None);
+    app.state::<process::Jobs>().stop_for_quit();
+    ai::stop_commands();
+    app.state::<lsp::Servers>().stop_all();
+    app.state::<notebook::Kernels>().stop_all();
+    app.state::<ssh::Forwards>().stop_all();
+}
+
+/// Called by the page just before an update is installed. On Windows the updater closes Still
+/// straight away to run the installer, so `RunEvent::Exit` never comes; what runs is stopped here.
+/// Elsewhere Still restarts after installing, which runs the usual clean-up as well.
+#[tauri::command]
+async fn stop_before_update(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        stop_programs(&app);
+        ssh::before_update(&app);
+    }).await;
 }
 
 /// Asks Windows 11 not to round the window's corners (older Windows ignores the request).
