@@ -1,16 +1,43 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CaseSensitive, ChevronDown, ChevronRight, Regex, WholeWord, X } from 'lucide-react'
-import { type SearchOptions, type SearchResult, fileName, parentPath } from './bridge'
+import { type SearchMore, type SearchOptions, type SearchResult, count, fileName, parentPath } from './bridge'
 import { FileIcon, Icon, IconButton } from './ui'
 
 interface Props {
-  search: (query: string, options: SearchOptions) => Promise<SearchResult>
+  search: (query: string, options: SearchOptions, more?: SearchMore) => Promise<SearchResult>
   remote: boolean
   focusKey: number
   onOpen: (path: string, line: number, column: number, length: number) => void
   seed?: { query: string; key: number; /** Search only in this folder. */ folder?: string } | null
   /** The search was cleared: the seed no longer stands, nor its folder. */
   onClear: () => void
+}
+
+const MAX_MATCHES = 2000
+
+/** The results so far and the next ones, as one. */
+export function joined(first: SearchResult, next: SearchResult, more: SearchMore): SearchResult {
+  const all = first.matches.concat(next.matches)
+  const matches = all.slice(0, MAX_MATCHES)
+  const full = all.length >= MAX_MATCHES
+  const large = 'only' in more
+  const rest = full ? null : large ? first.rest : next.rest
+  return {
+    matches, files: new Set(matches.map(match => match.path)).size,
+    truncated: full || !!rest || next.truncated,
+    // Large files were counted when they were left out.
+    scanned: (first.scanned ?? 0) + (large ? 0 : next.scanned ?? 0),
+    rest,
+    large: full || large ? [] : (first.large ?? []).concat(next.large ?? []),
+  }
+}
+
+export function summary(result: SearchResult, folder: string) {
+  const place = folder ? ' in ' + fileName(folder) : ''
+  const { matches, files, rest, scanned = 0, large = [] } = result
+  if (!matches.length) return 'No results' + (rest ? place + ' so far' : folder || scanned <= large.length ? place : ` in ${count(scanned - large.length)} ${scanned - large.length === 1 ? 'file' : 'files'}`)
+  // Without a place to go on, it stopped because there were too many.
+  return `${count(matches.length)}${result.truncated && !rest ? '+' : ''} ${matches.length === 1 ? 'result' : 'results'} in ${count(files)} ${files === 1 ? 'file' : 'files'}${place}${rest ? ' so far' : ''}`
 }
 
 export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }: Props) {
@@ -23,6 +50,7 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }:
   const input = useRef<HTMLInputElement>(null)
   const folder = seed?.folder ?? ''
   const request = useRef(0)
+  const notes = useRef<HTMLDivElement>(null)
 
   useEffect(() => { input.current?.focus(); input.current?.select() }, [focusKey])
   useEffect(() => { if (seed && (seed.query || seed.folder)) { setQuery(seed.query); requestAnimationFrame(() => { input.current?.focus(); input.current?.select() }) } }, [seed?.key])
@@ -41,6 +69,20 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }:
     return () => clearTimeout(timer)
   }, [query, options, search, remote, folder])
 
+  /** Keep searching, or search the large files too: the results join the ones already there. */
+  function goOn(more: SearchMore) {
+    if (busy || !result) return
+    const id = ++request.current
+    setBusy(true)
+    search(query, folder ? { ...options, folder } : options, more).then(found => {
+      if (id !== request.current) return
+      // The line that was pressed goes away.
+      if (notes.current?.contains(document.activeElement)) input.current?.focus({ preventScroll: true })
+      setResult(joined(result, found, more)); setError('')
+    }).catch(failure => { if (id === request.current) setError(String(failure)) })
+      .finally(() => { if (id === request.current) setBusy(false) })
+  }
+
   const groups = useMemo(() => {
     const map = new Map<string, SearchResult['matches']>()
     for (const match of result?.matches ?? []) map.set(match.path, [...(map.get(match.path) ?? []), match])
@@ -51,14 +93,14 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }:
     <IconButton glyph={glyph} size={15} label={label} className={'small' + (options[key] ? ' is-on' : '')} aria-pressed={options[key]}
       onClick={() => setOptions(value => ({ ...value, [key]: !value[key] }))} />
 
-  function preview(text: string, column: number) {
-    const start = Math.max(0, column - 1)
+  function preview(text: string, column: number, skipped = 0) {
+    const start = Math.max(0, column - 1 - skipped)
     let length = query.length
     if (options.regex) {
       try { length = new RegExp(query, options.caseSensitive ? '' : 'i').exec(text.slice(start))?.[0].length ?? query.length } catch { /* invalid */ }
     }
     const head = text.slice(Math.max(0, start - 14), start).trimStart()
-    return <><span>{start > 14 ? '…' : ''}{head}</span><mark>{text.slice(start, start + length)}</mark><span>{text.slice(start + length)}</span></>
+    return <><span>{start > 14 || skipped ? '…' : ''}{head}</span><mark>{text.slice(start, start + length)}</mark><span>{text.slice(start + length)}</span></>
   }
 
   return <>
@@ -75,9 +117,15 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }:
         </div>
       </div>
       <p className="help mt-1.5" aria-live="polite">
-        {busy ? 'Searching…' : error ? error : result ? (result.matches.length ? `${result.matches.length}${result.truncated ? '+' : ''} results in ${result.files} ${result.files === 1 ? 'file' : 'files'}${folder ? ' in ' + fileName(folder) : ''}` : 'No results' + (folder ? ' in ' + fileName(folder) : '')) : ''}
+        {busy ? 'Searching…' : error ? error : result ? summary(result, folder) : ''}
       </p>
     </div>
+    {result && !!(result.rest || result.large?.length) && <div ref={notes} className="search-notes" role="status">
+      {!!result.rest && <p>Stopped after {count(result.scanned ?? 0)} files.
+        <button type="button" className="more-link" aria-disabled={busy} onClick={() => goOn({ rest: result.rest })}>Keep searching</button></p>}
+      {!!result.large?.length && <p>{count(result.large.length)} {result.large.length === 1 ? 'file over 1 MB was' : 'files over 1 MB were'} left out.
+        <button type="button" className="more-link" aria-disabled={busy} onClick={() => goOn({ only: result.large! })}>Search {result.large.length === 1 ? 'it' : 'them'} too</button></p>}
+    </div>}
     <div className="tree-scroll search-results">
       {groups.map(([path, matches]) => {
         const open = !collapsed.has(path)
@@ -88,7 +136,7 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }:
           </button>
           {open && matches.map(match => <button key={match.line + ':' + match.column} className="search-hit" title={'Line ' + match.line}
             onClick={() => onOpen(match.path, match.line, match.column, options.regex ? 0 : query.length)}>
-            <span className="search-line">{match.line}</span><span className="search-preview">{preview(match.preview, match.column)}</span>
+            <span className="search-line">{match.line}</span><span className="search-preview">{preview(match.preview, match.column, match.skipped)}</span>
           </button>)}
         </div>
       })}

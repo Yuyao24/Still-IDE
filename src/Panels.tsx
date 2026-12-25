@@ -3,8 +3,9 @@ import {
   ArrowDownToLine, ArrowUpFromLine, Box, Braces, ChevronDown, ChevronRight, CircleAlert, CodeXml, FilePlus2, Folder, FolderOpen, FolderPlus,
   GitBranch, GitCommitHorizontal, GitPullRequestArrow, History, Minus, Package, Plus, RefreshCw, Search, Server, Undo2, type LucideIcon,
 } from 'lucide-react'
-import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, history as gitHistory, parentPath } from './bridge'
+import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, count, desktop, fileName, history as gitHistory, parentPath } from './bridge'
 import { FileIcon, Icon, IconButton, SpinButton, useExitAnimation } from './ui'
+import { bestFiles, score, type Finder } from './fileFinder'
 import { stillFileHint } from './sensitive'
 import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
 
@@ -375,22 +376,24 @@ export interface PaletteItem {
   action: () => void
 }
 
-function score(term: string, candidate: string) {
-  const text = candidate.toLowerCase()
-  if (!term) return 0
-  const exact = text.indexOf(term)
-  if (exact >= 0) return exact
-  let offset = 0
-  for (const character of term) {
-    offset = text.indexOf(character, offset) + 1
-    if (!offset) return Infinity
-  }
-  return 100 + offset
+interface PaletteProps {
+  commands: PaletteItem[]
+  files: Entry[]
+  /** What Quick open finds beyond `files`, in a large project. */
+  finder: Finder
+  onMore: () => void
+  onOpen: (path: string) => void
+  start: string
+  onClose: () => void
+  symbols?: (query: string) => Promise<PaletteItem[]>
 }
 
-export function Palette({ commands, files, start, onClose, symbols }: { commands: PaletteItem[]; files: PaletteItem[]; start: string; onClose: () => void; symbols?: (query: string) => Promise<PaletteItem[]> }) {
+export function Palette({ commands, files, finder, onMore, onOpen, start, onClose, symbols }: PaletteProps) {
   const [query, setQuery] = useState(start)
-  const [index, setIndex] = useState(0)
+  // The chosen row, by name: files that join the list later must not move the choice to another one.
+  const [picked, setPicked] = useState<string | null>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const more = useRef<HTMLButtonElement>(null)
   const active = useRef<HTMLButtonElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop, 140)
@@ -410,8 +413,13 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
     .filter(item => item.score < Infinity).sort((a, b) => a.score - b.score).slice(0, 70).map(({ item }) => item)
   const symbolMatches = onlySymbols ? found?.items ?? [] : []
   const commandMatches = onlySymbols ? [] : filtered(commands)
-  const fileMatches = onlyCommands || onlySymbols ? [] : filtered(files)
+  const onlyFiles = !onlyCommands && !onlySymbols
+  const paths = useMemo(() => files.map(file => file.path).concat(finder.files), [files, finder.files])
+  const best = useMemo(() => onlyFiles ? bestFiles(paths, term, 70) : [], [paths, term, onlyFiles])
+  const fileMatches: PaletteItem[] = best.map(path => ({ id: path, label: fileName(path), detail: parentPath(path), path, action: () => onOpen(path) }))
   const items = onlySymbols ? symbolMatches : onlyCommands ? commandMatches : fileMatches.concat(commandMatches)
+  const nameOf = (item: PaletteItem) => (item.path ? 'file ' : 'command ') + item.id
+  const index = Math.max(0, items.findIndex(item => nameOf(item) === picked))
   useEffect(() => { active.current?.scrollIntoView({ block: 'nearest' }) }, [index])
   function choose(item: PaletteItem) {
     onClose()
@@ -423,7 +431,7 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
       {values.map((item, number) => {
         const selected = offset + number === index
         return <button id={'palette-option-' + (offset + number)} key={item.id} ref={selected ? active : undefined} className={'palette-result' + (selected ? ' is-selected' : '')}
-          onMouseMove={() => setIndex(offset + number)} onClick={() => choose(item)} role="option" aria-selected={selected} tabIndex={-1}>
+          onMouseMove={() => setPicked(nameOf(item))} onClick={() => choose(item)} role="option" aria-selected={selected} tabIndex={-1}>
           {item.path ? <FileIcon path={item.path} /> : item.icon && <Icon glyph={item.icon} />}
           <span className="shrink-0">{item.label}</span>
           {item.detail && <small>{item.detail}</small>}
@@ -436,24 +444,34 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
     <section className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
       <div className="palette-input">
         <Icon glyph={Search} size={17} />
-        <input autoFocus spellCheck={false} placeholder="Type a file name or command…" value={query} onChange={event => { setQuery(event.target.value); setIndex(0) }}
+        <input ref={input} autoFocus spellCheck={false} placeholder="Type a file name or command…" value={query} onChange={event => { setQuery(event.target.value); setPicked(null) }}
           role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="palette-results" aria-label="Search files and commands"
           aria-activedescendant={items[index] ? 'palette-option-' + index : undefined}
           onKeyDown={event => {
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-              event.preventDefault(); if (items.length) setIndex(value => (value + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length)
+              event.preventDefault(); if (items.length) setPicked(nameOf(items[(index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]))
             } else if (event.key === 'Enter' && items[index]) {
               event.preventDefault(); choose(items[index])
             } else if (event.key === 'Escape') onClose()
-            else if (event.key === 'Tab') event.preventDefault()
+            else if (event.key === 'Tab') { event.preventDefault(); more.current?.focus() }
           }} />
         <button onClick={onClose} title="Close palette" tabIndex={-1}><kbd>Esc</kbd></button>
       </div>
-      <div id="palette-results" className="palette-results" role="listbox">
-        {rows(symbolMatches, 'Symbols', 0)}
-        {rows(fileMatches, 'Files', 0)}
-        {rows(commandMatches, 'Commands', fileMatches.length)}
-        {!items.length && <p className="help p-3">{onlySymbols ? (!term ? 'Type the name of a function, class or variable.' : found?.query === term ? 'No symbols match.' : 'Searching…') : 'No matching files or commands.'}</p>}
+      <div className="palette-results">
+        <div id="palette-results" role="listbox" aria-label="Results">
+          {rows(symbolMatches, 'Symbols', 0)}
+          {rows(fileMatches, 'Files', 0)}
+          {rows(commandMatches, 'Commands', fileMatches.length)}
+        </div>
+        {!items.length && !(onlyFiles && finder.state === 'looking') && <p className="help p-3">{onlySymbols ? (!term ? 'Type the name of a function, class or variable.' : found?.query === term ? 'No symbols match.' : 'Searching…') : 'No matching files or commands.'}</p>}
+        {onlyFiles && finder.state !== 'done' && <p className="more-note" role="status">
+          {finder.state === 'looking' ? 'Looking through the rest of this project…' : <>
+            {finder.state === 'stopped' ? `Looked through the first ${count(finder.looked)} files.` : 'Couldn’t look through the rest of this project.'}
+            <button ref={more} type="button" className="more-link" onClick={() => { input.current?.focus(); onMore() }}
+              onKeyDown={event => { if (event.key === 'Tab') { event.preventDefault(); input.current?.focus() } else if (event.key === 'Escape') onClose() }}>
+              {finder.state === 'stopped' ? 'Keep looking' : 'Try again'}</button>
+          </>}
+        </p>}
       </div>
       <div className="palette-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> Navigate <kbd className="ml-2">↵</kbd> Open</span><span><kbd>&gt;</kbd> Commands <kbd className="ml-2">#</kbd> Symbols</span></div>
     </section>
