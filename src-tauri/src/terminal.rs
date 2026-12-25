@@ -170,7 +170,11 @@ pub async fn terminal_start(
                 cmd.args(args);
                 cmd
             }
-            None => local_shell(shell),
+            None => {
+                let mut cmd = local_shell(shell);
+                for (key, value) in crate::git_account::terminal_env(&cwd) { cmd.env(key, value); }
+                cmd
+            }
         };
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");

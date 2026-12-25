@@ -19,6 +19,7 @@ mod tools;
 mod trust;
 mod config;
 mod git;
+mod git_account;
 mod packages;
 mod process;
 mod process_tree;
@@ -58,6 +59,7 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(db::Queries::default())
         .manage(agent::Ops::default())
         .manage(ai_http::Requests::default())
         .manage(ai_http::DeviceFlows::default())
@@ -66,6 +68,7 @@ fn main() {
         .setup(|app| {
             let store = config::Store::load(app.handle());
             trust::start(store.file());
+            git_account::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
@@ -238,6 +241,9 @@ fn main() {
             container::container_tests,
             db::db_tables,
             db::db_query,
+            db::db_more,
+            db::db_stop,
+            db::db_release,
             db::db_save_password,
             db::db_forget_password,
             backup::backup_write,
@@ -255,6 +261,8 @@ fn main() {
             backup::shell_integration,
             git::git_graph,
             git::git_identity,
+            git::git_identity_everywhere,
+            git_account::github_sign_in_asks,
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
@@ -288,6 +296,7 @@ fn main() {
                 ssh::shut_down(app);
                 ai_http::shut_down(app);
                 run_env::shutdown();
+                git_account::shut_down();
             }
         });
 }

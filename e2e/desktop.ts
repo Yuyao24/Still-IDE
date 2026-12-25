@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test'
 // memory, and a command can be held (window.hold) and let go (window.release), so a test can act while
 // it runs. What the real commands do is tested in src-tauri.
 
-declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
+declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string; answers: Record<string, (args: Record<string, string>) => unknown> } }
 
 export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string | null, restored?: string) {
   const selected = Object.keys(files).at(-1)!
@@ -25,6 +25,8 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     const failing = new Map<string, string>()
     window.fail = (command, error) => { if (error === null) failing.delete(command); else failing.set(command, error) }
     window.branch = null
+    // What a test wants a command to answer, instead of what's below.
+    window.answers ??= {}
     // A path whose file isn't text any more.
     window.notText = ''
     const entries = () => Object.keys(window.disk).map(path => ({ path, name: path, directory: false }))
@@ -94,7 +96,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
         transformCallback: () => ++calls, unregisterCallback: () => {}, convertFileSrc: (path: string) => path,
         invoke: async (command: string, args: Args) => {
           if (failing.has(command)) throw new Error(failing.get(command))
-          const result = commands[command]?.(args) ?? null
+          const result = await (window.answers[command] ?? commands[command])?.(args) ?? null
           const gate = gates.get(command)
           if (gate) { gate.waiting = true; await gate.promise }
           window.calls[command] = (window.calls[command] ?? 0) + 1
