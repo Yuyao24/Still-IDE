@@ -9,7 +9,7 @@
 
 ; Uninstalling from Windows' own Installed Apps: Still first takes away what this uninstaller doesn't
 ; know about, the still command and the "Open with Still" entries. If the box to delete Still's data is
-; ticked, the saved passwords and API keys in Credential Manager go too. Nothing is touched when this
+; ticked, the saved passwords and API keys in Credential Manager go too, and Git gets back the settings Still changed for all commits. Nothing is touched when this
 ; runs for an update. If an entry can't be removed, uninstalling goes on.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1

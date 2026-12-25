@@ -108,15 +108,28 @@ pub async fn uninstall_plan() -> Result<Vec<PlanItem>> {
             Ok(None) => {}
             Err(error) => say("remove", format!("Saved API keys, database passwords and run variables, if there are any. {error}")),
         }
-        say("keep", "Your GitHub sign-in, which Git keeps".into());
+        let (undone, sign_in_stays) = crate::git_account::describe_uninstall();
+        for detail in undone { say("remove", detail); }
+        if sign_in_stays { say("keep", "Your GitHub sign-in, which Git keeps".into()); }
         Ok(items)
     })
     .await
     .map_err(err)?
 }
 
-/// Whether removing the saved passwords and keys failed before: asked again, Still goes on without that.
-static SECRETS_FAILED: AtomicBool = AtomicBool::new(false);
+/// What only Still can do, before its files go: put Git's settings back, and remove the saved passwords and
+/// keys. One failing doesn't keep the other from being done.
+fn take_back() -> Result<()> {
+    let git = crate::git_account::before_uninstall().map_err(|error| format!("Git’s settings or the GitHub sign-in couldn’t be put back: {error}"));
+    let secrets = crate::saved_secrets::remove().map_err(|error| format!("The saved passwords and API keys couldn’t all be removed: {error}"));
+    match (git, secrets) {
+        (Err(git), Err(secrets)) => Err(format!("{git} {secrets}")),
+        (git, secrets) => git.and(secrets),
+    }
+}
+
+/// Whether that failed before: asked again, Still goes on without it.
+static TAKING_BACK_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 pub async fn uninstall_start(app: AppHandle, confirm: String) -> Result<()> {
@@ -124,10 +137,10 @@ pub async fn uninstall_start(app: AppHandle, confirm: String) -> Result<()> {
         return Err("Type uninstall to confirm.".into());
     }
     // While Still is here to say so if it doesn't work. On its own thread: a keyring may ask to be unlocked.
-    if !SECRETS_FAILED.load(Ordering::Relaxed) {
-        if let Err(error) = tauri::async_runtime::spawn_blocking(crate::saved_secrets::remove).await.map_err(err)? {
-            SECRETS_FAILED.store(true, Ordering::Relaxed);
-            return Err(format!("The saved passwords and API keys couldn’t all be removed, so Still wasn’t uninstalled. {error} Choose Quit and uninstall again to go on without that."));
+    if !TAKING_BACK_FAILED.load(Ordering::Relaxed) {
+        if let Err(error) = tauri::async_runtime::spawn_blocking(take_back).await.map_err(err)? {
+            TAKING_BACK_FAILED.store(true, Ordering::Relaxed);
+            return Err(format!("Still wasn’t uninstalled. {error} Choose Quit and uninstall again to go on without that."));
         }
     }
     let dir = work_dir()?;
@@ -167,8 +180,15 @@ pub fn before_uninstall_mode() -> bool {
     }
     #[cfg(windows)]
     crate::backup::remove_shell_integration();
-    if arguments.any(|argument| argument == "--saved-secrets") && crate::saved_secrets::remove().is_err() {
-        std::process::exit(1);
+    if arguments.any(|argument| argument == "--saved-secrets") {
+        // The same folder the app itself uses there (see `config::Store::load`).
+        #[cfg(windows)]
+        if let Some(folder) = std::env::var_os("APPDATA") {
+            crate::git_account::start(&PathBuf::from(folder).join("dev.still.editor").join("config.json"));
+        }
+        if take_back().is_err() {
+            std::process::exit(1);
+        }
     }
     true
 }

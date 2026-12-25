@@ -144,7 +144,7 @@ touches your code**.
 | The app itself (installed program, `.app` bundle, `.deb` package or `~/.local/bin/still-ide`) | Your projects folder and every project in it |
 | Start menu, desktop and application-menu entries, icons | Projects you created or opened elsewhere |
 | Uninstall registry entries (Windows) | Your SSH keys and everything in `~/.ssh` |
-| Saved API keys, database passwords and run variables (Windows Credential Manager, macOS Keychain, Linux keyring) | Your GitHub sign-in, which Git keeps |
+| Saved API keys, database passwords and run variables (Windows Credential Manager, macOS Keychain, Linux keyring) | Your GitHub sign-in, if it is in Git’s own password store |
 | The `still` command and, on Windows, the “Open with Still” entries | |
 | Settings, custom themes and saved servers (`config.json`) | Git, Python, Java, Node and other tools |
 | Web view storage, caches and logs | The Still source folder (unless you ask, see below) |
@@ -182,7 +182,9 @@ powershell -ExecutionPolicy Bypass -File uninstall\uninstall.ps1
 The script shows the same list and asks for confirmation. On Linux, removing a
 `.deb` or `.rpm` package asks for your password, and saved run variables are only
 found if `secret-tool` is installed; uninstalling from inside Still always finds
-them.
+them. The scripts don't put back Git settings: if you chose **All commits** for
+your name or signing, switch back to **Commits in Still** first, or uninstall
+from inside Still.
 
 Windows also lists Still under **Settings → Apps**. That removes the program, the
 `still` command and the “Open with Still” entries. It keeps settings, saved
