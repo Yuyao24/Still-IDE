@@ -29,47 +29,103 @@ struct Session {
     running: Box<dyn Fn() -> Running + Send>,
 }
 
-/// How much output the window may still have to draw before a program's next output waits.
+/// How much output the window may still have to draw before the next is held back.
 const WAITING: usize = 512 * 1024;
+/// The most output in one message. Every message costs the window about as much as drawing many kilobytes,
+/// and Windows hands output over in pieces of at most 4 KB, so they are put together.
+const PIECE: usize = 128 * 1024;
+/// While the window still draws, how long a small piece waits for more to go with it.
+const GATHER: Duration = Duration::from_millis(8);
 /// A window that has stopped answering holds a program up no longer than this at a time.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Where a terminal's output goes: raw bytes, in order, then its exit code as JSON (null if it has none).
+/// A thread of its own sends them, so what is printed while the window is busy goes together.
 pub struct Output {
-    channel: Channel<InvokeResponseBody>,
-    waiting: Mutex<usize>,
-    drawn: Condvar,
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Printed, but not sent yet.
+    pending: Vec<u8>,
+    /// Sent, but not drawn yet.
+    waiting: usize,
+    /// How the terminal ended, once it has.
+    end: Option<Option<u32>>,
+    /// Nobody looks at it any more.
+    closed: bool,
 }
 
 impl Output {
     fn new(channel: Channel<InvokeResponseBody>) -> Arc<Output> {
-        Arc::new(Output { channel, waiting: Mutex::new(0), drawn: Condvar::new() })
+        let output = Arc::new(Output { queue: Mutex::default(), changed: Condvar::new() });
+        let sender = output.clone();
+        thread::spawn(move || {
+            while let Some(message) = sender.next() {
+                let last = matches!(message, InvokeResponseBody::Json(_));
+                let _ = channel.send(message);
+                if last { break; }
+            }
+        });
+        output
     }
 
-    /// Sends output. `wait`: first lets the window catch up, so a program that prints faster than it can
-    /// draw is slowed down instead of filling the memory.
-    fn send(&self, bytes: Vec<u8>, wait: bool) {
-        if let Ok(waiting) = self.waiting.lock() {
-            let (mut waiting, late) = match self.drawn.wait_timeout_while(waiting, PATIENCE, |waiting| wait && *waiting >= WAITING) {
-                Ok((waiting, result)) => (waiting, result.timed_out()),
-                Err(_) => return,
-            };
-            // What a window that doesn't answer still has to draw is forgotten, or every next chunk would wait too.
-            if late { *waiting = 0; }
-            *waiting += bytes.len();
+    /// The next message for the window, when it is time for it. None once the terminal is closed.
+    fn next(&self) -> Option<InvokeResponseBody> {
+        let queue = self.queue.lock().ok()?;
+        let queue = self.changed.wait_while(queue, |queue| !queue.closed && queue.pending.is_empty() && queue.end.is_none()).ok()?;
+        // With nothing left to draw, output goes at once: typed letters show without a delay.
+        let (queue, _) = self.changed.wait_timeout_while(queue, GATHER, |queue| {
+            !queue.closed && queue.end.is_none() && queue.waiting > 0 && queue.pending.len() < PIECE
+        }).ok()?;
+        let (mut queue, late) = self.changed.wait_timeout_while(queue, PATIENCE, |queue| {
+            !queue.closed && !queue.pending.is_empty() && queue.waiting >= WAITING
+        }).ok()?;
+        if queue.closed { return None; }
+        // What a window that doesn't answer still has to draw is forgotten, or every next piece would wait too.
+        if late.timed_out() { queue.waiting = 0; }
+        if queue.pending.is_empty() {
+            let code = queue.end?;
+            return Some(InvokeResponseBody::Json(serde_json::json!({ "code": code }).to_string()));
         }
-        let _ = self.channel.send(InvokeResponseBody::Raw(bytes));
+        let size = queue.pending.len().min(PIECE);
+        let rest = queue.pending.split_off(size);
+        let piece = std::mem::replace(&mut queue.pending, rest);
+        queue.waiting += size;
+        drop(queue);
+        self.changed.notify_all();
+        Some(InvokeResponseBody::Raw(piece))
+    }
+
+    /// Takes output to send. `wait`: first lets the window catch up, so a program that prints faster than
+    /// it can draw is slowed down instead of filling the memory.
+    fn send(&self, bytes: &[u8], wait: bool) {
+        let Ok(queue) = self.queue.lock() else { return };
+        let Ok(mut queue) = self.changed.wait_while(queue, |queue| wait && !queue.closed && queue.pending.len() >= PIECE) else { return };
+        if queue.closed { return; }
+        queue.pending.extend_from_slice(bytes);
+        drop(queue);
+        self.changed.notify_all();
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Queue)) {
+        if let Ok(mut queue) = self.queue.lock() { change(&mut queue); }
+        self.changed.notify_all();
     }
 
     fn drew(&self, size: usize) {
-        if let Ok(mut waiting) = self.waiting.lock() {
-            *waiting = waiting.saturating_sub(size);
-        }
-        self.drawn.notify_all();
+        self.change(|queue| queue.waiting = queue.waiting.saturating_sub(size));
     }
 
     fn ended(&self, code: Option<u32>) {
-        let _ = self.channel.send(InvokeResponseBody::Json(serde_json::json!({ "code": code }).to_string()));
+        self.change(|queue| queue.end = Some(code));
+    }
+
+    /// Nobody reads the rest: a program waiting to print it goes on, and ends.
+    fn close(&self) {
+        self.change(|queue| { queue.closed = true; queue.pending = Vec::new(); });
     }
 }
 
@@ -87,13 +143,12 @@ fn dimensions(cols: u16, rows: u16) -> PtySize {
 
 impl TerminalState {
     pub fn stop(&self, id: Option<&str>) -> Result<()> {
-        // Nobody reads the rest: a program waiting to print it goes on, and ends.
         if let Ok(mut outputs) = self.outputs.lock() {
-            for (_, output) in outputs.iter().filter(|(key, _)| id.is_none_or(|id| id == key.as_str())) {
-                output.drew(usize::MAX);
+            match id {
+                Some(id) => if let Some(output) = outputs.remove(id) { output.close(); },
+                // When all are stopped the window stays, and is told that they ended.
+                None => outputs.values().for_each(|output| output.drew(usize::MAX)),
             }
-            // (When all are stopped the window stays, and is told that they ended.)
-            if let Some(id) = id { outputs.remove(id); }
         }
         let mut sessions = self.sessions.lock().map_err(err)?;
         let ids: Vec<String> = match id {
@@ -115,7 +170,7 @@ impl TerminalState {
     /// Output from a terminal on a server. It never waits: the connection carries other things too.
     pub fn relayed(&self, id: &str, bytes: Vec<u8>) {
         if let Some(output) = self.output(id) {
-            output.send(bytes, false);
+            output.send(&bytes, false);
         }
     }
 
@@ -210,7 +265,7 @@ pub async fn terminal_start(
             outputs.insert(id.clone(), output.clone());
         }
         start(&app, &state, &store, &id, cwd, (cols, rows), shell, ssh_host, remote_path, container.unwrap_or(false), output).inspect_err(|_| {
-            if let Ok(mut outputs) = state.outputs.lock() { outputs.remove(&id); }
+            if let Some(output) = state.outputs.lock().ok().and_then(|mut outputs| outputs.remove(&id)) { output.close(); }
         })
     })
     .await
@@ -307,7 +362,7 @@ fn start(
             if size == 0 {
                 break;
             }
-            output.send(buffer[..size].to_vec(), true);
+            output.send(&buffer[..size], true);
         }
     });
     let (state, id) = (state.clone(), id.to_owned());

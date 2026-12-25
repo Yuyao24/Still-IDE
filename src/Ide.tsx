@@ -454,6 +454,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const opening = useRef(new Map<string, Promise<void>>())
   const pendingJump = useRef<{ path: string; line: number; column?: number; length?: number } | null>(null)
   const windowCloseApproved = useRef(false)
+  /** The person agreed to stop what runs in the terminals; the next close goes on from there. */
+  const terminalsAgreed = useRef(false)
   const returnedFocus = useRef<HTMLElement | null>(null)
   const pendingVenv = useRef(Boolean(initial?.venv))
 
@@ -1015,9 +1017,28 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })
   }
 
+  /** Asks before closing Still stops what runs in its terminals. Resolves to whether nothing does. */
+  async function terminalsIdle(proceed: () => void) {
+    // A terminal that doesn't answer must not keep the window open: then its screen is judged instead.
+    const busy = await busyTerminals(2000)
+    if (!busy.length) return true
+    const [first] = busy
+    setDialog({
+      title: 'Close Still?',
+      description: busy.length > 1 ? 'Programs are still running in these terminals. Closing Still stops them.'
+        : (first.name ? first.name + ' is still running in ' : 'Something may still be running in ') + first.label + '. Closing Still stops it.',
+      list: busy.length > 1 ? busy.map(item => item.label + ': ' + (item.name || 'a program, by the look of it')) : undefined,
+      label: 'Stop and close', action: proceed,
+    })
+    return false
+  }
+
+  function closeWindow() {
+    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; terminalsAgreed.current = false; notify.fail(error) })
+  }
   function approvalAndClose() {
     windowCloseApproved.current = true
-    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; notify.fail(error) })
+    closeWindow()
   }
 
   useEffect(() => {
@@ -1026,6 +1047,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     let closed = false
     void getCurrentWindow().onCloseRequested(async event => {
       if (windowCloseApproved.current) return
+      const agreed = terminalsAgreed.current
+      terminalsAgreed.current = false
+      if (!agreed && !await terminalsIdle(() => { terminalsAgreed.current = true; closeWindow() })) { event.preventDefault(); return }
       const flush = flushPendingFor(null)
       if (!flush.ok) {
         // A pane couldn't hand over its latest text: say so, and close only if the person agrees.
@@ -2474,9 +2498,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     }
   }
   /** The terminals in which something runs, or seems to (then without a name). */
-  async function busyTerminals() {
-    if (!desktop || !sessionsRef.current.length) return []
-    const states = await invoke<Record<string, { state: 'idle' | 'program' | 'unknown'; name?: string }>>('terminal_running').catch(() => null)
+  async function busyTerminals(patience?: number) {
+    if (!desktop || !sessionsRef.current.some(item => !item.exited)) return []
+    const asked = invoke<Record<string, { state: 'idle' | 'program' | 'unknown'; name?: string }>>('terminal_running').catch(() => null)
+    const states = await (patience ? Promise.race([asked, new Promise<null>(resolve => setTimeout(resolve, patience, null))]) : asked)
     return sessionsRef.current.filter(item => !item.exited).flatMap(({ id, label }) => {
       const now = states?.[id]
       if (now?.state === 'program') return [{ id, label, name: now.name ?? '' }]
