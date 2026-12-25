@@ -18,6 +18,7 @@ import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
 import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 import { TrustedFolders } from './Trust'
+import type { Notify } from './notices'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -41,7 +42,7 @@ const sections: { id: SettingsSection; label: string; icon: typeof Palette; grou
 ]
 
 export default function SettingsView({ section, onSection, onClose, notify }: {
-  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: (message: unknown) => void
+  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: Notify
 }) {
   const [query, setQuery] = useState('')
   const body = useRef<HTMLDivElement>(null)
@@ -159,7 +160,7 @@ function ThemeSwatch({ theme, active, onClick }: { theme: Theme; active: boolean
   </button>
 }
 
-function Appearance({ notify }: { notify: (message: unknown) => void }) {
+function Appearance({ notify }: { notify: Notify }) {
   const { settings, theme, update } = useSettings()
   const [importing, setImporting] = useState(false)
   const [importText, setImportText] = useState('')
@@ -201,8 +202,8 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       if (same) update(themeSlots(settings, same.id, same.kind))
       else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name, settings.customThemes) }], ...themeSlots(settings, imported.id, imported.kind) })
       setImporting(false); setImportText('')
-      notify(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
-    } catch (error) { notify(error) }
+      notify.done(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
+    } catch (error) { notify.fail(error) }
   }
   const resolved = resolve(theme).colors
 
@@ -216,7 +217,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       <div className="settings-group-head"><h3>Theme</h3>
         <div className="flex gap-1">
           <button className="text-btn" onClick={() => setImporting(value => !value)}><Icon glyph={Import} size={13} />Import</button>
-          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
+          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify.done('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
         </div>
       </div>
       {importing && <div className="import-box">
@@ -554,6 +555,7 @@ function TerminalSettings() {
       <Segmented label="Scrollback" value={String(settings.terminalScrollback)} onChange={value => update({ terminalScrollback: Number(value) })}
         options={[{ value: '1000', label: '1k' }, { value: '5000', label: '5k' }, { value: '10000', label: '10k' }, { value: '50000', label: '50k' }]} /></div>
     <Toggle label="Copy selected text automatically" description="Selecting text in the terminal copies it, as in many Linux terminals." checked={settings.terminalCopyOnSelect} onChange={value => update({ terminalCopyOnSelect: value })} />
+    <Toggle label="Screen reader support" description="Lets a screen reader read the terminal. Much output at once is drawn more slowly." checked={settings.terminalScreenReader} onChange={value => update({ terminalScreenReader: value })} />
     <div className="setting-row"><span className="setting-text"><span>Cursor</span></span>
       <Segmented label="Cursor" value={settings.terminalCursor} onChange={value => update({ terminalCursor: value })}
         options={[{ value: 'block', label: 'Block' }, { value: 'bar', label: 'Bar' }, { value: 'underline', label: 'Underline' }]} /></div>
@@ -561,7 +563,7 @@ function TerminalSettings() {
   </section>
 }
 
-function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
+function ProjectSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const [root, setRoot] = useState<string | null>(null)
   useEffect(() => { void home.state().then(state => setRoot(state.projectsRoot)).catch(() => {}) }, [])
@@ -569,7 +571,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
     try {
       const path = await pickFolder('Choose your projects folder')
       if (path) setRoot(await home.setRoot(path))
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   return <>
     <TrustedFolders notify={notify} />
@@ -578,7 +580,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
       <p className="help mb-3">New projects are created here, and every folder inside it appears on Home. Individual projects can live anywhere else too; open them with {mod}+O or choose “Somewhere else” when creating one.</p>
       <div className="path-box">
         <Icon glyph={FolderOpen} size={14} /><span className="truncate flex-1">{root ?? 'Not chosen yet'}</span>
-        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify) }} />}
+        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify.fail) }} />}
         <button className="text-btn" onClick={() => { void change() }} disabled={!desktop}>{root ? 'Change…' : 'Choose…'}</button>
       </div>
       <p className="help mt-2">Changing the folder never moves or deletes existing projects.</p>
@@ -620,17 +622,17 @@ const copyReasons: Record<string, string> = {
 
 /** Old copies of files that may hold secrets, kept by earlier versions of Still (local history and
  *  unsaved-change backups): moved to a quarantine folder automatically, the rest listed for review. */
-function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
+function ProtectedCopies({ notify }: { notify: Notify }) {
   const [status, setStatus] = useState<ProtectedStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [deleting, setDeleting] = useState(false)
   const [confirm, setConfirm] = useState('')
-  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify) }
+  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify.fail) }
   useEffect(refresh, [])
   async function job(work: () => Promise<string>) {
     setBusy(true)
-    try { notify(await work()) } catch (error) { notify(error) } finally { setBusy(false); refresh() }
+    try { notify(await work()) } catch (error) { notify.fail(error) } finally { setBusy(false); refresh() }
   }
   const last = status?.last
   const name = (id: string) => id.split('/').pop() ?? id
@@ -674,11 +676,11 @@ function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
 }
 
 /** The `still` command, Open with Still in Explorer, and settings as a file. */
-function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
+function LaunchSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const windows = navigator.userAgent.includes('Windows')
   async function exportSettings() {
-    if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
+    if (await exportSettingsFile(settings)) notify.done('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
     const message = await importSettingsFile(update)
@@ -687,18 +689,18 @@ function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
   return <section className="settings-group">
     <h3>Command line and backups</h3>
     {windows ? <Toggle label="Still in File Explorer and the terminal" description="Right-click a folder (on Windows 11: Show more options) and choose Open with Still; code and text files list Still under Open with; and still . in a new terminal opens the folder you're in. Kept up to date each time Still starts."
-        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify) }} />
+        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify.fail) }} />
       : <div className="setting-row"><span className="setting-text"><span>The still command</span><small>Type still . in a terminal to open the folder you're in, or still notes.md to open a file.</small></span>
-        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify) }}>Add command</button></div>}
+        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify.fail) }}>Add command</button></div>}
     <div className="setting-row"><span className="setting-text"><span>Settings file</span><small>Your settings, themes, snippets and shortcuts in one file, to move them to another computer or keep a copy.</small></span>
-      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify) }}>Import…</button></span></div>
+      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify.fail) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify.fail) }}>Import…</button></span></div>
   </section>
 }
 
-function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
+function ServerSettings({ notify }: { notify: Notify }) {
   const [overview, setOverview] = useState<SshOverview | null>(null)
   const [editing, setEditing] = useState<typeof blankHost | null>(null)
-  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify) }
+  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify.fail) }
   useEffect(refresh, [])
   return <section className="settings-group">
     <div className="settings-group-head"><h3>Saved servers</h3><button className="text-btn" onClick={() => setEditing(blankHost)} disabled={!desktop}><Icon glyph={Plus} size={13} />Add server</button></div>
@@ -707,7 +709,7 @@ function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
       <span className="setting-text"><span>{host.name}</span><small>{hostLabel(host)}{host.jump ? ' · via ' + host.jump : ''}{host.forwards.length ? ' · forwards ' + host.forwards.join(', ') : ''}</small></span>
       <span className="flex gap-1">
         <IconButton glyph={Pencil} label={'Edit ' + host.name} onClick={() => setEditing(host)} />
-        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify) }} />
+        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify.fail) }} />
       </span>
     </div>)}
     {overview && !overview.saved.length && <p className="help">No saved servers.</p>}
@@ -1257,12 +1259,12 @@ function UpdateCheck() {
 
 const repository = 'https://github.com/Yuyao24/still-ide'
 
-function About({ notify }: { notify: (message: unknown) => void }) {
+function About({ notify }: { notify: Notify }) {
   const [paths, setPaths] = useState<AppPaths | null>(null)
   const [plan, setPlan] = useState<PlanItem[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [confirm, setConfirm] = useState('')
-  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify) }, [])
+  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify.fail) }, [])
   const grouped = useMemo(() => ({
     remove: plan?.filter(item => item.action === 'remove' || item.action === 'package') ?? [],
     keep: plan?.filter(item => item.action === 'keep') ?? [],
@@ -1270,7 +1272,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
   }), [plan])
   async function inspect() {
     setLoading(true)
-    try { setPlan(await home.uninstallPlan()) } catch (error) { notify(error) } finally { setLoading(false) }
+    try { setPlan(await home.uninstallPlan()) } catch (error) { notify.fail(error) } finally { setLoading(false) }
   }
   return <>
     <section className="settings-group">
@@ -1278,7 +1280,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
       <p className="help">A keyboard-centric editor for Python, Java and more, built with Tauri, Rust and React.</p>
       <p className="help mt-2"><a className="about-link" href={repository} onClick={event => {
         event.preventDefault()
-        if (desktop) void invoke('open_external', { url: repository }).catch(notify)
+        if (desktop) void invoke('open_external', { url: repository }).catch(notify.fail)
         else window.open(repository, '_blank', 'noopener')
       }}>Still on GitHub ↗</a> · source code, releases and issues</p>
       {desktop && <UpdateCheck />}
@@ -1306,7 +1308,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
         <div className="flex gap-2 mt-2">
           <button className="text-btn" onClick={() => { setPlan(null); setConfirm('') }}>Cancel</button>
           <button className="text-btn primary danger" disabled={confirm.trim().toLowerCase() !== 'uninstall'}
-            onClick={() => { void home.uninstall(confirm).catch(notify) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
+            onClick={() => { void home.uninstall(confirm).catch(notify.fail) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
         </div>
         <p className="help mt-2">Still closes, finishes removing itself in the background, and shows a notification when done.</p>
       </div>}

@@ -10,6 +10,7 @@ import { presets, resolve } from './themes'
 import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
+import type { Notify } from './notices'
 
 // The dark satellite: one corner of the middle square per step, ending where it started.
 const STEPPED: [number, number][] = [[227, 73], [227, 227], [73, 227], [73, 73], [227, 73]]
@@ -18,7 +19,7 @@ const AROUND: [number, number][] = [[0, 190], [0, 300], [150, 300], [300, 300], 
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
-export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
+export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: Notify }) {
   const { settings, update } = useSettings()
   const [step, setStep] = useState(0)
   const [reached, setReached] = useState(0)
@@ -96,7 +97,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <p>Bring your settings, themes, snippets and shortcuts from another computer. Export them there from Settings → Projects → Settings file.</p>
           <div className="intro-options">
             <button className="intro-option" disabled={!desktop} onClick={() => {
-              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify)
+              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify.fail)
             }}>
               <span><b>Import a Still settings file…</b><small>{desktop ? 'still-settings.json' : 'Available in the Still desktop app'}</small></span>
             </button>

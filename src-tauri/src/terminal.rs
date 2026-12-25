@@ -8,35 +8,77 @@ use crate::{
     workspace::{err, root, Result},
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use running::Running;
 use serde::Serialize;
 use std::{
     collections::HashMap,
     io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
+    time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{ipc::{Channel, InvokeResponseBody}, AppHandle, Manager, State};
+
+mod running;
 
 struct Session {
     writer: Box<dyn Write + Send>,
     resize: Box<dyn Fn(u16, u16) -> Result<()> + Send>,
     kill: Box<dyn FnMut() + Send>,
+    running: Box<dyn Fn() -> Running + Send>,
+}
+
+/// How much output the window may still have to draw before a program's next output waits.
+const WAITING: usize = 512 * 1024;
+/// A window that has stopped answering holds a program up no longer than this at a time.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Where a terminal's output goes: raw bytes, in order, then its exit code as JSON (null if it has none).
+pub struct Output {
+    channel: Channel<InvokeResponseBody>,
+    waiting: Mutex<usize>,
+    drawn: Condvar,
+}
+
+impl Output {
+    fn new(channel: Channel<InvokeResponseBody>) -> Arc<Output> {
+        Arc::new(Output { channel, waiting: Mutex::new(0), drawn: Condvar::new() })
+    }
+
+    /// Sends output. `wait`: first lets the window catch up, so a program that prints faster than it can
+    /// draw is slowed down instead of filling the memory.
+    fn send(&self, bytes: Vec<u8>, wait: bool) {
+        if let Ok(waiting) = self.waiting.lock() {
+            let (mut waiting, late) = match self.drawn.wait_timeout_while(waiting, PATIENCE, |waiting| wait && *waiting >= WAITING) {
+                Ok((waiting, result)) => (waiting, result.timed_out()),
+                Err(_) => return,
+            };
+            // What a window that doesn't answer still has to draw is forgotten, or every next chunk would wait too.
+            if late { *waiting = 0; }
+            *waiting += bytes.len();
+        }
+        let _ = self.channel.send(InvokeResponseBody::Raw(bytes));
+    }
+
+    fn drew(&self, size: usize) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            *waiting = waiting.saturating_sub(size);
+        }
+        self.drawn.notify_all();
+    }
+
+    fn ended(&self, code: Option<u32>) {
+        let _ = self.channel.send(InvokeResponseBody::Json(serde_json::json!({ "code": code }).to_string()));
+    }
 }
 
 #[derive(Default, Clone)]
-pub struct TerminalState(Arc<Mutex<HashMap<String, Session>>>);
-
-#[derive(Clone, Serialize)]
-pub struct TerminalData {
-    pub id: String,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Clone, Serialize)]
-pub struct TerminalExit {
-    pub id: String,
-    pub code: Option<u32>,
+pub struct TerminalState {
+    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    /// Kept apart from the sessions: a server's output can come before its session is ready, and the
+    /// window must be able to say what it has drawn while a session is busy writing.
+    outputs: Arc<Mutex<HashMap<String, Arc<Output>>>>,
 }
 
 fn dimensions(cols: u16, rows: u16) -> PtySize {
@@ -45,7 +87,15 @@ fn dimensions(cols: u16, rows: u16) -> PtySize {
 
 impl TerminalState {
     pub fn stop(&self, id: Option<&str>) -> Result<()> {
-        let mut sessions = self.0.lock().map_err(err)?;
+        // Nobody reads the rest: a program waiting to print it goes on, and ends.
+        if let Ok(mut outputs) = self.outputs.lock() {
+            for (_, output) in outputs.iter().filter(|(key, _)| id.is_none_or(|id| id == key.as_str())) {
+                output.drew(usize::MAX);
+            }
+            // (When all are stopped the window stays, and is told that they ended.)
+            if let Some(id) = id { outputs.remove(id); }
+        }
+        let mut sessions = self.sessions.lock().map_err(err)?;
         let ids: Vec<String> = match id {
             Some(id) => vec![id.to_owned()],
             None => sessions.keys().cloned().collect(),
@@ -58,10 +108,23 @@ impl TerminalState {
         Ok(())
     }
 
-    /// Drops a session that has already ended (its relay reported the exit).
-    pub fn forget(&self, id: &str) {
-        if let Ok(mut sessions) = self.0.lock() {
-            sessions.remove(id);
+    fn output(&self, id: &str) -> Option<Arc<Output>> {
+        self.outputs.lock().ok()?.get(id).cloned()
+    }
+
+    /// Output from a terminal on a server. It never waits: the connection carries other things too.
+    pub fn relayed(&self, id: &str, bytes: Vec<u8>) {
+        if let Some(output) = self.output(id) {
+            output.send(bytes, false);
+        }
+    }
+
+    /// A terminal has ended by itself, or with its connection.
+    pub fn ended(&self, id: &str, code: Option<u32>) {
+        if let Ok(mut sessions) = self.sessions.lock() { sessions.remove(id); }
+        let output = self.outputs.lock().ok().and_then(|mut outputs| outputs.remove(id));
+        if let Some(output) = output {
+            output.ended(code);
         }
     }
 }
@@ -129,6 +192,7 @@ pub async fn terminal_start(
     ssh_host: Option<String>,
     remote_path: Option<String>,
     container: Option<bool>,
+    output: Channel<InvokeResponseBody>,
 ) -> Result<()> {
     let state = state.inner().clone();
     let store = store.inner().clone();
@@ -137,98 +201,134 @@ pub async fn terminal_start(
             Some(path) => root(&path)?,
             None => app.path().home_dir().map_err(err)?,
         };
-        if state.0.lock().map_err(err)?.contains_key(&id) {
-            return Err("This terminal session is already open.".into());
+        let output = Output::new(output);
+        {
+            let mut outputs = state.outputs.lock().map_err(err)?;
+            if outputs.contains_key(&id) {
+                return Err("This terminal session is already open.".into());
+            }
+            outputs.insert(id.clone(), output.clone());
         }
-        // The terminal's place on a shared SSH connection, kept until it ends.
-        let mut seat = None;
-        let mut cmd = match ssh_host {
-            Some(host) => {
-                // Prefer the connection that is already signed in (no second password or code).
-                match ssh::relay_terminal(&app, &store, &host, &id, cols, rows, remote_path.as_deref()) {
-                    Ok(relay) => {
-                        let mut close = relay.close;
-                        state.0.lock().map_err(err)?.insert(id.clone(), Session { writer: Box::new(relay.writer), resize: relay.resize, kill: Box::new(move || close()) });
-                        ssh::touch(&store, &host);
-                        return Ok(());
-                    }
-                    // Nothing to connect to, or a refused or cancelled login: don't try (or ask) again.
-                    Err(failed) if failed.connection => return Err(failed.message),
-                    Err(_) => {}
-                }
-                let host = ssh::find_host(&store, &host)?;
-                let mut cmd = CommandBuilder::new(ssh::program());
-                let (args, place) = ssh::session_args(&app, &host, remote_path.as_deref())?;
-                seat = place;
-                cmd.args(args);
-                for (key, value) in ssh::prompt_env(&app, &host) {
-                    cmd.env(key, value);
-                }
-                ssh::touch(&store, &host.id);
-                cmd
-            }
-            // A shell inside the project's dev container.
-            None if container.unwrap_or(false) => {
-                let (docker, args) = crate::container::terminal_command(&cwd)?;
-                let mut cmd = CommandBuilder::new(docker);
-                cmd.args(args);
-                cmd
-            }
-            None => {
-                let mut cmd = local_shell(shell);
-                for (key, value) in crate::git_account::terminal_env(&cwd) { cmd.env(key, value); }
-                cmd
-            }
-        };
-        cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Still");
-
-        let pty = native_pty_system().openpty(dimensions(cols, rows)).map_err(err)?;
-        let mut reader = pty.master.try_clone_reader().map_err(err)?;
-        let writer = pty.master.take_writer().map_err(err)?;
-        let mut child = pty.slave.spawn_command(cmd).map_err(err)?;
-        drop(pty.slave);
-        let mut killer = child.clone_killer();
-        let master = pty.master;
-        state.0.lock().map_err(err)?.insert(id.clone(), Session {
-            writer,
-            resize: Box::new(move |cols, rows| master.resize(dimensions(cols, rows)).map_err(err)),
-            kill: Box::new(move || { let _ = killer.kill(); }),
-        });
-
-        let data_app = app.clone();
-        let data_id = id.clone();
-        let reader = thread::spawn(move || {
-            let mut buffer = [0u8; 8192];
-            while let Ok(size) = reader.read(&mut buffer) {
-                if size == 0 {
-                    break;
-                }
-                let _ = data_app.emit("terminal-data", TerminalData { id: data_id.clone(), bytes: buffer[..size].to_vec() });
-            }
-        });
-        thread::spawn(move || {
-            let _seat = seat;
-            let code = child.wait().ok().map(|status| status.exit_code());
-            if let Ok(mut sessions) = state.0.lock() {
-                sessions.remove(&id);
-            }
-            let _ = reader.join();
-            let _ = app.emit("terminal-exit", TerminalExit { id, code });
-        });
-        Ok(())
+        start(&app, &state, &store, &id, cwd, (cols, rows), shell, ssh_host, remote_path, container.unwrap_or(false), output).inspect_err(|_| {
+            if let Ok(mut outputs) = state.outputs.lock() { outputs.remove(&id); }
+        })
     })
     .await
     .map_err(err)?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    app: &AppHandle,
+    state: &TerminalState,
+    store: &Store,
+    id: &str,
+    cwd: PathBuf,
+    (cols, rows): (u16, u16),
+    shell: Option<String>,
+    ssh_host: Option<String>,
+    remote_path: Option<String>,
+    container: bool,
+    output: Arc<Output>,
+) -> Result<()> {
+    let elsewhere = ssh_host.is_some() || container;
+    // The terminal's place on a shared SSH connection, kept until it ends.
+    let mut seat = None;
+    let mut cmd = match ssh_host {
+        Some(host) => {
+            // Prefer the connection that is already signed in (no second password or code).
+            match ssh::relay_terminal(app, store, &host, id, cols, rows, remote_path.as_deref()) {
+                Ok(relay) => {
+                    let mut close = relay.close;
+                    let mut sessions = state.sessions.lock().map_err(err)?;
+                    // Closed while it was being opened, or ended at once.
+                    if state.output(id).is_none() { close(); return Ok(()); }
+                    sessions.insert(id.to_owned(), Session { writer: Box::new(relay.writer), resize: relay.resize, kill: Box::new(move || close()), running: Box::new(|| Running::Unknown) });
+                    drop(sessions);
+                    ssh::touch(store, &host);
+                    return Ok(());
+                }
+                // Nothing to connect to, or a refused or cancelled login: don't try (or ask) again.
+                Err(failed) if failed.connection => return Err(failed.message),
+                Err(_) => {}
+            }
+            let host = ssh::find_host(store, &host)?;
+            let mut cmd = CommandBuilder::new(ssh::program());
+            let (args, place) = ssh::session_args(app, &host, remote_path.as_deref())?;
+            seat = place;
+            cmd.args(args);
+            for (key, value) in ssh::prompt_env(app, &host) {
+                cmd.env(key, value);
+            }
+            ssh::touch(store, &host.id);
+            cmd
+        }
+        // A shell inside the project's dev container.
+        None if container => {
+            let (docker, args) = crate::container::terminal_command(&cwd)?;
+            let mut cmd = CommandBuilder::new(docker);
+            cmd.args(args);
+            cmd
+        }
+        None => {
+            let mut cmd = local_shell(shell);
+            for (key, value) in crate::git_account::terminal_env(&cwd) { cmd.env(key, value); }
+            cmd
+        }
+    };
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "Still");
+
+    let pty = native_pty_system().openpty(dimensions(cols, rows)).map_err(err)?;
+    let mut reader = pty.master.try_clone_reader().map_err(err)?;
+    let writer = pty.master.take_writer().map_err(err)?;
+    let mut child = pty.slave.spawn_command(cmd).map_err(err)?;
+    drop(pty.slave);
+    let mut killer = child.clone_killer();
+    let shell = child.process_id();
+    let master = Arc::new(Mutex::new(pty.master));
+    let sized = master.clone();
+    #[cfg(unix)]
+    let look = move || running::running(shell, master.lock().ok().and_then(|master| master.process_group_leader()));
+    #[cfg(windows)]
+    let look = move || { let _keep = &master; running::running(shell) };
+    state.sessions.lock().map_err(err)?.insert(id.to_owned(), Session {
+        writer,
+        resize: Box::new(move |cols, rows| sized.lock().map_err(err)?.resize(dimensions(cols, rows)).map_err(err)),
+        kill: Box::new(move || { let _ = killer.kill(); }),
+        running: Box::new(move || if elsewhere { Running::Unknown } else { look() }),
+    });
+
+    let reader = thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 {
+                break;
+            }
+            output.send(buffer[..size].to_vec(), true);
+        }
+    });
+    let (state, id) = (state.clone(), id.to_owned());
+    thread::spawn(move || {
+        let _seat = seat;
+        let code = child.wait().ok().map(|status| status.exit_code());
+        // Closes the terminal itself, which on Windows is what ends the output.
+        if let Ok(mut sessions) = state.sessions.lock() {
+            sessions.remove(&id);
+        }
+        let _ = reader.join();
+        state.ended(&id, code);
+    });
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn terminal_write(state: State<'_, TerminalState>, id: String, data: String) -> Result<()> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(session) = state.0.lock().map_err(err)?.get_mut(&id) {
+        if let Some(session) = state.sessions.lock().map_err(err)?.get_mut(&id) {
             session.writer.write_all(data.as_bytes()).and_then(|_| session.writer.flush()).map_err(err)?;
         }
         Ok(())
@@ -239,7 +339,7 @@ pub async fn terminal_write(state: State<'_, TerminalState>, id: String, data: S
 
 #[tauri::command]
 pub fn terminal_resize(state: State<TerminalState>, id: String, cols: u16, rows: u16) -> Result<()> {
-    if let Some(session) = state.0.lock().map_err(err)?.get(&id) {
+    if let Some(session) = state.sessions.lock().map_err(err)?.get(&id) {
         (session.resize)(cols, rows)?;
     }
     Ok(())
@@ -249,3 +349,25 @@ pub fn terminal_resize(state: State<TerminalState>, id: String, cols: u16, rows:
 pub fn terminal_stop(state: State<TerminalState>, id: String) -> Result<()> {
     state.stop(Some(&id))
 }
+
+/// The window has drawn this much of a terminal's output.
+#[tauri::command]
+pub fn terminal_drew(state: State<TerminalState>, id: String, size: usize) {
+    if let Some(output) = state.output(&id) {
+        output.drew(size);
+    }
+}
+
+/// What runs in each open terminal, by its id.
+#[tauri::command]
+pub async fn terminal_running(state: State<'_, TerminalState>) -> Result<HashMap<String, Running>> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(state.sessions.lock().map_err(err)?.iter().map(|(id, session)| (id.clone(), (session.running)())).collect())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[cfg(all(test, unix))]
+mod tests;

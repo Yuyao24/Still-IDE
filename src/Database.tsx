@@ -7,6 +7,7 @@ import { ChevronDown, ChevronRight, Database as DatabaseGlyph, Download, KeyRoun
 import { save } from '@tauri-apps/plugin-dialog'
 import { Icon, IconButton, SecretInput } from './ui'
 import { count, desktop, launcher } from './bridge'
+import type { Notify } from './notices'
 
 export interface DbConnection { id: string; label: string; kind: 'sqlite' | 'postgres'; path?: string; url?: string; key?: string; source: 'file' | 'env' | 'saved' }
 interface DbColumn { name: string; type: string; key: boolean }
@@ -36,7 +37,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   root: string; files: () => Promise<string[]>; readFile: (path: string) => Promise<string>; remote: boolean
   /** A database file to select (opened from the file tree). */
   focus: { path: string; nonce: number } | null
-  notify: (message: string) => void
+  notify: Notify
 }) {
   const savedKey = 'still.db.' + root
   const [found, setFound] = useState<DbConnection[]>([])
@@ -124,7 +125,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
       if (done.changed !== 1) { notify(done.changed ? 'That changed ' + done.changed + ' rows; check the table.' : 'No row matched; the table may have changed. Run the query again.'); return }
       setResult(previous => previous && { ...previous, rows: previous.rows.map((cells, index) => index === row ? cells.map((cell, at) => at === column ? next : cell) : cells) })
       setEditing(null)
-    } catch (problem) { notify('Couldn’t save: ' + String(problem)) }
+    } catch (problem) { notify.fail('Couldn’t save: ' + String(problem)) }
   }
   function exportCsv() {
     if (!result?.columns.length) return
@@ -133,8 +134,8 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     const base = (editable?.name.replace(/"/g, '').split('.').at(-1) ?? 'results') + '.csv'
     if (!desktop) { const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); link.download = base; link.click(); return }
     void save({ title: 'Export results as CSV', defaultPath: base, filters: [{ name: 'CSV', extensions: ['csv'] }] }).then(path => {
-      if (path) return launcher.writeText(path, csv).then(() => notify('Saved ' + result.rows.length + ' rows to ' + path.split(/[\\/]/).at(-1) + '.'))
-    }).catch(problem => notify(String(problem)))
+      if (path) return launcher.writeText(path, csv).then(() => notify.done('Saved ' + result.rows.length + ' rows to ' + path.split(/[\\/]/).at(-1) + '.'))
+    }).catch(problem => notify.fail(String(problem)))
   }
 
   async function run(text = sql, on = current) {
@@ -150,9 +151,9 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     const here = () => selectedNow.current === on.id
     await waiting(async () => {
       const next = await invoke<DbResult>('db_query', { id, conn: connArg(on), sql: text })
-      if (here()) setResult(next); else notify('The query on ' + on.label + ' is done.')
+      if (here()) setResult(next); else notify.done('The query on ' + on.label + ' is done.')
     }, (problem, stop) => {
-      if (!here()) notify(stop ? 'The query on ' + on.label + ' was stopped.' : 'The query on ' + on.label + ' failed: ' + problem)
+      if (!here()) { if (stop) notify('The query on ' + on.label + ' was stopped.'); else notify.fail('The query on ' + on.label + ' failed: ' + problem) }
       else if (stop) setStopped(stop); else setError(problem)
     })
     if (!here()) letGo()
@@ -176,7 +177,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     await waiting(async () => {
       const next = await invoke<DbResult>('db_more', { id: shown.id, conn: connArg(shown.on), sql: shown.text, skip: result.rows.length })
       if (selectedNow.current === shown.on.id) setResult({ ...result, rows: [...result.rows, ...next.rows], truncated: next.truncated, more: next.more })
-    }, (problem, stop) => { if (!stop) { notify(problem); setResult(previous => previous && { ...previous, more: false }) } })
+    }, (problem, stop) => { if (!stop) { notify.fail(problem); setResult(previous => previous && { ...previous, more: false }) } })
   }
   function showTable(item: DbConnection, table: DbTable) {
     const name = (item.kind === 'postgres' && table.schema && table.schema !== 'public' ? quoteName(table.schema) + '.' : '') + quoteName(table.name)
@@ -204,7 +205,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     // The password goes to the system keychain; the address is saved without it.
     if (password) {
       try { if (await invoke<string>('db_save_password', { key: parts.key, password }) === 'session') notify('There’s no system keychain to keep the password in, so Still will ask for it again next time.') }
-      catch (problem) { notify('Couldn’t keep the password: ' + String(problem)); return }
+      catch (problem) { notify.fail('Couldn’t keep the password: ' + String(problem)); return }
     }
     const item: DbConnection = { id: 'saved:' + crypto.randomUUID(), label: labelFor(parts.url), kind: 'postgres', url: parts.url, key: parts.key, source: 'saved' }
     setSaved(previous => [...previous, item])
@@ -275,7 +276,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
         <textarea ref={input} className="db-sql" value={sql} onChange={event => setSql(event.target.value)} onKeyDown={keyDown} spellCheck={false}
           placeholder={current ? 'SQL for ' + current.label + '. Ctrl+Enter runs it (or just the selected part).' : 'Pick a database on the left.'} aria-label="SQL" />
         <div className="db-actions">
-          {running ? <button className="text-btn is-stop" onClick={() => { if (query.current) void invoke('db_stop', { id: query.current.id }).catch(problem => notify(String(problem))) }}><Icon glyph={Square} size={11} />Stop</button>
+          {running ? <button className="text-btn is-stop" onClick={() => { if (query.current) void invoke('db_stop', { id: query.current.id }).catch(notify.fail) }}><Icon glyph={Square} size={11} />Stop</button>
             : <button className="text-btn primary" disabled={!current || !sql.trim()} onClick={() => { void run() }}><Icon glyph={Play} size={12} />Run</button>}
           <span className={'dbg-status' + (error ? ' is-error' : '')}>
             {running ? 'Running' + (seconds ? ` · ${seconds} s` : '…') : stopped ? `Stopped after ${stopped.seconds} s` : error ? 'The query failed.' : result ? (result.columns.length ? `${result.truncated ? 'First ' : ''}${count(result.rows.length)} row${result.rows.length === 1 ? '' : 's'}` : `${result.changed ?? 0} row${result.changed === 1 ? '' : 's'} changed`) + ` · ${result.millis} ms${result.statements > 1 ? ' · ' + result.statements + ' statements' : ''}` : current ? current.label : ''}

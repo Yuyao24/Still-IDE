@@ -71,7 +71,7 @@ test('a result that comes after another database was picked isn’t shown there'
   await held(page, 'db_query')
   await page.locator('.db-label', { hasText: 'sea.db' }).click()
   await page.evaluate(() => window.release('db_query'))
-  await expect(page.getByText('The query on sky.db is done.')).toBeVisible()
+  await expect(page.getByRole('group', { name: 'The query on sky.db is done.' })).toBeVisible()
   await expect(page.locator('.db-grid')).toHaveCount(0)
 })
 
