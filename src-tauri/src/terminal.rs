@@ -140,6 +140,8 @@ pub async fn terminal_start(
         if state.0.lock().map_err(err)?.contains_key(&id) {
             return Err("This terminal session is already open.".into());
         }
+        // The terminal's place on a shared SSH connection, kept until it ends.
+        let mut seat = None;
         let mut cmd = match ssh_host {
             Some(host) => {
                 // Prefer the connection that is already signed in (no second password or code).
@@ -150,13 +152,15 @@ pub async fn terminal_start(
                         ssh::touch(&store, &host);
                         return Ok(());
                     }
-                    // A refused or cancelled login is final; don't ask again in a second window.
-                    Err(message) if message != "NORELAY" && !message.starts_with("WORKER") && (message.contains("login") || message.contains("Login") || message.contains("accept")) => return Err(message),
+                    // Nothing to connect to, or a refused or cancelled login: don't try (or ask) again.
+                    Err(failed) if failed.connection => return Err(failed.message),
                     Err(_) => {}
                 }
                 let host = ssh::find_host(&store, &host)?;
                 let mut cmd = CommandBuilder::new(ssh::program());
-                cmd.args(ssh::session_args(&app, &host, remote_path.as_deref())?);
+                let (args, place) = ssh::session_args(&app, &host, remote_path.as_deref())?;
+                seat = place;
+                cmd.args(args);
                 for (key, value) in ssh::prompt_env(&app, &host) {
                     cmd.env(key, value);
                 }
@@ -202,6 +206,7 @@ pub async fn terminal_start(
             }
         });
         thread::spawn(move || {
+            let _seat = seat;
             let code = child.wait().ok().map(|status| status.exit_code());
             if let Ok(mut sessions) = state.0.lock() {
                 sessions.remove(&id);
