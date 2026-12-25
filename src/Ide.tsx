@@ -22,6 +22,8 @@ import { Preview, docKind, type DocKind } from './Preview'
 import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
 import { Minimap } from './Minimap'
 import { RunConfigDialog } from './RunConfig'
+import { crash } from './crash'
+import { PanelBoundary } from './ErrorScreen'
 import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
 import { Notebook } from './Notebook'
 import { PullRequests } from './PullRequests'
@@ -805,6 +807,26 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const timer = setTimeout(() => { void writeBackup(backupEntries()).catch(() => {}) }, 700)
     return () => clearTimeout(timer)
   }, [tabs])
+  // If the window fails, the error screen keeps the edits made since the last backup. (Not before the kept
+  // ones are back: that would replace them.)
+  const keepEdits = useRef<() => Promise<string[]>>(null)
+  keepEdits.current = async () => {
+    if (!desktop || workspace.sample) return []
+    try { flushPendingFor(null) } catch { /* a pane that failed: what it had handed over is kept */ }
+    if (!backupsReady.current) return tabsRef.current.filter(dirty).map(tab => fileName(tab.path))
+    return (await writeBackup(backupEntries())).dropped.map(item => fileName(item.path))
+  }
+  useEffect(() => {
+    const keep = () => keepEdits.current!()
+    const stop = async () => { if (activeJob.current) await invoke('stop_job', { id: activeJob.current.id }) }
+    crash.keepEdits = keep
+    crash.stopJob = stop
+    return () => {
+      // After a failure the error screen has taken them already.
+      if (crash.keepEdits === keep) crash.keepEdits = null
+      if (crash.stopJob === stop) crash.stopJob = null
+    }
+  }, [])
 
   // Trusted, or no longer: what was read with (or without) the project's own tools is read again.
   const trustShown = useRef(trusted)
@@ -3275,8 +3297,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return <Preview text={tab.contents} kind={kind} onLink={openLink} />
   }
   function paneContent(tab: Tab, pane: string) {
-    if (tab.binary === 'pdf') return <PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} />
-    if (tab.binary === 'image') return <ImageView data={binaries[tab.path] ?? null} path={tab.path} />
+    if (tab.binary === 'pdf') return <PanelBoundary key={tab.id} name="PDF"><PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} /></PanelBoundary>
+    if (tab.binary === 'image') return <PanelBoundary key={tab.id} name="Image"><ImageView data={binaries[tab.path] ?? null} path={tab.path} /></PanelBoundary>
     const props = paneProps(tab, pane)
     const kind = tab.diff ? null : docKind(tab.path)
     const view = kind ? tab.view ?? defaultDocView(kind) : 'edit'
@@ -3286,13 +3308,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <div className="conflict-raw-editor"><Editor {...props} /></div>
     </div>
     if (!kind || view === 'edit') return <Editor {...props} />
-    if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote} allow={() => allowed('run ' + fileName(tab.path), 'Trust and run')}
+    if (kind === 'notebook') return <PanelBoundary key={tab.id + pane} name="Notebook"><Notebook text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote} allow={() => allowed('run ' + fileName(tab.path), 'Trust and run')}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
-      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} />
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} /></PanelBoundary>
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
-      <div className="doc-pane doc-pane-preview">{previewFor(kind, tab, pane, view === 'split')}</div>
+      <div className="doc-pane doc-pane-preview"><PanelBoundary key={tab.id} name="Preview">{previewFor(kind, tab, pane, view === 'split')}</PanelBoundary></div>
       {view === 'split' && <div className="doc-divider" style={{ left: `calc(${share * 100}% - 4px)` }} role="separator" aria-orientation="vertical" aria-label="Drag to share the space between the source and the preview"
         title="Drag to resize · double-click to split evenly" onDoubleClick={() => setDocSplits(previous => ({ ...previous, [tab.path]: 0.5 }))}
         onPointerDown={event => {
@@ -3626,6 +3648,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           <IconButton glyph={X} label={'Hide the sidebar (' + mod + '+B)'} onClick={() => setSidebar(null)} className="side-close" />
         </nav>
         <div className="side-body" key={'side-' + shownSide}>
+        <PanelBoundary name={sideItems.find(item => item.key === shownSide)?.label ?? 'side'}>
         {shownSide === 'explorer' && <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={active?.path} coverage={coveragePercents} changes={status} symbols={symbols}
           onOpen={path => { void openFile(path) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
           onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
@@ -3640,6 +3663,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={() => { void refreshServers() }} {...remoteActions}
           hostId={workspace.remote ?? null} onOpenUrl={openLink} notify={notify}
           onMenu={(event, items) => setMenu({ x: event.clientX, y: event.clientY, items })} />}
+        </PanelBoundary>
         </div>
         <SplitGrip vertical value={workspaceWidth} min={180} max={sideMax} change={setSideWidth} onActive={setResizing} />
       </aside>}
@@ -3744,8 +3768,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         </nav>
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
-            <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
-              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
+            <PanelBoundary name="Assistant"><Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
+              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} /></PanelBoundary>
           </div>}
         </div>
       </aside>}
@@ -3782,19 +3806,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           </div>
         </div>
         <div className="drawer-body">
-          <Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : workspace.root} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
+          <PanelBoundary name="Terminal" hidden={drawer !== 'terminal'}><Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : workspace.root} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
             theme={theme} fontSize={settings.terminalFontSize} fontFamily={settings.editorFont} cursor={settings.terminalCursor} shell={settings.terminalShell} scrollback={settings.terminalScrollback} copyOnSelect={settings.terminalCopyOnSelect}
             onReady={value => { if (session.id === activeSession || !terminal.current) terminal.current = value }}
-            onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense>
+            onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense></PanelBoundary>
           {desktop && drawer === 'terminal' && !sessions.length && <div className="console-scroll"><button className="text-btn" onClick={() => remote ? remoteSession() : newSession()}><Icon glyph={Plus} size={13} />New terminal</button></div>}
           {!desktop && drawer === 'terminal' && <div className="console-scroll"><div className="console-banner"><Icon glyph={TerminalSquare} />The local shell is available in the Still desktop app.</div></div>}
+          <PanelBoundary key={drawer} name={drawerTabs.find(item => item.key === drawer)?.label ?? 'lower'}>
           {drawer === 'output' && <Output entries={output} sample={sampleRun}
             onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify) } : undefined} />}
           {drawer === 'problems' && <Problems items={problems} jump={jumpTo} />}
-          {(drawer === 'database' || dbVisited) && <div className="drawer-keep" hidden={drawer !== 'database'}>
-            <DatabasePanel root={workspace.root} remote={remote} focus={dbFocus} notify={message => toast(message)}
-              files={async () => (await fs.files()).filter(item => !item.directory).map(item => item.path)} readFile={path => fs.read(path)} />
-          </div>}
           {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
             onRun={memory => { void startProfile(memory) }} onOpen={(file, line) => { if (/^([A-Za-z]:)?[\\/]/.test(file)) notify('That function is in ' + file + ', outside the project.'); else jumpTo({ path: file, line }) }} />}
           {drawer === 'tests' && <TestsPanel report={testReport} running={testsRunning} canRun={!testsWhy && !job} why={testsWhy} onRun={runTestsFrom} onJump={jumpToTest} coverage={settings.testCoverage} onCoverage={value => update({ testCoverage: value })}
@@ -3804,6 +3825,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             watches={watches} onStart={() => { void startDebug() }} onCommand={debugCommand} onFrame={index => debugSend({ op: 'frame', index })}
             onEval={expression => debugSend({ op: 'eval', expression })} onWatches={changeWatches} onJump={(file, line) => jumpTo({ path: file, line })}
             output={<Output entries={output} sample={false} onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify) } : undefined} />} />}
+          </PanelBoundary>
+          {(drawer === 'database' || dbVisited) && <div className="drawer-keep" hidden={drawer !== 'database'}>
+            <PanelBoundary name="Database"><DatabasePanel root={workspace.root} remote={remote} focus={dbFocus} notify={message => toast(message)}
+              files={async () => (await fs.files()).filter(item => !item.directory).map(item => item.path)} readFile={path => fs.read(path)} /></PanelBoundary>
+          </div>}
         </div>
       </section>}
       </div>

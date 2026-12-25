@@ -1959,3 +1959,19 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .reduce-motion .intro-sat, .reduce-motion .intro-steps::after { transition: none; }
 
 .idle-drift pre.is-middle { animation-name: idle-rise, idle-fade-middle; }
+
+/* ---- Error screen, and a failed panel ---- */
+.error-screen { min-height: 0; overflow: auto; display: grid; place-items: center; padding: 0 24px 40px; }
+.error-inner { width: min(440px, 100%); }
+.error-inner h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -.015em; color: var(--ink); }
+.error-inner h1:focus { outline: none; }
+.error-inner p { margin: 0 0 20px; color: var(--secondary); line-height: 1.55; overflow-wrap: anywhere; }
+.error-inner .error-actions { margin-bottom: 26px; }
+.error-inner pre { margin: 18px 0 0; padding: 11px 13px; font: 11px/1.6 var(--font-mono); color: var(--muted); background: var(--hover); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.error-inner .error-problem { margin: 14px 0 0; }
+.error-actions { display: flex; align-items: center; gap: 8px; }
+.error-actions .text-btn { min-height: 32px; padding: 4px 14px; }
+.panel-error { padding: 22px 28px; }
+.panel-error h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.panel-error p { margin: 0 0 14px; font-size: 12px; color: var(--secondary); }
+.side-body .panel-error, .right-body .panel-error { padding: 18px 16px; }
