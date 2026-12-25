@@ -1880,11 +1880,11 @@ pub async fn ssh_fs(
         if path.is_empty() {
             return Err("Expected a path inside the remote folder.".into());
         }
-        if !matches!(op.as_str(), "mkdir" | "touch" | "rename" | "delete") {
+        if !matches!(op.as_str(), "mkdir" | "touch" | "rename" | "copy" | "delete") {
             return Err("Unknown remote file operation.".into());
         }
         // Every parent is resolved on the server and must be inside the project (remote_fs.rs).
-        crate::remote_fs::file_op(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &op, &path, target.as_deref().filter(|_| op == "rename"))
+        crate::remote_fs::file_op(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, &op, &path, target.as_deref().filter(|_| matches!(op.as_str(), "rename" | "copy")))
     })
     .await
 }
@@ -1908,11 +1908,12 @@ pub async fn ssh_search(
     regex: bool,
     case_sensitive: bool,
     whole_word: bool,
+    folder: Option<String>,
 ) -> Result<serde_json::Value> {
     let host = find_host(&store, &id)?;
     blocking(move || {
         let runner = crate::remote_fs::Ssh { app: &app, host: &host };
-        let (found, truncated) = search_remote(&runner, &root, &query, regex, case_sensitive, whole_word, &[])?;
+        let (found, truncated) = search_remote(&runner, &root, folder.as_deref().filter(|folder| !folder.is_empty()), &query, regex, case_sensitive, whole_word, &[])?;
         let matches: Vec<RemoteMatch> = found.into_iter().map(|(item, _)| item).collect();
         let files = matches.iter().map(|item| item.path.as_str()).collect::<std::collections::HashSet<_>>().len();
         Ok(serde_json::json!({ "matches": matches, "files": files, "truncated": truncated }))
@@ -1923,8 +1924,9 @@ pub async fn ssh_search(
 /// Searches a remote folder with grep, then resolves every matching file on the server and keeps
 /// only those inside the project (each with its resolved project-relative path, so agent.rs can
 /// also drop sensitive ones). `excludes` are extra grep excludes (the agent passes the sensitive ones).
-pub(crate) fn search_remote(runner: &dyn crate::remote_fs::Runner, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<(Vec<(RemoteMatch, String)>, bool)> {
-    let out = crate::remote_fs::grep(runner, root, query, regex, case_sensitive, whole_word, excludes)?;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_remote(runner: &dyn crate::remote_fs::Runner, root: &str, folder: Option<&str>, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<(Vec<(RemoteMatch, String)>, bool)> {
+    let out = crate::remote_fs::grep(runner, root, folder, query, regex, case_sensitive, whole_word, excludes)?;
     let text = String::from_utf8_lossy(&out);
     let mut matches = Vec::new();
     for line in text.lines() {

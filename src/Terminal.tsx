@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type MouseEvent } from 'react'
 import { Terminal as Xterm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { invoke } from '@tauri-apps/api/core'
@@ -16,7 +16,7 @@ function colors(theme: Theme) {
 
 const inactiveCursor = (cursor: 'block' | 'bar' | 'underline') => cursor === 'block' ? 'outline' as const : cursor
 
-export interface TerminalSession { id: string; label: string; ssh?: string; remotePath?: string; exited?: boolean; /** A shell in the project's dev container. */ container?: boolean }
+export interface TerminalSession { id: string; label: string; ssh?: string; remotePath?: string; exited?: boolean; /** A shell in the project's dev container. */ container?: boolean; /** Where it starts, when that isn't the project's folder. */ cwd?: string }
 
 interface Props {
   session: TerminalSession
@@ -31,9 +31,14 @@ interface Props {
   copyOnSelect?: boolean
   onReady: (terminal: Xterm | null) => void
   onExit: (id: string) => void
+  onMenu: (event: MouseEvent, terminal: Xterm) => void
 }
 
-export default function Terminal({ session, root, visible, theme, fontSize, fontFamily, cursor, shell, scrollback = 5000, copyOnSelect = false, onReady, onExit }: Props) {
+const mac = navigator.platform.startsWith('Mac')
+/** Pasted text goes through xterm, so programs can tell it from typing (bracketed paste). */
+export const pasteInto = async (terminal: Xterm) => { const text = await clipboard.read(); if (text) terminal.paste(text); terminal.focus() }
+
+export default function Terminal({ session, root, visible, theme, fontSize, fontFamily, cursor, shell, scrollback = 5000, copyOnSelect = false, onReady, onExit, onMenu }: Props) {
   const host = useRef<HTMLDivElement>(null)
   // xterm sizes itself from its parent's height and width; the padding lives on the outer box
   // so that measurement is the real space (otherwise the last line hides and text runs under the scrollbar).
@@ -61,6 +66,18 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     terminal.loadAddon(fit)
     terminal.open(container)
     terminal.onSelectionChange(() => { if (copying.current && terminal.hasSelection()) void clipboard.write(terminal.getSelection()).catch(() => {}) })
+    // Ctrl+Shift+C and Ctrl+Shift+V, as in other terminals. (On a Mac, Cmd+C and Cmd+V already work.)
+    terminal.attachCustomKeyEventHandler(event => {
+      if (mac || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ) return true
+      // By the letter on the key; where the layout has no Latin letters, by the key's place.
+      const letter = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code.replace('Key', '').toLowerCase()
+      if (letter !== 'c' && letter !== 'v') return true
+      event.preventDefault()
+      if (event.type !== 'keydown') return false
+      if (letter === 'v') void pasteInto(terminal).catch(() => {})
+      else if (terminal.hasSelection()) void clipboard.write(terminal.getSelection()).catch(() => {})
+      return false
+    })
     instance.current = terminal
     fitter.current = fit
     callbacks.current.onReady(terminal)
@@ -141,5 +158,6 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     return () => cancelAnimationFrame(frame)
   }, [visible])
 
-  return <div ref={host} className="terminal-host" hidden={!visible}><div ref={mount} className="terminal-mount" /></div>
+  return <div ref={host} className="terminal-host" hidden={!visible}
+    onContextMenu={event => { event.preventDefault(); if (instance.current) onMenu(event, instance.current) }}><div ref={mount} className="terminal-mount" /></div>
 }

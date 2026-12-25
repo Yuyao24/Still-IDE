@@ -88,6 +88,11 @@ test('a long notebook output shows its ends, all of it, or a tab of its own', as
   await page.getByRole('button', { name: 'Open in a tab' }).click()
   await expect(tab(page, 'n output.txt')).toHaveClass(/is-active/)
   await expect(page.locator('.pane.is-current .cm-line').first()).toHaveText('line 1')
+  // It isn't a file, so its menu has nothing about one.
+  await tab(page, 'n output.txt').click({ button: 'right' })
+  await expect(page.getByRole('menuitem', { name: 'Close others' })).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /Copy|Rename|sidebar|Reveal/ })).toHaveCount(0)
+  await page.keyboard.press('Escape')
   // Only to read, and the notebook is as it was.
   await page.locator('.pane.is-current .cm-content').click()
   await page.keyboard.type('zz')

@@ -94,7 +94,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
     dialog.action(value.trim())
   }
   return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close() }}>
-    <form className="palette" role="dialog" aria-label={dialog.title} aria-modal="true" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') close() }}>
+    <form className="palette" role="dialog" aria-label={dialog.title} aria-modal="true" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); close() } }}>
       <div className="side-head border-b border-line"><h2 className="font-medium">{dialog.title}</h2><IconButton glyph={X} label="Close dialog" onClick={close} /></div>
       <div className="p-3">
         {dialog.description && <p className="mb-2 text-muted">{dialog.description}</p>}
@@ -106,7 +106,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
             if (dot > slash + 1) event.target.setSelectionRange(slash + 1, dot)
           }} />}
         <div className="mt-3 flex justify-end gap-2">
-          <button type="button" className="text-btn" onClick={close} autoFocus={dialog.input === undefined && !dialog.secondary}>Cancel</button>
+          <button type="button" className="text-btn" onClick={close} autoFocus={dialog.input === undefined}>Cancel</button>
           {dialog.secondary && <button type="button" className="text-btn" onClick={() => { close(); dialog.secondary!.action() }}>{dialog.secondary.label}</button>}
           <button type="submit" className={'text-btn primary' + (dialog.danger ? ' danger' : '')} disabled={dialog.input !== undefined && !value.trim()}>
             {dialog.danger && <Icon glyph={Trash2} size={13} />}{dialog.label}
