@@ -1,5 +1,6 @@
 import { createContext, useContext, type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
-import { Braces, Coffee, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
+import { Braces, Check, Coffee, Copy, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
+import { maximizeGlyph, playClick, playMaximize } from './iconMotion'
 
 export const IconContext = createContext(1.5)
 export function Icon({ glyph: Glyph, size = 15, className }: { glyph: LucideIcon; size?: number; className?: string }) {
@@ -7,8 +8,32 @@ export function Icon({ glyph: Glyph, size = 15, className }: { glyph: LucideIcon
   return <Glyph size={size} strokeWidth={strokeWidth} className={className} aria-hidden="true" />
 }
 
-export function IconButton({ glyph, label, className = '', size, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { glyph: LucideIcon; label: string; size?: number }) {
-  return <button type="button" className={'icon-btn ' + className} title={label} aria-label={label} {...props}><Icon glyph={glyph} size={size} /></button>
+export function IconButton({ glyph, label, className = '', size, onClick, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { glyph: LucideIcon; label: string; size?: number }) {
+  return <button type="button" className={'icon-btn ' + className} title={label} aria-label={label}
+    onClick={event => { playClick(event.currentTarget, glyph); onClick?.(event) }} {...props}><Icon glyph={glyph} size={size} /></button>
+}
+
+/** Two icons in one place, changing from the first to the second as `second` does: the sun turns away as the
+ *  moon turns in, a triangle becomes a square, a tick draws itself (styles.css, .swap-icon). */
+export function SwapIcon({ first, second, on, motion, size }: { first: LucideIcon; second: LucideIcon; on: boolean; motion: 'turn' | 'stop' | 'tick'; size?: number }) {
+  return <span className={'swap-icon is-' + motion + (on ? ' is-second' : '')}><Icon glyph={first} size={size} /><Icon glyph={second} size={size} /></span>
+}
+
+/** Copy, showing a tick for a moment once it has worked. */
+export function CopyIcon({ copied, size }: { copied: boolean; size?: number }) {
+  return <SwapIcon first={Copy} second={Check} on={copied} motion="tick" size={size} />
+}
+
+/** The button that makes a part fill the window and puts it back, however that was done (click or keyboard). */
+export function MaximizeButton({ maximized, label, className = '', onClick }: { maximized: boolean; label: string; className?: string; onClick: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null)
+  const shown = useRef(maximized)
+  useEffect(() => {
+    if (shown.current === maximized) return
+    shown.current = maximized
+    playMaximize(ref.current, maximized)
+  }, [maximized])
+  return <button ref={ref} type="button" className={'icon-btn ' + className} title={label} aria-label={label} onClick={onClick}><Icon glyph={maximizeGlyph(maximized)} /></button>
 }
 
 const fileGlyphs: Record<string, [LucideIcon, string]> = {
@@ -42,10 +67,9 @@ export interface MenuItem {
 export type MenuEntry = MenuItem | 'separator'
 
 /** A small popup menu anchored at a point. Arrow keys move, Enter chooses, → opens a submenu, ← and Escape go back. */
-/** An icon button whose icon turns once when clicked (a refresh you can see happen). */
-export function SpinButton({ glyph, label, onClick, disabled }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean }) {
-  const [turn, setTurn] = useState(0)
-  return <IconButton glyph={glyph} label={label} disabled={disabled} className={'spin-button' + (turn % 2 ? ' turn-a' : turn ? ' turn-b' : '')} onClick={() => { setTurn(value => value + 1); void Promise.resolve(onClick()).catch(() => {}) }} />
+/** An icon button for something that takes a moment (a refresh); a failure is left to its action to report. */
+export function SpinButton({ onClick, ...props }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean }) {
+  return <IconButton {...props} onClick={() => { void Promise.resolve(onClick()).catch(() => {}) }} />
 }
 
 /** Whether a dialog, menu or palette matching `selector` is open, not counting the fading copy a
@@ -155,7 +179,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
 export interface MenuState { x: number; y: number; items: MenuEntry[] }
 
 /** Centered modal sheet with a header and close button. */
-export function Modal({ title, onClose, children, wide, className = '', centered }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean }) {
+export function Modal({ title, onClose, children, wide, className = '', centered, holds }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean; /** Has work in it: a click outside doesn't close it. */ holds?: boolean }) {
   const ref = useRef<HTMLElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop)
@@ -166,7 +190,7 @@ export function Modal({ title, onClose, children, wide, className = '', centered
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
-  return <div ref={backdrop} className={'modal-backdrop' + (centered ? ' is-centered' : '')} onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <div ref={backdrop} className={'modal-backdrop' + (centered ? ' is-centered' : '')} onMouseDown={event => { if (event.target === event.currentTarget && !holds) onClose() }}>
     <section ref={ref} className={'sheet ' + (wide ? 'sheet-wide ' : '') + className} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></header>
@@ -182,10 +206,10 @@ export function Toggle({ checked, onChange, label, description }: { checked: boo
   </label>
 }
 
-export function Segmented<T extends string | number>({ value, options, onChange, label }: { value: T; options: { value: T; label: string }[]; onChange: (value: T) => void; label: string }) {
+export function Segmented<T extends string | number>({ value, options, onChange, label }: { value: T; options: { value: T; label: string; icon?: LucideIcon; disabled?: boolean }[]; onChange: (value: T) => void; label: string }) {
   return <div className="segmented" role="radiogroup" aria-label={label}>
-    {options.map(option => <button key={String(option.value)} type="button" role="radio" aria-checked={value === option.value}
-      className={value === option.value ? 'is-active' : ''} onClick={() => onChange(option.value)}>{option.label}</button>)}
+    {options.map(option => <button key={String(option.value)} type="button" role="radio" aria-checked={value === option.value} disabled={option.disabled}
+      className={value === option.value ? 'is-active' : ''} onClick={() => onChange(option.value)}>{option.icon && <Icon glyph={option.icon} size={12} />}{option.label}</button>)}
   </div>
 }
 
@@ -229,9 +253,9 @@ export function useSlider(key: unknown) {
   return { ref, bar }
 }
 
-/** VS Code-style layout icons: a window outline with the part it toggles filled in when shown. */
+/** VS Code-style layout icons: a window outline with the part it toggles filled in when shown.
+ *  The filled part slides in and out from its own edge (styles.css, .layout-fill). */
 export function LayoutIcon({ part, on }: { part: 'left' | 'bottom' | 'right' | 'canvas' | 'focus' | 'overview'; on: boolean }) {
-  const fill = on ? 'currentColor' : 'none'
   return <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden="true">
     {part === 'overview' ? <>
       <rect x="1.6" y="2.6" width="5.6" height="4.6" /><rect x="8.8" y="2.6" width="5.6" height="4.6" />
@@ -241,9 +265,9 @@ export function LayoutIcon({ part, on }: { part: 'left' | 'bottom' | 'right' | '
       <path d="M4.5 6h7M4.5 8h5M4.5 10h6" strokeWidth="1" />
     </> : <>
       <rect x="1.6" y="2.6" width="12.8" height="10.8" />
-      {part === 'left' && <rect x="1.6" y="2.6" width="4.4" height="10.8" fill={fill} />}
-      {part === 'bottom' && <rect x="1.6" y="9.4" width="12.8" height="4" fill={fill} />}
-      {part === 'right' && <rect x="10" y="2.6" width="4.4" height="10.8" fill={fill} />}
+      {part === 'left' && <><rect x="1.6" y="2.6" width="4.4" height="10.8" /><rect className={'layout-fill is-left' + (on ? ' is-on' : '')} x="1.6" y="2.6" width="4.4" height="10.8" fill="currentColor" /></>}
+      {part === 'bottom' && <><rect x="1.6" y="9.4" width="12.8" height="4" /><rect className={'layout-fill is-bottom' + (on ? ' is-on' : '')} x="1.6" y="9.4" width="12.8" height="4" fill="currentColor" /></>}
+      {part === 'right' && <><rect x="10" y="2.6" width="4.4" height="10.8" /><rect className={'layout-fill is-right' + (on ? ' is-on' : '')} x="10" y="2.6" width="4.4" height="10.8" fill="currentColor" /></>}
       {part === 'canvas' && <>
         <rect x="10" y="2.6" width="4.4" height="10.8" fill={on ? 'currentColor' : 'none'} />
         {!on && <path d="M11.4 5.5h.01M13 5.5h.01M11.4 8h.01M13 8h.01M11.4 10.5h.01M13 10.5h.01" strokeWidth="1.4" strokeLinecap="round" />}

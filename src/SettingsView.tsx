@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
+  Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, Moon, Sun } from 'lucide-react'
 import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { createPortal } from 'react-dom'
@@ -13,8 +13,10 @@ import { findUpdate } from './updates'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
-import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
-import { Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
+import { themeSlots, uniqueName } from './customTheme'
+import { DeleteTheme, ThemeWindow } from './ThemeWindow'
+import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 import { TrustedFolders } from './Trust'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
@@ -58,7 +60,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   useLayoutEffect(() => {
     const root = body.current
     if (!root) return
-    const read = () => setJumps([...root.querySelectorAll<HTMLElement>('.settings-group')].map(group => group.querySelector('h3')?.textContent?.trim() || ''))
+    const read = () => setJumps([...root.querySelectorAll<HTMLElement>('.settings-group')].map(group => group.dataset.jump || group.querySelector('h3')?.textContent?.trim() || ''))
     read()
     const watcher = new MutationObserver(read)
     watcher.observe(root, { childList: true, subtree: true })
@@ -69,7 +71,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   useLayoutEffect(() => {
     const root = body.current
     if (!root) return
-    const rows = '.setting-row, .theme-card, .color-field, .form-grid > label, .shortcut-row'
+    const rows = '.setting-row, .theme-card, .color-value, .form-grid > label, .shortcut-row'
     let count = 0
     root.querySelectorAll<HTMLElement>('[data-search-hidden]').forEach(node => node.removeAttribute('data-search-hidden'))
     if (!term) { setMatches(null); return }
@@ -177,95 +179,31 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
   const syntaxId = syntaxIdFor(settings, theme.kind)
   const syntaxKey = theme.kind === 'dark' ? 'syntaxDark' as const : 'syntaxLight' as const
 
-  // Custom themes. A preset is never changed: editing one carries on in your copy of it ("One Dark (edited)"),
-  // made the first time and reused after, so copies don't pile up. Each changed colour can go back to the
-  // preset's; an edited copy with nothing left changed is dropped and the preset chosen again.
+  const [allThemes, setAllThemes] = useState(false)
+  // The theme window: open for a new theme, or for one of yours.
+  const [making, setMaking] = useState<{ edit?: Theme } | null>(null)
+  const [deleting, setDeleting] = useState<Theme | null>(null)
+  const other = counterpart(theme)
   const base = theme.custom && theme.basedOn ? all.find(item => item.id === theme.basedOn) : undefined
-  const baseColors = base ? resolve(base).colors : null
-  const editedName = (preset: Theme) => preset.name + ' (edited)'
-  function uniqueName(name: string, except?: string) {
-    const taken = new Set(all.filter(item => item.id !== except).map(item => item.name.trim().toLowerCase()))
-    if (!taken.has(name.trim().toLowerCase())) return name.trim()
-    for (let number = 2; ; number++) if (!taken.has((name.trim() + ' ' + number).toLowerCase())) return name.trim() + ' ' + number
-  }
-  /** Makes `id` the theme in use (in its light or dark slot when following the system). */
-  const themeSlots = (id: string, kind: Theme['kind']) => settings.followSystem ? (kind === 'dark' ? { darkTheme: id } : { lightTheme: id }) : { theme: id }
-  function copyOf(source: Theme, name: string): Theme {
-    const full = resolve(source).colors
-    return {
-      ...source, id: 'custom-' + Date.now().toString(36), name: uniqueName(name), custom: true, basedOn: source.custom ? source.basedOn ?? source.id : source.id,
-      colors: { ...source.colors, bar: full.bar, selection: full.selection, variable: full.variable, operator: full.operator },
-    }
-  }
-  const changedKeys = (item: Theme) => {
-    const from = item.basedOn ? all.find(other => other.id === item.basedOn) : undefined
-    if (!from) return []
-    const mine = resolve(item).colors, theirs = resolve(from).colors
-    return editableColors.filter(color => mine[color.key].toLowerCase() !== theirs[color.key].toLowerCase()).map(color => color.key)
-  }
-  function editColor(key: keyof ThemeColors, value: string) {
-    if (theme.custom) {
-      update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? { ...item, colors: { ...item.colors, [key]: value } } : item) })
-      return
-    }
-    const existing = settings.customThemes.find(item => item.basedOn === theme.id && item.name === editedName(theme))
-    if (existing) {
-      update({ customThemes: settings.customThemes.map(item => item.id === existing.id ? { ...item, colors: { ...item.colors, [key]: value } } : item), ...themeSlots(existing.id, existing.kind) })
-      return
-    }
-    const copy = copyOf(theme, editedName(theme))
-    copy.colors = { ...copy.colors, [key]: value }
-    update({ customThemes: [...settings.customThemes, copy], ...themeSlots(copy.id, copy.kind) })
-  }
-  /** Puts colours back to the preset's; an edited copy with nothing left changed goes away. */
-  function resetColors(keys: (keyof ThemeColors)[]) {
-    if (!theme.custom || !base || !baseColors) return
-    const colors = { ...theme.colors }
-    for (const key of keys) colors[key] = baseColors[key]
-    const next = { ...theme, colors }
-    if (next.name === editedName(base) && changedKeys(next).length === 0 && (next.italicComments ?? true) === (base.italicComments ?? true)) { removeCustom(); return }
-    update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? next : item) })
-  }
-  function patchCustom(change: Partial<Theme>) {
-    const extra: Partial<Settings> = {}
-    // Turning a theme from dark to light (or back) moves it to the matching slot when following the system.
-    if (change.kind && change.kind !== theme.kind && settings.followSystem) {
-      const fallback = (kind: Theme['kind']) => base && base.kind === kind ? base.id : kind === 'dark' ? 'still-dark' : 'still-light'
-      if (change.kind === 'light') Object.assign(extra, { lightTheme: theme.id, ...(settings.darkTheme === theme.id ? { darkTheme: fallback('dark') } : {}) })
-      else Object.assign(extra, { darkTheme: theme.id, ...(settings.lightTheme === theme.id ? { lightTheme: fallback('light') } : {}) })
-    }
-    update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? { ...item, ...change } : item), ...extra })
-  }
-  function rename(name: string) {
-    const tidy = name.trim()
-    patchCustom({ name: tidy ? uniqueName(tidy, theme.id) : uniqueName(base ? editedName(base) : 'My theme', theme.id) })
-  }
-  function duplicate() {
-    const copy = copyOf(theme, theme.name + ' copy')
-    update({ customThemes: [...settings.customThemes, copy], ...themeSlots(copy.id, copy.kind) })
-  }
-  function removeCustom() {
-    const fallback = (kind: Theme['kind']) => base && base.kind === kind ? base.id : kind === 'dark' ? 'still-dark' : 'still-light'
-    update({
-      customThemes: settings.customThemes.filter(item => item.id !== theme.id),
-      theme: settings.theme === theme.id ? fallback(theme.kind) : settings.theme,
-      darkTheme: settings.darkTheme === theme.id ? fallback('dark') : settings.darkTheme,
-      lightTheme: settings.lightTheme === theme.id ? fallback('light') : settings.lightTheme,
-      ...(settings.syntaxDark === theme.id ? { syntaxDark: '' } : {}), ...(settings.syntaxLight === theme.id ? { syntaxLight: '' } : {}),
-    })
-  }
+  const isUsed = (item: Theme) => settings.followSystem ? (item.kind === 'dark' ? settings.darkTheme : settings.lightTheme) === item.id : activeId === item.id
+  // Yours are picked with the code colours you made for them.
+  const chooseOwn = (item: Theme) => update(themeSlots(settings, item.id, item.kind))
+  const setKind = (kind: Theme['kind']) => { if (other && kind !== theme.kind) fadeTheme(() => update({ followSystem: false, theme: other.id })) }
+  const kinds = ['light', 'dark'] as const
+  // Following the system uses one of each, so both lists show.
+  const both = allThemes || settings.followSystem
+  const listed = both ? kinds : kinds.filter(kind => kind === theme.kind)
   function runImport() {
     try {
       const imported = parseTheme(importText)
       // The same theme imported again is chosen, not added twice.
       const same = settings.customThemes.find(item => item.name === imported.name && item.kind === imported.kind && JSON.stringify(resolve(item).colors) === JSON.stringify(resolve(imported).colors))
-      if (same) update({ ...themeSlots(same.id, same.kind) })
-      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name) }], ...themeSlots(imported.id, imported.kind) })
+      if (same) update(themeSlots(settings, same.id, same.kind))
+      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name, settings.customThemes) }], ...themeSlots(settings, imported.id, imported.kind) })
       setImporting(false); setImportText('')
       notify(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
     } catch (error) { notify(error) }
   }
-  const changed = theme.custom ? changedKeys(theme) : []
   const resolved = resolve(theme).colors
 
   return <>
@@ -286,19 +224,26 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
           placeholder={'{\n  "name": "My theme",\n  "kind": "dark",\n  "colors": { "editor": "#1b1b1d", "accent": "#7aa2c7", … }\n}'} />
         <div className="flex justify-end gap-2 mt-2"><button className="text-btn" onClick={() => setImporting(false)}>Cancel</button><button className="text-btn primary" onClick={runImport} disabled={!importText.trim()}>Import theme</button></div>
       </div>}
+      <div className="theme-now">
+        <span className="theme-now-text"><b>{theme.name}</b><small>{theme.custom ? 'Your theme. It has no ' + (theme.kind === 'dark' ? 'light' : 'dark') + ' version.'
+          : other ? 'Its ' + other.kind + ' version is ' + other.name + '.' : 'This theme has no ' + (theme.kind === 'dark' ? 'light' : 'dark') + ' version.'}</small></span>
+        <Segmented label="Light or dark" value={theme.kind} onChange={setKind}
+          options={[{ value: 'light', label: 'Light', icon: Sun, disabled: theme.kind === 'dark' && !other }, { value: 'dark', label: 'Dark', icon: Moon, disabled: theme.kind === 'light' && !other }]} />
+      </div>
       <Toggle label="Match the system appearance" description="Switch between a light and a dark theme with your operating system."
         checked={settings.followSystem} onChange={value => update({ followSystem: value, ...(value ? { [theme.kind === 'dark' ? 'darkTheme' : 'lightTheme']: theme.id } : { theme: theme.id }) })} />
-      {settings.followSystem ? <>
-        <p className="settings-caption">Dark</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'dark').map(item => <ThemeSwatch key={item.id} theme={item} active={settings.darkTheme === item.id} onClick={() => update({ darkTheme: item.id })} />)}</div>
-        <p className="settings-caption">Light</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'light').map(item => <ThemeSwatch key={item.id} theme={item} active={settings.lightTheme === item.id} onClick={() => update({ lightTheme: item.id })} />)}</div>
-      </> : <>
-        <p className="settings-caption">Dark</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'dark').map(item => <ThemeSwatch key={item.id} theme={item} active={activeId === item.id} onClick={() => chooseTheme(item.id)} />)}</div>
-        <p className="settings-caption">Light</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'light').map(item => <ThemeSwatch key={item.id} theme={item} active={activeId === item.id} onClick={() => chooseTheme(item.id)} />)}</div>
+      {settings.customThemes.length > 0 && <>
+        <p className="settings-caption">Yours</p>
+        <div className="theme-grid">{settings.customThemes.map(item => <div key={item.id} className="theme-own">
+          <ThemeSwatch theme={item} active={isUsed(item)} onClick={() => chooseOwn(item)} />
+          <span><IconButton glyph={Pencil} size={12} label={'Edit ' + item.name} onClick={() => setMaking({ edit: item })} /><IconButton glyph={Trash2} size={12} label={'Delete ' + item.name} onClick={() => setDeleting(item)} /></span>
+        </div>)}</div>
       </>}
+      {listed.map((kind, index) => <div key={kind}>
+        <div className="theme-list-head"><p className="settings-caption">{kind}</p>
+          {index === 0 && !settings.followSystem && <button className="text-btn" onClick={() => setAllThemes(value => !value)}>{allThemes ? 'Show ' + theme.kind + ' only' : 'Show all themes'}</button>}</div>
+        <div className="theme-grid">{presets.filter(item => item.kind === kind).map(item => <ThemeSwatch key={item.id} theme={item} active={isUsed(item)} onClick={() => chooseTheme(item.id)} />)}</div>
+      </div>)}
     </section>
 
     <section className="settings-group">
@@ -310,30 +255,25 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       </div>
     </section>
 
-    <section className="settings-group">
+    <section className="settings-group" data-jump="Colours">
       <div className="settings-group-head">
-        <h3>Customize {theme.name}</h3>
+        <h3>Colours in {theme.name}</h3>
         <div className="flex gap-1">
-          <button className="text-btn" onClick={duplicate}><Icon glyph={Copy} size={13} />Duplicate</button>
-          {theme.custom && <button className="text-btn danger" onClick={removeCustom}><Icon glyph={Trash2} size={13} />Delete theme</button>}
+          {theme.custom && <><button className="text-btn" onClick={() => setMaking({ edit: theme })}><Icon glyph={Pencil} size={13} />Edit</button>
+            <button className="text-btn danger" onClick={() => setDeleting(theme)}><Icon glyph={Trash2} size={13} />Delete</button></>}
+          <button className="text-btn" onClick={() => setMaking({})}><Icon glyph={Plus} size={13} />Add custom theme</button>
         </div>
       </div>
-      <p className="help mb-3">{theme.custom
-        ? <>{base ? <>Your version of {base.name}{changed.length ? <> · {changed.length} {changed.length === 1 ? 'colour' : 'colours'} changed · <button className="link-btn" onClick={() => resetColors(changed)}>Reset all</button></> : ' · nothing changed yet'}. </> : null}Changes apply at once and are saved with your settings.</>
-        : 'Editing a colour carries on in your own copy of this theme (made the first time, reused after); the preset stays as it is.'}</p>
-      {theme.custom && <div className="grid grid-cols-[1fr_auto] gap-3 mb-4 items-end">
-        <ThemeName key={theme.id} name={theme.name} onRename={rename} />
-        <Segmented label="Theme kind" value={theme.kind} onChange={kind => patchCustom({ kind })} options={[{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }]} />
-      </div>}
+      <p className="help mb-3">{theme.custom ? 'Your theme' + (base ? ', based on ' + base.name : '') + '.' : 'These come with the theme. To change them, add a custom theme based on it.'}</p>
       {(['Interface', 'Syntax', 'Status'] as const).map(group => <div key={group} className="mb-4">
         <p className="settings-caption">{group}</p>
         <div className="color-grid">
-          {editableColors.filter(item => item.group === group).map(item => <ColorField key={item.key} label={item.label} value={resolved[item.key]} onChange={value => editColor(item.key, value)}
-            onReset={changed.includes(item.key) && baseColors ? () => resetColors([item.key]) : undefined} resetTo={baseColors?.[item.key]} />)}
+          {editableColors.filter(item => item.group === group).map(item => <div key={item.key} className="color-value"><i style={{ background: resolved[item.key] }} /><span>{item.label}</span><code>{resolved[item.key]}</code></div>)}
         </div>
       </div>)}
-      {theme.custom && <Toggle label="Italic comments" checked={theme.italicComments !== false} onChange={value => patchCustom({ italicComments: value })} />}
     </section>
+    {making && <ThemeWindow edit={making.edit} onClose={() => setMaking(null)} />}
+    {deleting && <DeleteTheme theme={deleting} onClose={() => setDeleting(null)} />}
 
     <section className="settings-group">
       <h3>Text</h3>
@@ -383,28 +323,6 @@ function SyntaxSwatch({ theme, label, active, onClick, background }: { theme: Th
     </span>
     <span className="theme-name">{active && <Icon glyph={Check} size={12} />}{label}</span>
   </button>
-}
-
-function ColorField({ label, value, onChange, onReset, resetTo }: { label: string; value: string; onChange: (value: string) => void; onReset?: () => void; resetTo?: string }) {
-  const [text, setText] = useState(value)
-  useEffect(() => setText(value), [value])
-  const hex6 = value.length === 4 ? '#' + value.slice(1).split('').map(char => char + char).join('') : value.slice(0, 7)
-  return <label className={'color-field' + (onReset ? ' is-changed' : '')}>
-    <input type="color" value={hex6} onChange={event => onChange(event.target.value)} aria-label={label} />
-    <span className="truncate">{label}</span>
-    {onReset && <button type="button" className="color-reset" onClick={event => { event.preventDefault(); onReset() }} title={'Back to ' + (resetTo ?? 'the preset’s colour')} aria-label={'Reset ' + label}><Icon glyph={RotateCcw} size={11} /></button>}
-    <input className="color-hex" value={text} spellCheck={false} aria-label={label + ' hex value'}
-      onChange={event => { setText(event.target.value); if (isHex(event.target.value)) onChange(event.target.value.toLowerCase()) }}
-      onBlur={() => setText(value)} />
-  </label>
-}
-
-/** A custom theme's name: edited freely, tidied when you leave the field (never empty, never a duplicate). */
-function ThemeName({ name, onRename }: { name: string; onRename: (name: string) => void }) {
-  const [text, setText] = useState(name)
-  useEffect(() => setText(name), [name])
-  return <label className="field-label">Name<input className="field mt-1" value={text} onChange={event => setText(event.target.value)}
-    onBlur={() => { if (text !== name) onRename(text) }} onKeyDown={event => { if (event.key === 'Enter') (event.target as HTMLInputElement).blur() }} /></label>
 }
 
 function NumberRow({ label, value, min, max, step = 1, onChange, description }: { label: string; value: number; min: number; max: number; step?: number; onChange: (value: number) => void; description?: string }) {
@@ -1304,8 +1222,19 @@ function CopyButton({ text, onCopied, onFailed }: { text: string; onCopied?: () 
       .finally(() => { timer.current = window.setTimeout(() => setState('idle'), 1800) })
   }
   return <button className={'text-btn copy-btn' + (state === 'copied' ? ' is-copied' : state === 'failed' ? ' is-failed' : '')} onClick={copy} aria-live="polite">
-    {state === 'copied' ? <><Icon glyph={Check} size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><Icon glyph={Copy} size={13} /> Copy</>}
+    {state === 'copied' ? <><CopyIcon copied size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><CopyIcon copied={false} size={13} /> Copy</>}
   </button>
+}
+
+/** The same for a path, as an icon: a tick for a moment. */
+function CopyPath({ path }: { path: string }) {
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 1400)
+    return () => clearTimeout(timer)
+  }, [copied])
+  return <button type="button" className="icon-btn" title={copied ? 'Copied' : 'Copy path'} aria-label="Copy path" onClick={() => { void clipboard.write(path).then(() => setCopied(true)).catch(() => {}) }}><CopyIcon copied={copied} /></button>
 }
 
 function UpdateCheck() {
@@ -1356,7 +1285,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
       {paths && <>
         <p className="settings-caption mt-4">Still keeps its own data here</p>
         {paths.directories.map(dir => <div key={dir} className="path-box mb-1"><span className="truncate flex-1 font-mono text-[11px]">{dir}</span>
-          <IconButton glyph={Copy} label="Copy path" onClick={() => { void navigator.clipboard.writeText(dir) }} /></div>)}
+          <CopyPath path={dir} /></div>)}
       </>}
     </section>
     <section className="settings-group danger-zone">
