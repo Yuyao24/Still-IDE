@@ -1,20 +1,14 @@
-// The first-run introduction: a split screen in two tones, the left half always the reverse of the
-// theme (ink on paper becomes paper on ink), so choosing light or dark flips both halves. On the left,
-// Still's mark with its satellites in orbit: the bright square steps one corner of the inner square for
-// each setup step (a full circle when you're done) while the grey one keeps circling the frame. On the
-// right, five short steps joined by a line that fills as you go: profile, import, appearance, editor
-// and Git. Everything is optional and can be changed in Settings.
+// The first-run introduction: Still's icon on the left (IntroMark.tsx), its squares moving on with each setup
+// step (a full circle when you're done). On the right, five short steps joined by a line that fills as you go:
+// profile, import, appearance, editor and Git. Everything is optional and can be changed in Settings.
 import { useEffect, useState } from 'react'
 import { useSettings } from './settings'
 import { presets, resolve } from './themes'
 import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
+import IntroMark from './IntroMark'
 
-// The dark satellite: one corner of the middle square per step, ending where it started.
-const STEPPED: [number, number][] = [[227, 73], [227, 227], [73, 227], [73, 73], [227, 73]]
-// The grey one: around the outer frame, pausing at each corner and midpoint.
-const AROUND: [number, number][] = [[0, 190], [0, 300], [150, 300], [300, 300], [300, 150], [300, 0], [150, 0], [0, 0], [0, 110]]
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
@@ -22,10 +16,8 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   const { settings, update } = useSettings()
   const [step, setStep] = useState(0)
   const [reached, setReached] = useState(0)
-  const [lap, setLap] = useState(0)
   const [leaving, setLeaving] = useState(false)
   const [imported, setImported] = useState<string>('')
-  useEffect(() => { const timer = setInterval(() => setLap(value => value + 1), 3200); return () => clearInterval(timer) }, [])
   const go = (next: number) => { const to = Math.max(0, Math.min(STEPS.length - 1, next)); setStep(to); setReached(value => Math.max(value, to)) }
   const finish = () => {
     setLeaving(true)
@@ -40,8 +32,6 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   })
   const name = settings.userName.trim()
   const left = STEPS.length - 1 - step
-  const [bx, by] = STEPPED[step]
-  const [gx, gy] = AROUND[lap % AROUND.length]
   const themeFor = (id: string) => presets.find(theme => theme.id === id)
   // Light, dark or the system's choice. Picking a theme also makes it that mode's theme, so switching
   // modes later (here or in Settings) comes back to it.
@@ -58,14 +48,8 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
 
   return <div className={'intro' + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
     <aside className="intro-side">
-      <div className="intro-brand">still{preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}</div>
-      <div className="intro-orbit" aria-hidden="true">
-        <i className="intro-frame" />
-        <i className="intro-middle" />
-        <i className="intro-core" />
-        <i className="intro-sat is-grey" style={{ left: gx, top: gy }} />
-        <i className="intro-sat is-bright" style={{ left: bx, top: by }} />
-      </div>
+      <IntroMark step={step} />
+      {preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}
       <div className="intro-hello">
         <b>{name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
         <span>{left === 0 ? 'Full circle. Ready when you are.' : left + (left === 1 ? ' corner' : ' corners') + ' to go'}</span>
