@@ -39,6 +39,16 @@ export function nameRange(path: string): [number, number] {
   return [start, dot > start ? dot : path.length]
 }
 
+/** Only the name is selected at first, so typing "test.py" or "index.html" over it would leave the old ending
+ *  behind it: an ending that was just typed takes its place. `before`: the text until this key. */
+export function typedPath(typed: string, before: string): string {
+  const { ending } = typeOf(before)
+  if (!ending || !typed.toLowerCase().endsWith(ending)) return typed
+  const rest = typed.slice(0, -ending.length)
+  const own = typeOf(rest) !== other && fileName(rest).lastIndexOf('.') > 0
+  return own && typeOf(before.slice(0, -ending.length)) === other ? rest : typed
+}
+
 /** What the name itself asks for: test_orbit.py starts as a test. */
 export function startFor(path: string): FileStart | undefined {
   const type = typeOf(path), name = fileName(path)

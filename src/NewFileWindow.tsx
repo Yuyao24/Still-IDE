@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { Entry, FileStart } from './bridge'
-import { checkPath, fileTypes, nameRange, newFileText, projectPath, startFor, typeOf, withEnding, type FileType, type PathCheck } from './newFile'
+import { checkPath, fileTypes, nameRange, newFileText, projectPath, startFor, typedPath, typeOf, withEnding, type FileType, type PathCheck } from './newFile'
 import { Modal, Segmented } from './ui'
 
 const remembered = 'still.newFile.type'
@@ -100,7 +100,7 @@ export function NewFileWindow({ project, folder, list, remote, text, onCreate, o
       </div>
       <label className="new-file-label" htmlFor="new-file-path">Name and folder</label>
       <input ref={input} id="new-file-path" data-autofocus="" className={'field new-file-path' + (problem ? ' is-bad' : '')} value={value} spellCheck={false} autoComplete="off" autoCapitalize="off"
-        aria-invalid={Boolean(problem)} aria-describedby="new-file-help" onChange={event => setValue(event.target.value)} />
+        aria-invalid={Boolean(problem)} aria-describedby="new-file-help" onChange={event => setValue(typedPath(event.target.value, value))} />
       <p id="new-file-help" className={'new-file-help' + (problem ? ' is-bad' : '')} role={problem ? 'alert' : undefined}>
         {problem || (check.folders.length ? <>Creates the folder{check.folders.length > 1 && 's'} {check.folders.map((name, index) => <span key={index}>{index > 0 && (index === check.folders.length - 1 ? ' and ' : ', ')}<b>{name}</b></span>)} too.</>
           : <>Type over the name. Add folders with a slash, such as <b>models/planet{type.ending || '.txt'}</b>.</>)}
