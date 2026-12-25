@@ -15,7 +15,7 @@ type Act = (() => void) | false | undefined
 export interface FileActions {
   history?: Act; changes?: Act; copyPath?: Act; copyRelative?: Act; reveal?: Act
   open?: Act; openSide?: Act; openBelow?: Act
-  newFile?: Act; newFolder?: Act; search?: Act; terminal?: Act
+  newFile?: Act; newFolder?: Act; search?: Act; terminal?: Act; deleted?: Act
   cut?: Act; copy?: Act; paste?: Act; duplicate?: Act; rename?: Act; trash?: Act; refresh?: Act
 }
 const row = (action: Act, item: Omit<MenuItem, 'action'>): Row => action && { ...item, action }
@@ -41,6 +41,7 @@ export function fileMenu(a: FileActions, { canPaste, permanent, root }: { canPas
   ], [
     row(a.search, { label: 'Search in this folder…', icon: Search }),
     row(a.terminal, { label: 'Open in terminal', icon: SquareTerminal }),
+    row(a.deleted, { label: 'Deleted files…', icon: History }),
   ], [
     row(a.cut, { label: 'Cut', icon: Scissors, shortcut: mod + '+X' }),
     row(a.copy, { label: 'Copy', icon: Copy, shortcut: mod + '+C' }),
