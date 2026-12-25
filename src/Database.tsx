@@ -7,6 +7,7 @@ import { ChevronDown, ChevronRight, Database as DatabaseGlyph, Download, KeyRoun
 import { save } from '@tauri-apps/plugin-dialog'
 import { Icon, IconButton, SecretInput } from './ui'
 import { desktop, launcher } from './bridge'
+import type { Notify } from './notices'
 
 export interface DbConnection { id: string; label: string; kind: 'sqlite' | 'postgres'; path?: string; url?: string; key?: string; source: 'file' | 'env' | 'saved' }
 interface DbColumn { name: string; type: string; key: boolean }
@@ -36,7 +37,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   root: string; files: () => Promise<string[]>; readFile: (path: string) => Promise<string>; remote: boolean
   /** A database file to select (opened from the file tree). */
   focus: { path: string; nonce: number } | null
-  notify: (message: string) => void
+  notify: Notify
 }) {
   const savedKey = 'still.db.' + root
   const [found, setFound] = useState<DbConnection[]>([])
@@ -108,7 +109,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
       if (done.changed !== 1) { notify(done.changed ? 'That changed ' + done.changed + ' rows; check the table.' : 'No row matched; the table may have changed. Run the query again.'); return }
       setResult(previous => previous && { ...previous, rows: previous.rows.map((cells, index) => index === row ? cells.map((cell, at) => at === column ? next : cell) : cells) })
       setEditing(null)
-    } catch (problem) { notify('Couldn’t save: ' + String(problem)) }
+    } catch (problem) { notify.fail('Couldn’t save: ' + String(problem)) }
   }
   function exportCsv() {
     if (!result?.columns.length) return
@@ -117,8 +118,8 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     const base = (editable?.name.replace(/"/g, '').split('.').at(-1) ?? 'results') + '.csv'
     if (!desktop) { const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); link.download = base; link.click(); return }
     void save({ title: 'Export results as CSV', defaultPath: base, filters: [{ name: 'CSV', extensions: ['csv'] }] }).then(path => {
-      if (path) return launcher.writeText(path, csv).then(() => notify('Saved ' + result.rows.length + ' rows to ' + path.split(/[\\/]/).at(-1) + '.'))
-    }).catch(problem => notify(String(problem)))
+      if (path) return launcher.writeText(path, csv).then(() => notify.done('Saved ' + result.rows.length + ' rows to ' + path.split(/[\\/]/).at(-1) + '.'))
+    }).catch(problem => notify.fail(String(problem)))
   }
 
   async function run(text = sql, on = current) {
@@ -158,7 +159,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     // The password goes to the system keychain; the address is saved without it.
     if (password) {
       try { if (await invoke<string>('db_save_password', { key: parts.key, password }) === 'session') notify('There’s no system keychain to keep the password in, so Still will ask for it again next time.') }
-      catch (problem) { notify('Couldn’t keep the password: ' + String(problem)); return }
+      catch (problem) { notify.fail('Couldn’t keep the password: ' + String(problem)); return }
     }
     const item: DbConnection = { id: 'saved:' + crypto.randomUUID(), label: labelFor(parts.url), kind: 'postgres', url: parts.url, key: parts.key, source: 'saved' }
     setSaved(previous => [...previous, item])
