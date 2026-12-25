@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { undoDepth } from '@codemirror/commands'
 import { EditorState, Transaction } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import DOMPurify from 'dompurify'
@@ -123,6 +124,12 @@ function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string
 }
 
 const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk', agent: 'Assistant\u2019s version', pane: 'Version from another view', restored: 'Version brought back from last time' }
+
+/** A deleted cell, with where it was (after which cell, or at which place) and how many edits each other cell could
+ *  undo at the time: edits made since are undone before the cell comes back. */
+interface Deleted { cell: Cell; after: string | null; index: number; depths: Map<string, number> }
+/** Kept outside the view, so a deleted cell can still be brought back after looking at another tab. */
+const deletedCells = new Map<string, Deleted[]>()
 
 /** `onChange(text, base)`: `base` is the text this view last had from the tab, so an edit made against
  *  older text can't overwrite newer text (see conflicts.ts). `theirs`: other versions waiting for a
@@ -290,6 +297,58 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     setCurrent(index + by)
   }
 
+  const root = useRef<HTMLDivElement>(null)
+  const deletedKey = rootPath + '\n' + (tabId ?? path)
+  /** The cell editor an element is in, and its cell. */
+  const editorOf = (element: Element) => {
+    const dom = element.closest<HTMLElement>('.cm-editor'), cell = element.closest<HTMLElement>('.nb-cell')?.dataset.cell
+    const editor = dom && EditorView.findFromDOM(dom)
+    return editor && cell ? { cell, editor } : null
+  }
+  function remove(index: number) {
+    const cells = bookRef.current?.cells ?? []
+    if (cells.length < 2) return
+    const cell = cells[index]
+    const depths = new Map([...root.current?.querySelectorAll('.cm-editor') ?? []].flatMap(element => {
+      const found = editorOf(element)
+      return found ? [[found.cell, undoDepth(found.editor.state)] as const] : []
+    }))
+    deletedCells.set(deletedKey, [...deletedCells.get(deletedKey) ?? [], { cell, after: cells[index - 1]?.id ?? null, index, depths }].slice(-50))
+    // Waiting to run: it never will. One that is running finishes first.
+    if (queueRef.current.indexOf(cell.id) > 0) setQueueNow(queueRef.current.filter(item => item !== cell.id))
+    update(value => ({ ...value, cells: value.cells.filter(item => item.id !== cell.id) }))
+    setCurrent(Math.min(index, cells.length - 2))
+    // The button that was pressed is gone; undo is heard from the notebook.
+    root.current?.focus({ preventScroll: true })
+  }
+  /** Brings back the cell deleted last. False when there is none. */
+  function restore() {
+    const list = [...deletedCells.get(deletedKey) ?? []]
+    const cells = bookRef.current?.cells ?? []
+    let last = list.pop()
+    // Already back another way (an earlier version of the file, the other pane).
+    while (last && cells.some(cell => cell.id === last!.cell.id)) last = list.pop()
+    deletedCells.set(deletedKey, list)
+    if (!last) return false
+    const { cell, after, index } = last
+    const before = cells.findIndex(item => item.id === after)
+    const at = after === null ? 0 : before >= 0 ? before + 1 : Math.min(index, cells.length)
+    update(value => ({ ...value, cells: [...value.cells.slice(0, at), cell, ...value.cells.slice(at)] }))
+    setCurrent(at)
+    requestAnimationFrame(() => root.current?.querySelectorAll('.nb-cell')[at]?.scrollIntoView({ block: 'nearest' }))
+    return true
+  }
+  /** Ctrl+Z brings a deleted cell back, unless the cell being edited has newer edits of its own to undo. */
+  function undoDelete(event: React.KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'z') return
+    const target = event.target as Element
+    const editing = editorOf(target)
+    if (!editing && target.closest('input, textarea, [contenteditable="true"]')) return
+    const last = deletedCells.get(deletedKey)?.at(-1)
+    if (!last || (editing && undoDepth(editing.editor.state) > (last.depths.get(editing.cell) ?? 0))) return
+    if (restore()) { event.preventDefault(); event.stopPropagation() }
+  }
+
   const versions = theirs ?? []
   const banner = versions.length > 0 && <div className="nb-conflict" role="alert">
     <p>This notebook changed somewhere else while you had unsaved changes. Both are kept: choose which to keep. The others are copied to local history first.</p>
@@ -302,7 +361,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   if (!book) return <div className="nb">{banner}<p className="doc-message">{typeof parsed === 'string' ? parsed : ''} Use the Edit view to see the raw file.</p></div>
   const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
 
-  return <div className="nb">
+  return <div className="nb" ref={root} tabIndex={-1} onKeyDownCapture={undoDelete}>
     <div className="nb-bar">
       <button className="text-btn primary" disabled={!canRun || kernel === 'starting'} onClick={() => { void run(book.cells.map(cell => cell.id)) }}><Icon glyph={CirclePlay} size={13} />Run all</button>
       <IconButton glyph={Square} label="Interrupt" disabled={kernel !== 'busy'} onClick={() => { void interrupt() }} />
@@ -315,7 +374,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
       {book.cells.map((cell, index) => {
         const queued = queue.includes(cell.id)
         const running = queue[0] === cell.id && kernel === 'busy'
-        return <section key={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)}>
+        return <section key={cell.id} data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)}>
           <div className="nb-gutter">
             {cell.cell_type === 'code' && <>
               <button className="nb-run" title="Run this cell (Shift+Enter)" disabled={!canRun} onClick={() => { void run([cell.id]) }}><Icon glyph={running ? Square : Play} size={11} /></button>
@@ -338,7 +397,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
             <IconButton glyph={cell.cell_type === 'code' ? Type : Code2} label={cell.cell_type === 'code' ? 'Make this a Markdown cell' : 'Make this a code cell'} onClick={() => setCell(cell.id, value => ({ ...value, cell_type: value.cell_type === 'code' ? 'markdown' : 'code', outputs: [] }))} />
             <IconButton glyph={ChevronUp} label="Move up" disabled={index === 0} onClick={() => move(index, -1)} />
             <IconButton glyph={ChevronDown} label="Move down" disabled={index === book.cells.length - 1} onClick={() => move(index, 1)} />
-            <IconButton glyph={Trash2} label="Delete cell" onClick={() => update(value => ({ ...value, cells: value.cells.length > 1 ? value.cells.filter(item => item.id !== cell.id) : value.cells }))} />
+            <IconButton glyph={Trash2} label="Delete cell" onClick={() => remove(index)} />
           </div>
           <div className="nb-add">
             <button onClick={() => insert(index + 1, 'code')}><Icon glyph={Plus} size={11} />Code</button>

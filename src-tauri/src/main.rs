@@ -9,6 +9,7 @@ mod container;
 mod db;
 mod debug;
 mod docs;
+mod env_file;
 mod history;
 mod key_protect;
 mod jdebug;

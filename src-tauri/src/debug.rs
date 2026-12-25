@@ -3,7 +3,7 @@
 //! nothing needs installing. Program output goes through the normal Output pane; the
 //! driver and the app talk over a private local socket (JSON lines).
 use crate::{
-    process::{command, parse_args, python, Jobs},
+    process::{command, parse_args, plain_path, python, Jobs},
     workspace::{err, relative, resolve, root, Result},
 };
 use serde::Deserialize;
@@ -318,7 +318,7 @@ pub fn debug_start(
         }
         let _ = events.emit("debug-event", serde_json::json!({ "id": session_id, "event": "ended" }));
     });
-    let root_for_driver = cwd.clone();
+    let root_for_driver = plain_path(&cwd).into_owned();
     jobs.start(app, id, true, move |job| {
         job.use_permit(permit, Some(env_dir));
         let (program, _, _) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
@@ -327,7 +327,7 @@ pub fn debug_start(
             .env("STILL_DEBUG_PORT", port.to_string())
             .env("STILL_DEBUG_ROOT", &root_for_driver)
             .args(["-u", "-c", DRIVER])
-            .arg(&file)
+            .arg(plain_path(&file).as_ref())
             .args(&args);
         job.emit("command", format!("$ debug {path}\n"));
         let (code, _) = job.run_last(&mut cmd, false)?;
