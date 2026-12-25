@@ -99,7 +99,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
     close()
     dialog.action(value.trim())
   }
-  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close() }}>
+  return <div className="modal-backdrop is-question" onMouseDown={event => { if (event.target === event.currentTarget) close() }}>
     <form ref={form} className="palette" role="dialog" aria-label={dialog.title} aria-modal="true" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); close() } }}>
       <div className="side-head border-b border-line"><h2 className="font-medium">{dialog.title}</h2><IconButton glyph={X} label="Close dialog" onClick={close} /></div>
       <div className="p-3">
