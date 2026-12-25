@@ -483,6 +483,24 @@ fn renames_and_deleted_files_keep_their_histories_apart() {
     save("keys.txt", "plain");
     delete("keys.txt");
     is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    // Back from the protected name, a file has its history again, deleted or not; so has a folder's.
+    save("m.txt", "m");
+    for (from, to) in [("m.txt", ".env.m"), (".env.m", "m.txt"), ("m.txt", "n.txt")] { rename(&s, from, to).unwrap() }
+    assert_eq!(offered(&s, "n.txt"), ["m"]);
+    for (from, to) in [("lib", ".ssh"), (".ssh", "lib2")] { rename(&s, from, to).unwrap() }
+    rename(&s, "lib2", ".ssh").unwrap();
+    rename(&s, ".ssh", "lib").unwrap();
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    // A deleted file that came back and was edited on is one file, with one history.
+    save("g.txt", "one");
+    save("g.txt", "two");
+    delete("g.txt");
+    s.file("g.txt", "one");
+    history::resume(&base, &s.root(), "g.txt", "one").unwrap();
+    save("g.txt", "three");
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    rename(&s, "g.txt", "h.txt").unwrap();
+    assert_eq!(offered(&s, "h.txt"), ["three", "two", "one"]);
     // An empty new file isn't an old one back because that was once empty.
     save("e.py", "");
     save("e.py", "e");

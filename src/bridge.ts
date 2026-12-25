@@ -521,8 +521,9 @@ export const protectedCopies = {
 export interface DeletedFile { path: string; deleted: number | null; versions: { id: string; time: number; size: number }[] }
 
 export const history = {
-  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
-  save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
+  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. `previous` is the
+   *  text the save replaced: it shows whether a deleted file came back. */
+  save: (rootPath: string, path: string, contents: string, everSensitive: boolean, previous?: string) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive, previous: previous ?? null }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
   deleted: (rootPath: string) => invoke<DeletedFile[]>('history_deleted', { rootPath }),

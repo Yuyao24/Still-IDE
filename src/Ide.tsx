@@ -1205,7 +1205,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: target.path, text: 'Edited ' + fileName(target.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      if (!remote && !workspace.sample) void history.save(workspace.root, target.path, target.contents, target.everSensitive !== false).catch(() => {})
+      if (!remote && !workspace.sample) void history.save(workspace.root, target.path, target.contents, target.everSensitive !== false, base).catch(() => {})
       tellServers([{ path: target.path, type: 'changed' }])
       if (docKind(target.path) === 'tex') compileTex(target.path)
       testsAfterSave(target.path)
