@@ -1,4 +1,5 @@
 use crate::{
+    git_account,
     process::{check, command, Jobs},
     trust,
     workspace::{err, relative, resolve, root, Result},
@@ -19,6 +20,7 @@ pub(crate) fn git(cwd: &Path) -> Command {
         command.args(["-c", "core.fsmonitor=false"]);
         trust::confine(&mut command, cwd);
     }
+    git_account::with_helper(&mut command);
     command.arg("--literal-pathspecs").env("GIT_TERMINAL_PROMPT", "0");
     command
 }
@@ -176,7 +178,7 @@ fn on_a_server(address: &str) -> bool {
 
 /// What `git config --list --show-scope -z` printed: whether each setting is the person's own (and not
 /// the project's), its key and its value.
-fn entries(listing: &str) -> impl Iterator<Item = (bool, &str, &str)> {
+pub(crate) fn entries(listing: &str) -> impl Iterator<Item = (bool, &str, &str)> {
     let mut fields = listing.split_terminator('\0');
     std::iter::from_fn(move || {
         let (scope, entry) = (fields.next()?, fields.next()?);
@@ -378,6 +380,7 @@ pub struct GitStatus {
 pub async fn git_status(root_path: String) -> Result<GitStatus> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        git_account::refresh(&cwd);
         let output = background_git(&cwd)
             .args(["rev-parse", "--show-prefix"])
             .output()
@@ -558,6 +561,7 @@ pub fn git_action(
                     .map(str::trim)
                     .filter(|message| !message.is_empty())
                     .ok_or("Enter a commit message.")?;
+                git_account::commit_as(&mut cmd, &cwd);
                 cmd.args(["commit", "-m", message]);
             }
             "push" => {
@@ -761,6 +765,37 @@ pub struct Stash {
     when: String,
 }
 
+/// The commit a ref points to, if there is such a ref.
+fn commit_at(cwd: &Path, name: &str) -> Option<String> {
+    text(background_git(cwd).args(["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")])).ok().map(|hash| hash.trim().to_owned())
+}
+
+/// The files with a conflict that isn't sorted out yet, anywhere in the repository.
+fn conflicted(cwd: &Path) -> Result<Vec<String>> {
+    let listing = text(background_git(cwd).args(["--no-literal-pathspecs", "ls-files", "--unmerged", "--full-name", "-z", "--", ":/"]))?;
+    let mut files: Vec<String> = listing.split_terminator('\0').filter_map(|entry| Some(entry.split_once('\t')?.1.to_owned())).collect();
+    files.dedup();
+    Ok(files)
+}
+
+/// `also`: what else went wrong, in Git's words. A new file in the stash may then not have come back, so
+/// the stash can hold the only copy.
+fn stash_conflict(files: &[String], also: &str) -> String {
+    let named = match files {
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} and {} more", rest.len()),
+        [] => String::new(),
+    };
+    let open = if files.len() == 1 { "it" } else { "them" };
+    let conflict = format!("The stash conflicts with your files in {named}. Open {open} to choose what to keep. The stash itself is kept");
+    if also.is_empty() {
+        format!("{conflict}, so nothing is lost: drop it under Stashes when you're done.")
+    } else {
+        format!("{conflict}. Not all of it may have come back, so don't drop it yet. Git also said: {also}")
+    }
+}
+
 /// Stashes: put changes aside (`push`, untracked files too), bring the latest back (`pop`),
 /// or apply / drop a particular one. Returns the list after the action.
 #[tauri::command]
@@ -774,12 +809,24 @@ pub async fn git_stash(root_path: String, action: String, index: Option<u32>, me
         match action.as_str() {
             "push" => {
                 let mut cmd = acting_git(&cwd, false, &[])?;
+                git_account::commit_as(&mut cmd, &cwd);
                 cmd.args(["stash", "push", "--include-untracked"]);
                 if let Some(message) = message.as_deref().map(str::trim).filter(|value| !value.is_empty()) { cmd.args(["-m", message]); }
+                let before = commit_at(&cwd, "refs/stash");
                 check(cmd.output().map_err(err)?)?;
+                // Git calls this a success too.
+                if commit_at(&cwd, "refs/stash") == before { return Err("There are no changes to stash.".into()) }
             }
-            "pop" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "pop", &target]).output().map_err(err)?)?; }
-            "apply" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "apply", &target]).output().map_err(err)?)?; }
+            "pop" | "apply" => {
+                if !conflicted(&cwd)?.is_empty() { return Err("Some files still have conflicts from before. Sort those out and stage them, then bring back the stash.".into()) }
+                let output = acting_git(&cwd, false, &trees)?.args(["stash", &action, &target]).output().map_err(err)?;
+                if !output.status.success() {
+                    // Git names the files only among its ordinary output.
+                    let files = conflicted(&cwd)?;
+                    if !files.is_empty() { return Err(stash_conflict(&files, String::from_utf8_lossy(&output.stderr).trim())) }
+                    check(output)?;
+                }
+            }
             "drop" => { check(acting_git(&cwd, false, &trees)?.args(["stash", "drop", &target]).output().map_err(err)?)?; }
             "list" => {}
             _ => return Err("Unknown stash action.".into()),
@@ -827,18 +874,95 @@ pub async fn git_remote_url(root_path: String) -> Result<String> {
     .map_err(err)?
 }
 
-/// Fetches a GitHub pull request into a local branch `pr-<number>` and switches to it.
+/// What checking out a pull request did, or needs to know first.
+#[derive(Serialize)]
+pub struct PrCheckout {
+    branch: String,
+    /// False: the branch and the pull request have both moved on, so nothing was changed. Ask, and call again with `keep`.
+    switched: bool,
+    /// How many commits of the branch aren't in the pull request.
+    own: u32,
+    /// The branch that now holds those commits.
+    kept: Option<String>,
+    /// What Git complained about although it did switch: a hook of the project's that failed.
+    problem: Option<String>,
+}
+
+/// Which side to take when both have moved on.
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrKeep {
+    /// The branch as it is here.
+    Mine,
+    /// The pull request as it is on GitHub; the commits here get a branch of their own.
+    Latest,
+}
+
+/// Fetches a GitHub pull request and switches to it, as the local branch `pr-<number>`. Commits that are
+/// only in that branch are never dropped.
 #[tauri::command]
-pub async fn git_checkout_pr(root_path: String, number: u32) -> Result<String> {
+pub async fn git_checkout_pr(root_path: String, number: u32, keep: Option<PrKeep>) -> Result<PrCheckout> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
         let branch = format!("pr-{number}");
-        check(acting_git(&cwd, true, &[])?.args(["fetch", "origin", &format!("pull/{number}/head:{branch}"), "--force"]).output().map_err(err)?)?;
-        check(acting_git(&cwd, false, &[&format!("refs/heads/{branch}"), &branch])?.args(["checkout", "--no-guess", &branch]).output().map_err(err)?)?;
-        Ok(branch)
+        let full = format!("refs/heads/{branch}");
+        // Not straight into the branch: it may hold commits of the person's own.
+        check(acting_git(&cwd, true, &[])?.args(["fetch", "origin", &format!("pull/{number}/head")]).output().map_err(err)?)?;
+        let latest = commit_at(&cwd, "FETCH_HEAD").ok_or("Git didn't say what it fetched.")?;
+        let here = commit_at(&cwd, &full);
+        let only_in = |a: &str, b: &str| -> Result<u32> {
+            text(background_git(&cwd).args(["rev-list", "--count", a, &format!("^{b}")]))?.trim().parse().map_err(err)
+        };
+        let (own, new) = match &here {
+            Some(here) => (only_in(here, &latest)?, only_in(&latest, here)?),
+            None => (0, 1),
+        };
+        if own > 0 && new > 0 && keep.is_none() { return Ok(PrCheckout { branch, switched: false, own, kept: None, problem: None }) }
+        if own > 0 && (new == 0 || keep == Some(PrKeep::Mine)) {
+            check(acting_git(&cwd, false, &[&full, &branch])?.args(["checkout", "--no-guess", &branch]).output().map_err(err)?)?;
+            return Ok(PrCheckout { branch, switched: true, own, kept: None, problem: None });
+        }
+        if here.is_some() && text(background_git(&cwd).args(["symbolic-ref", "--quiet", "HEAD"])).map_or(true, |head| head.trim() != full) {
+            // Before 2.44, Git would move the branch under the other folder's files.
+            let elsewhere = text(background_git(&cwd).args(["for-each-ref", "--format=%(worktreepath)", &full]))?;
+            if !elsewhere.trim().is_empty() { return Err(format!("{branch} is already checked out in another folder: {}", elsewhere.trim())) }
+        }
+        let kept = match &here {
+            Some(here) if own > 0 => Some(keep_commits(&cwd, &branch, here)?),
+            _ => None,
+        };
+        // Moves the branch only if the switch itself works.
+        let switched = acting_git(&cwd, false, &[&latest])
+            .and_then(|mut command| check(command.args(["checkout", "--no-track", "-B", &branch, &latest]).output().map_err(err)?));
+        // A hook that fails after the switch makes Git report failure too, but the branch has moved.
+        let moved = commit_at(&cwd, &full).as_ref() == Some(&latest) && here.as_ref() != Some(&latest);
+        let problem = switched.err();
+        if let (Some(message), false) = (&problem, moved) {
+            if let (Some((name, true)), Some(here)) = (&kept, &here) {
+                let _ = background_git(&cwd).args(["update-ref", "-d", &format!("refs/heads/{name}"), here]).output();
+            }
+            return Err(message.clone());
+        }
+        Ok(PrCheckout { branch, switched: true, own, kept: kept.map(|(name, _)| name), problem })
     })
     .await
     .map_err(err)?
+}
+
+/// Gives `commit` a branch beside `branch`. Returns its name, and whether it's new.
+fn keep_commits(cwd: &Path, branch: &str, commit: &str) -> Result<(String, bool)> {
+    for count in 1..1000 {
+        let name = if count == 1 { format!("{branch}-earlier") } else { format!("{branch}-earlier-{count}") };
+        match commit_at(cwd, &format!("refs/heads/{name}")) {
+            Some(there) if there == commit => return Ok((name, false)),
+            Some(_) => continue,
+            None => {
+                check(acting_git(cwd, false, &[])?.args(["branch", "--no-track", &name, commit]).output().map_err(err)?)?;
+                return Ok((name, true));
+            }
+        }
+    }
+    Err(format!("There are too many copies of {branch} already."))
 }
 
 // ---- Commit graph: every branch's commits with their parents, and what a commit changed ----
@@ -913,23 +1037,28 @@ pub async fn git_commit_detail(root_path: String, hash: String) -> Result<Commit
         let date = parts.next().unwrap_or("").trim().to_owned();
         let parent = parts.next().unwrap_or("").split_whitespace().next().map(str::to_owned);
         let range: Vec<String> = match &parent { Some(parent) => vec!["diff".into(), "--no-ext-diff".into(), "--no-textconv".into(), "-M".into(), parent.clone(), hash.clone()], None => vec!["show".into(), "--no-ext-diff".into(), "--no-textconv".into(), "-M".into(), "--format=".into(), hash.clone()] };
-        let names = background_git(&cwd).args(&range).arg("--name-status").output().map_err(err)?;
-        let numbers = background_git(&cwd).args(&range).arg("--numstat").output().map_err(err)?;
+        // With -z, paths are exact: nothing is quoted, and a rename gives its two names apart.
+        let names = background_git(&cwd).args(&range).args(["--name-status", "-z"]).output().map_err(err)?;
+        let numbers = background_git(&cwd).args(&range).args(["--numstat", "-z"]).output().map_err(err)?;
         let mut counts = HashMap::new();
-        for line in String::from_utf8_lossy(&numbers.stdout).lines() {
-            let mut fields = line.split('\t');
-            let (Some(added), Some(removed)) = (fields.next(), fields.next()) else { continue };
-            let path = fields.last().unwrap_or("").to_owned();
+        let numbers = String::from_utf8_lossy(&numbers.stdout);
+        let mut fields = numbers.split_terminator('\0');
+        while let Some(entry) = fields.next() {
+            let mut entry = entry.splitn(3, '\t');
+            let (Some(added), Some(removed), Some(path)) = (entry.next(), entry.next(), entry.next()) else { continue };
+            // A rename: no name here, but the old and the new one after it.
+            let path = if path.is_empty() { fields.next(); fields.next().unwrap_or("") } else { path };
             counts.insert(path, (added.parse().ok(), removed.parse().ok()));
         }
-        let files = String::from_utf8_lossy(&names.stdout).lines().filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let status = fields.first()?.chars().next()?.to_string();
-            let (old_path, path) = if fields.len() >= 3 { (Some(fields[1].to_owned()), fields[2].to_owned()) } else { (None, fields.get(1)?.to_string()) };
-            // numstat names a rename as "old => new" or "{a => b}/c"; match on the new name's end.
-            let (additions, deletions) = counts.iter().find(|(key, _)| *key == &path || key.ends_with(&path) || key.contains(" => ") && key.rsplit(" => ").next().map(|end| end.trim_end_matches('}')).is_some_and(|end| path.ends_with(end))).map(|(_, value)| *value).unwrap_or((None, None));
-            Some(CommitFile { path, old_path, status, additions, deletions })
-        }).collect();
+        let names = String::from_utf8_lossy(&names.stdout);
+        let mut fields = names.split_terminator('\0');
+        let mut files = Vec::new();
+        while let Some(status) = fields.next().and_then(|status| status.chars().next()) {
+            let old_path = if matches!(status, 'R' | 'C') { fields.next().map(str::to_owned) } else { None };
+            let Some(path) = fields.next() else { break };
+            let (additions, deletions) = counts.get(path).copied().unwrap_or((None, None));
+            files.push(CommitFile { path: path.to_owned(), old_path, status: status.to_string(), additions, deletions });
+        }
         Ok(CommitDetail { message, author, date, parent, files })
     })
     .await
@@ -940,30 +1069,50 @@ pub async fn git_commit_detail(root_path: String, hash: String) -> Result<Commit
 pub struct GitIdentity {
     name: String,
     email: String,
-    helper: String,
+    /// The name and signing are in git's global settings, for commits outside Still too.
+    everywhere: bool,
 }
 
-fn global_git() -> Command {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let mut command = command("git", &home);
+/// Git outside any project, without anything of Still's.
+pub(crate) fn plain_git() -> Command {
+    let mut command = command("git", &home_dir());
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
-fn global_value(key: &str) -> String {
+/// Git outside any project, with the credential helper that has the sign-in.
+pub(crate) fn global_git() -> Command {
+    let mut command = plain_git();
+    git_account::with_helper(&mut command);
+    command
+}
+
+pub(crate) fn global_value(key: &str) -> String {
     global_git().args(["config", "--global", "--get", key]).output().ok().filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default()
 }
 
-/// Who commits are made as (git's global user.name and user.email), and which credential helper keeps passwords.
-#[tauri::command]
-pub async fn git_identity() -> Result<GitIdentity> {
-    tauri::async_runtime::spawn_blocking(|| Ok(GitIdentity { name: global_value("user.name"), email: global_value("user.email"), helper: global_value("credential.helper") }))
-        .await
-        .map_err(err)?
+fn identity_now() -> GitIdentity {
+    let account = git_account::account();
+    let (name, email) = account.shown();
+    GitIdentity { name, email, everywhere: account.everywhere() }
 }
 
-fn credential(action: &str, input: &str) -> Result<()> {
+/// Who commits made in Still are made as, and whether that goes for all of git.
+#[tauri::command]
+pub async fn git_identity() -> Result<GitIdentity> {
+    tauri::async_runtime::spawn_blocking(identity_now).await.map_err(err)
+}
+
+/// Uses the name and signing for every commit on this computer, or only for those made in Still.
+/// Only the main window may do this.
+#[tauri::command]
+pub async fn git_identity_everywhere(webview: tauri::Webview, everywhere: bool) -> Result<GitIdentity> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || git_account::set_everywhere(everywhere).map(|()| identity_now())).await.map_err(err)?
+}
+
+pub(crate) fn credential(action: &str, input: &str) -> Result<()> {
     use std::io::Write;
     let mut child = global_git().args(["credential", action]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(err)?;
     child.stdin.take().ok_or("Couldn't talk to git.")?.write_all(input.as_bytes()).map_err(err)?;
@@ -972,34 +1121,26 @@ fn credential(action: &str, input: &str) -> Result<()> {
 }
 
 /// Signs git in to a GitHub account: commits are made with this name and email, and pushes to
-/// github.com use the token, which git's own credential helper keeps (the system's credential store).
+/// github.com use the token, which git's own credential helper keeps (the system's credential store,
+/// or without one the place the person chose: `keep`).
 /// Only the main window may do this (Step 9).
 #[tauri::command]
-pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>, keep: Option<git_account::Keep>) -> Result<()> {
     // Wiped when dropped, whether or not the window may do this.
     let token = token.map(zeroize::Zeroizing::new);
     crate::ai_http::main_window_only(&webview)?;
-    github_account_store(login, name, email, token).await
+    github_account_store(login, name, email, token, keep).await
 }
 
 /// What `github_account_set` does, for Rust callers (the GitHub sign-in in ai_http.rs).
-pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>) -> Result<()> {
+pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>, keep: Option<git_account::Keep>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
-        check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
-        check(global_git().args(["config", "--global", "user.email", email.trim()]).output().map_err(err)?)?;
         if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
             if token.contains('\n') || login.contains('\n') { return Err("That token doesn't look right.".into()) }
-            // Without a helper git keeps nothing: use the system's usual one.
-            if global_value("credential.helper").is_empty() {
-                let helper = if cfg!(windows) { "manager" } else if cfg!(target_os = "macos") { "osxkeychain" } else { "store" };
-                check(global_git().args(["config", "--global", "credential.helper", helper]).output().map_err(err)?)?;
-            }
-            credential("reject", "protocol=https\nhost=github.com\n\n").ok();
-            let input = zeroize::Zeroizing::new(format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()));
-            credential("approve", &input)?;
+            git_account::sign_in(login.trim(), token.trim(), keep)?;
         }
-        Ok(())
+        git_account::set_identity(name.trim(), email.trim())
     })
     .await
     .map_err(err)?
@@ -1010,7 +1151,7 @@ pub(crate) async fn github_account_store(login: String, name: String, email: Str
 #[tauri::command]
 pub async fn github_account_clear(webview: tauri::Webview) -> Result<()> {
     crate::ai_http::main_window_only(&webview)?;
-    tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(git_account::sign_out).await.map_err(err)?
 }
 
 // ---- Signed commits ----------------------------------------------------------------------------------
@@ -1063,7 +1204,7 @@ fn protect_failed(reason: &str) -> String {
     format!("Couldn't restrict who can read the signing key file ({reason}), so Still didn't turn signing on or change your git settings.")
 }
 
-fn home_dir() -> std::path::PathBuf {
+pub(crate) fn home_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
@@ -1102,12 +1243,18 @@ fn public_key_only(text: &str) -> String {
 }
 
 fn signing_now() -> Signing {
-    let key = global_value("user.signingkey");
-    let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
+    let (key, enabled) = match git_account::account().own_signing() {
+        Some(key) => (key.to_owned(), !key.is_empty()),
+        None => {
+            let key = global_value("user.signingkey");
+            let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
+            (key, enabled)
+        }
+    };
     Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), verified: String::new(), protection: protection_now(&key) }
 }
 
-/// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
+/// Makes Still's signing key if there isn't one, and has git sign commits with it. Returns the public key.
 fn signing_enable() -> Result<String> {
     signing_enable_with(crate::key_protect::protect)
 }
@@ -1133,9 +1280,7 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
     let key = std::fs::read_to_string(&public).map_err(err)?.trim().to_string();
     if !key.starts_with("ssh-ed25519 ") { return Err("The signing key couldn't be read.".into()) }
     let path = public.to_string_lossy().replace('\\', "/");
-    for (name, value) in [("gpg.format", "ssh"), ("user.signingkey", path.as_str()), ("commit.gpgsign", "true")] {
-        check(global_git().args(["config", "--global", name, value]).output().map_err(err)?)?;
-    }
+    git_account::set_signing(&path)?;
     Ok(key)
 }
 
@@ -1146,6 +1291,9 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
 pub(crate) fn github_account_token() -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
     credential_fill(credential_fill_command(), CREDENTIAL_LIMIT)
 }
+
+/// Whether git has a sign-in for github.com. Err: it couldn't be asked or didn't answer.
+pub(crate) fn credential_kept() -> std::result::Result<bool, ()> { github_account_token().map(|token| token.is_some()) }
 
 /// How long git (and any credential helper it starts) may take to answer.
 const CREDENTIAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1597,7 +1745,7 @@ pub async fn git_signing_set(webview: tauri::Webview, enable: bool, title: Strin
     crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         if !enable {
-            check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().map_err(err)?)?;
+            git_account::set_signing("")?;
             return Ok(signing_now());
         }
         let key = signing_enable()?;
@@ -1645,19 +1793,50 @@ pub async fn git_signing_check(webview: tauri::Webview, login: Option<String>) -
 }
 
 #[cfg(test)]
-mod signing_tests {
+pub(crate) mod signing_tests {
     use super::*;
 
-    /// These tests change HOME and git's global settings for the process: one at a time.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How many tests are using the process's own HOME, or -1 while one test has changed it. Git reads
+    /// the settings there, and on Windows it can't while another test's git is writing them.
+    static HOME_USERS: (std::sync::Mutex<i32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    /// For a test that runs git with the HOME there is: none changes it while this is held. A test may
+    /// hold more than one.
+    pub(crate) struct UsualHome(());
+
+    impl UsualHome {
+        pub(crate) fn hold() -> Self { count_home(|users| *users >= 0, 1); UsualHome(()) }
+    }
+
+    impl Drop for UsualHome {
+        fn drop(&mut self) { count_home(|_| true, -1); }
+    }
+
+    /// While HOME is changed, for one test at a time.
+    struct ChangedHome;
+
+    impl ChangedHome {
+        fn hold() -> Self { count_home(|users| *users == 0, -1); ChangedHome }
+    }
+
+    impl Drop for ChangedHome {
+        fn drop(&mut self) { count_home(|_| true, 1); }
+    }
+
+    fn count_home(ready: impl Fn(&i32) -> bool, change: i32) {
+        let (users, changed) = &HOME_USERS;
+        let mut users = changed.wait_while(users.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), |users| !ready(users)).unwrap_or_else(|poisoned| poisoned.into_inner());
+        *users += change;
+        changed.notify_all();
+    }
 
     /// Runs `body` with a fresh home folder (its path has a space, as in "C:\\Users\\First Last")
     /// and git reading only that home's global settings. Restores everything afterwards.
-    fn with_home(name: &str, body: impl FnOnce(&Path)) {
-        let _lock = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub(crate) fn with_home(name: &str, body: impl FnOnce(&Path)) {
+        let _changed = ChangedHome::hold();
         let home = std::env::temp_dir().join(format!("still signing {name} {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(home.join(".still-test")).unwrap();
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "USERPROFILE", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "GIT_CONFIG_COUNT"].iter().map(|key| (*key, std::env::var_os(key))).collect();
         std::env::set_var("HOME", &home);
         std::env::remove_var("USERPROFILE");
@@ -1692,7 +1871,10 @@ mod signing_tests {
         git(&["config", "user.email", "test@example.com"]);
         std::fs::write(home.join("allowed"), format!("test@example.com {key}\n")).unwrap();
         git(&["config", "gpg.ssh.allowedSignersFile", &home.join("allowed").to_string_lossy()]);
-        git(&["commit", "-q", "--allow-empty", "-m", "signed"]);
+        let mut commit = global_git();
+        commit.current_dir(&repo);
+        git_account::commit_as(&mut commit, &repo);
+        check(commit.args(["commit", "-q", "--allow-empty", "-m", "signed"]).output().unwrap()).unwrap();
         git(&["log", "-1", "--format=%G?"]).trim() == "G"
     }
 
@@ -1841,8 +2023,9 @@ mod signing_tests {
         assert_eq!(signing_enable().unwrap(), key);
         // A commit made now is signed with it, and verifies against it.
         assert!(signed_commit_verifies(home, &key));
+        assert_eq!(git_signing_settings(), [const { String::new() }; 3], "git's own settings stay as they are");
         // Turning it off stops signing.
-        check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().unwrap()).unwrap();
+        git_account::set_signing("").unwrap();
         assert!(!signing_now().enabled);
 
         // The upload: a stand-in for GitHub's API answers as it would.
@@ -2357,6 +2540,7 @@ mod project_program_tests {
     struct Repo {
         dir: PathBuf,
         ran: PathBuf,
+        _home: super::signing_tests::UsualHome,
     }
 
     impl Drop for Repo {
@@ -2369,7 +2553,7 @@ mod project_program_tests {
         fn new(name: &str) -> Self {
             let base = std::env::temp_dir().join(format!("still-git-programs-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
-            let repo = Repo { dir: base.join("project"), ran: base.join("ran") };
+            let repo = Repo { dir: base.join("project"), ran: base.join("ran"), _home: super::signing_tests::UsualHome::hold() };
             make(&repo.dir);
             repo
         }
@@ -2733,7 +2917,7 @@ mod project_program_tests {
             wait(git_stash(root(), "push".into(), None, None)).map(|_| ()),
             wait(git_stash(root(), "pop".into(), None, None)).map(|_| ()),
             wait(git_apply_patch(root(), String::new(), true, false)),
-            wait(git_checkout_pr(root(), 1)).map(|_| ()),
+            wait(git_checkout_pr(root(), 1, None)).map(|_| ()),
             acting_git(Path::new(&root()), false, &[]).map(|_| ()),
             acting_git(Path::new(&root()), true, &[]).map(|_| ()),
         ]
@@ -2983,5 +3167,286 @@ mod project_program_tests {
         let mine = ["global", "filter.Mine.clean\nmine", "global", "filter.Mine.required\ntrue"];
         // Other filters of the person's own can load code from the project, so they're left out too.
         assert_eq!(replaced(&mine), ["filter.Mine.clean=", "filter.Mine.required=false"]);
+    }
+}
+
+/// What the person has committed or put aside must survive Git actions.
+#[cfg(test)]
+mod kept_work_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A project cloned from a stand-in for GitHub, in which pull request 7 adds `pr.txt`.
+    struct Clone {
+        base: PathBuf,
+        dir: PathBuf,
+        server: PathBuf,
+        _home: super::signing_tests::UsualHome,
+    }
+
+    impl Drop for Clone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn run(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn own(dir: &Path) {
+        for (key, value) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+            run(dir, &["config", key, value]);
+        }
+    }
+
+    fn commit(dir: &Path, file: &str, contents: &str) -> String {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), contents).unwrap();
+        run(dir, &["add", "-A"]);
+        run(dir, &["commit", "-q", "-m", file]);
+        run(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn wait<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        tauri::async_runtime::block_on(future)
+    }
+
+    impl Clone {
+        fn new(name: &str) -> Self {
+            let home = super::signing_tests::UsualHome::hold();
+            let base = std::env::temp_dir().join(format!("still-kept-work-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let (server, dir) = (base.join("server"), base.join("project"));
+            std::fs::create_dir_all(&server).unwrap();
+            run(&server, &["init", "-q", "-b", "main"]);
+            own(&server);
+            commit(&server, "a.txt", "one\n");
+            run(&server, &["checkout", "-q", "-b", "theirs"]);
+            commit(&server, "pr.txt", "first\n");
+            run(&server, &["update-ref", "refs/pull/7/head", "HEAD"]);
+            run(&base, &["clone", "-q", "-c", "core.autocrlf=false", "-b", "main", "server", "project"]);
+            own(&dir);
+            // A restricted folder may not fetch from this computer.
+            trust::trust_for_test(&dir);
+            Clone { base, dir, server, _home: home }
+        }
+
+        fn root(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+
+        fn at(&self, name: &str) -> String {
+            run(&self.dir, &["rev-parse", name])
+        }
+
+        /// The pull request's author pushes; `force`: in place of the commits before.
+        fn push(&self, file: &str, force: bool) -> String {
+            if force { run(&self.server, &["reset", "-q", "--hard", "main"]); }
+            let hash = commit(&self.server, file, "more\n");
+            run(&self.server, &["update-ref", "refs/pull/7/head", "HEAD"]);
+            hash
+        }
+
+        fn check_out(&self, keep: Option<PrKeep>) -> Result<PrCheckout> {
+            wait(git_checkout_pr(self.root(), 7, keep))
+        }
+    }
+
+    #[test]
+    fn a_pull_request_is_checked_out_and_follows_its_author() {
+        let clone = Clone::new("follow");
+        let done = clone.check_out(None).unwrap();
+        assert!(done.switched && done.own == 0 && done.branch == "pr-7");
+        assert_eq!(run(&clone.dir, &["symbolic-ref", "--short", "HEAD"]), "pr-7");
+        // More arrives while on the branch, and while on another.
+        for (file, on) in [("second.txt", "pr-7"), ("third.txt", "main")] {
+            run(&clone.dir, &["checkout", "-q", on]);
+            let latest = clone.push(file, false);
+            assert!(clone.check_out(None).unwrap().switched);
+            assert_eq!(clone.at("refs/heads/pr-7"), latest);
+            assert!(clone.dir.join(file).exists());
+        }
+        assert_eq!(run(&clone.dir, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn checking_out_a_pull_request_again_keeps_local_commits() {
+        let clone = Clone::new("again");
+        clone.check_out(None).unwrap();
+        let mine = commit(&clone.dir, "mine.txt", "mine\n");
+        // From the branch itself, and from another.
+        for on in ["pr-7", "main"] {
+            run(&clone.dir, &["checkout", "-q", on]);
+            let done = clone.check_out(None).unwrap();
+            assert!(done.switched && done.own == 1 && done.kept.is_none());
+            assert_eq!(clone.at("HEAD"), mine);
+        }
+    }
+
+    #[test]
+    fn when_both_moved_on_nothing_changes_until_the_person_chooses() {
+        let clone = Clone::new("both");
+        clone.check_out(None).unwrap();
+        let mine = commit(&clone.dir, "mine.txt", "mine\n");
+        run(&clone.dir, &["checkout", "-q", "main"]);
+        let latest = clone.push("second.txt", false);
+        let asked = clone.check_out(None).unwrap();
+        assert!(!asked.switched && asked.own == 1);
+        assert_eq!((run(&clone.dir, &["symbolic-ref", "--short", "HEAD"]).as_str(), clone.at("refs/heads/pr-7")), ("main", mine.clone()));
+
+        assert!(clone.check_out(Some(PrKeep::Mine)).unwrap().switched);
+        assert_eq!(clone.at("HEAD"), mine);
+        assert!(clone.dir.join("mine.txt").exists());
+
+        let done = clone.check_out(Some(PrKeep::Latest)).unwrap();
+        assert_eq!(done.kept.as_deref(), Some("pr-7-earlier"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7"), clone.at("refs/heads/pr-7-earlier")), (latest.clone(), latest, mine));
+
+        // The author replaces their commits: the ones from before are kept as well, under another name.
+        let before = commit(&clone.dir, "again.txt", "again\n");
+        let latest = clone.push("replaced.txt", true);
+        assert!(!clone.check_out(None).unwrap().switched);
+        assert_eq!(clone.check_out(Some(PrKeep::Latest)).unwrap().kept.as_deref(), Some("pr-7-earlier-2"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7-earlier-2")), (latest, before));
+    }
+
+    #[test]
+    fn a_checkout_git_refuses_changes_nothing() {
+        let clone = Clone::new("refused");
+        clone.check_out(None).unwrap();
+        let mine = commit(&clone.dir, "mine.txt", "mine\n");
+        clone.push("second.txt", false);
+        // Uncommitted work in the way of a file the pull request brings.
+        std::fs::write(clone.dir.join("second.txt"), "precious\n").unwrap();
+        let message = clone.check_out(Some(PrKeep::Latest)).err().unwrap();
+        assert!(message.contains("second.txt"), "{message}");
+        assert_eq!(std::fs::read_to_string(clone.dir.join("second.txt")).unwrap(), "precious\n");
+        assert_eq!(clone.at("HEAD"), mine);
+        assert_eq!(run(&clone.dir, &["branch", "--format=%(refname:short)"]), "main\npr-7", "no copy is left behind");
+    }
+
+    #[test]
+    fn a_failing_hook_after_the_switch_loses_nothing() {
+        let clone = Clone::new("hook");
+        clone.check_out(None).unwrap();
+        let mine = commit(&clone.dir, "mine.txt", "mine\n");
+        let latest = clone.push("second.txt", false);
+        let hook = clone.dir.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho broken hook >&2\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let done = clone.check_out(Some(PrKeep::Latest)).unwrap();
+        assert!(done.switched && done.problem.unwrap().contains("broken hook"));
+        assert_eq!(done.kept.as_deref(), Some("pr-7-earlier"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7-earlier")), (latest, mine));
+    }
+
+    #[test]
+    fn a_branch_open_in_another_folder_is_left_alone() {
+        let clone = Clone::new("worktree");
+        clone.check_out(None).unwrap();
+        run(&clone.dir, &["checkout", "-q", "main"]);
+        run(&clone.dir, &["worktree", "add", "-q", "../other", "pr-7"]);
+        let before = clone.at("refs/heads/pr-7");
+        clone.push("second.txt", false);
+        let message = clone.check_out(None).err().unwrap();
+        assert!(message.contains("another folder"), "{message}");
+        assert_eq!(clone.at("refs/heads/pr-7"), before);
+    }
+
+    #[test]
+    fn a_stash_that_only_partly_came_back_isnt_called_safe_to_drop() {
+        let clone = Clone::new("partly");
+        std::fs::write(clone.dir.join("a.txt"), "stashed\n").unwrap();
+        std::fs::write(clone.dir.join("new.txt"), "only in the stash\n").unwrap();
+        stash(&clone, "push").unwrap();
+        commit(&clone.dir, "a.txt", "committed\n");
+        std::fs::write(clone.dir.join("new.txt"), "another\n").unwrap();
+        let message = stash(&clone, "pop").err().unwrap();
+        assert!(message.contains("a.txt") && message.contains("don't drop it yet") && message.contains("new.txt"), "{message}");
+        assert_eq!(stash(&clone, "list").unwrap().len(), 1);
+    }
+
+    fn stash(clone: &Clone, action: &str) -> Result<Vec<Stash>> {
+        wait(git_stash(clone.root(), action.into(), None, None))
+    }
+
+    #[test]
+    fn a_stash_that_conflicts_is_kept_and_says_where() {
+        for action in ["pop", "apply"] {
+            let clone = Clone::new(&format!("conflict-{action}"));
+            std::fs::write(clone.dir.join("a.txt"), "stashed\n").unwrap();
+            assert_eq!(stash(&clone, "push").unwrap().len(), 1);
+            commit(&clone.dir, "a.txt", "committed\n");
+            let message = stash(&clone, action).err().unwrap();
+            assert!(message.contains("a.txt") && message.contains("stash itself is kept"), "{message}");
+            assert_eq!(stash(&clone, "list").unwrap().len(), 1);
+            // Again, before that's sorted out: it isn't blamed on the stash.
+            let message = stash(&clone, action).err().unwrap();
+            assert!(message.contains("conflicts from before"), "{message}");
+            // Any other refusal keeps Git's own words.
+            run(&clone.dir, &["reset", "-q", "--hard"]);
+            std::fs::write(clone.dir.join("a.txt"), "typed since\n").unwrap();
+            let message = stash(&clone, action).err().unwrap();
+            assert!(message.contains("would be overwritten"), "{message}");
+            assert_eq!(std::fs::read_to_string(clone.dir.join("a.txt")).unwrap(), "typed since\n");
+        }
+    }
+
+    #[test]
+    fn stashing_nothing_says_so() {
+        let clone = Clone::new("nothing");
+        assert!(stash(&clone, "push").err().unwrap().contains("no changes to stash"));
+        std::fs::write(clone.dir.join("a.txt"), "changed\n").unwrap();
+        stash(&clone, "push").unwrap();
+        assert!(stash(&clone, "push").err().unwrap().contains("no changes to stash"));
+        assert_eq!(stash(&clone, "pop").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_commits_line_counts_belong_to_the_right_files() {
+        let clone = Clone::new("counts");
+        let detail = |hash: String| {
+            let mut files: Vec<_> = wait(git_commit_detail(clone.root(), hash)).unwrap().files.into_iter()
+                .map(|file| (file.path, file.old_path, file.status, file.additions, file.deletions)).collect();
+            files.sort();
+            files
+        };
+        let file = |path: &str, old: Option<&str>, status: &str, added, removed| (path.to_owned(), old.map(str::to_owned), status.to_owned(), added, removed);
+        let long: String = (0..20).map(|line| format!("line {line}\n")).collect();
+        for (path, text) in [("a.py", "1\n"), ("data.py", "1\n"), ("sub/a.py", "1\n"), ("old/name.txt", &long)] {
+            std::fs::create_dir_all(clone.dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(clone.dir.join(path), text).unwrap();
+        }
+        std::fs::write(clone.dir.join("\u{e9}t\u{e9} b.txt"), "1\n").unwrap();
+        commit(&clone.dir, "bin", "\0\0");
+        std::fs::write(clone.dir.join("a.py"), "1\n2\n").unwrap();
+        std::fs::write(clone.dir.join("data.py"), "2\n3\n4\n5\n6\n").unwrap();
+        std::fs::write(clone.dir.join("sub/a.py"), "1\n2\n3\n").unwrap();
+        std::fs::write(clone.dir.join("\u{e9}t\u{e9} b.txt"), "1\n2\n3\n4\n").unwrap();
+        std::fs::write(clone.dir.join("bin"), "\0\0\0").unwrap();
+        std::fs::create_dir_all(clone.dir.join("new")).unwrap();
+        run(&clone.dir, &["mv", "old/name.txt", "new/name.txt"]);
+        let hash = commit(&clone.dir, "new/name.txt", &format!("{long}more\n"));
+        // The order of a map changes from run to run, so once proves little.
+        for _ in 0..10 {
+            assert_eq!(detail(hash.clone()), [
+                file("a.py", None, "M", Some(1), Some(0)),
+                file("bin", None, "M", None, None),
+                file("data.py", None, "M", Some(5), Some(1)),
+                file("new/name.txt", Some("old/name.txt"), "R", Some(1), Some(0)),
+                file("sub/a.py", None, "M", Some(2), Some(0)),
+                file("\u{e9}t\u{e9} b.txt", None, "M", Some(3), Some(0)),
+            ]);
+        }
+        let first = run(&clone.dir, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(detail(first), [file("a.txt", None, "A", Some(1), Some(0))]);
     }
 }

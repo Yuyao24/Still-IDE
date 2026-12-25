@@ -347,7 +347,6 @@ export function syntaxIdFor(settings: Settings, kind: 'dark' | 'light'): string 
   return legacy && legacy.kind === kind ? legacy.id : ''
 }
 
-let editorFont = ''
 export function applySettings(settings: Settings, systemDark: boolean) {
   const theme = activeTheme(settings, systemDark)
   applyTheme(theme)
@@ -365,10 +364,6 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   classes.toggle('theme-dark', theme.kind === 'dark')
   const solid = resolved.editor
   root.setProperty('--editor-solid', solid)
-  // A new editor font size, line height or font: open editors measure their lines again (their gutters and
-  // highlights would otherwise keep the old heights).
-  const font = [settings.editorFontSize, settings.editorLineHeight, settings.editorFont, settings.ligatures].join('|')
-  if (font !== editorFont) { const first = !editorFont; editorFont = font; if (!first) dispatchEvent(new Event('still-editor-font')) }
   classes.toggle('smooth-caret', settings.smoothCaret)
   classes.toggle('cursor-block', settings.cursorStyle === 'block')
   classes.toggle('cursor-underline', settings.cursorStyle === 'underline')
