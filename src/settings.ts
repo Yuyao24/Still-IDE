@@ -5,6 +5,7 @@ import { desktop } from './bridge'
 import { type Snippet, setCustomSnippets } from './completion'
 import { type BadSetting, badSettings, clean, lostSettings } from './settingsCheck'
 import { type SpellVariant, setSpellVariant, setSpellWords } from './spell'
+import { watchSave } from './notices'
 
 export interface Settings {
   theme: string
@@ -136,6 +137,7 @@ export interface Settings {
   openLastProject: boolean
   terminalScrollback: number
   terminalCopyOnSelect: boolean
+  terminalScreenReader: boolean
 }
 
 export const defaults: Settings = {
@@ -245,6 +247,7 @@ export const defaults: Settings = {
   openLastProject: false,
   terminalScrollback: 5000,
   terminalCopyOnSelect: false,
+  terminalScreenReader: false,
 }
 
 export const editorFonts = [
@@ -321,7 +324,7 @@ export function saveSettings(settings: Settings) {
   try { localStorage.setItem(cacheKey, JSON.stringify(settings)) } catch { /* storage unavailable */ }
   if (!desktop) return
   clearTimeout(timer)
-  timer = setTimeout(() => { void invoke('settings_set', { settings }).catch(() => {}) }, 250)
+  timer = setTimeout(() => { void watchSave('settings', invoke('settings_set', { settings }), 'Your settings couldn’t be saved', 'What you change now is lost when Still closes.') }, 250)
 }
 
 export function activeTheme(settings: Settings, systemDark: boolean): Theme {

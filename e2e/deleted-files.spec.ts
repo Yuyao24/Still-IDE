@@ -95,7 +95,7 @@ test('a deleted file is found, looked at and put back in its folder', async ({ p
   await expect(screen(page)).toBeHidden()
   await expect(page.locator('.tab', { hasText: 'orbit.py' })).toHaveClass(/is-active/)
   await expect(page.locator('.tree-row', { hasText: 'orbit.py' })).toBeVisible()
-  await expect(page.getByText('orbit.py is back in src.')).toBeVisible()
+  await expect(page.locator('.toast', { hasText: 'orbit.py is back in src.' })).toBeVisible()
 })
 
 test('a newer file with the same name is only replaced when asked', async ({ page }) => {
@@ -128,7 +128,7 @@ test('a newer file with the same name is only replaced when asked', async ({ pag
   await open(page)
   await restore.click()
   await question.getByRole('button', { name: 'Replace it' }).click()
-  await expect(page.getByText('orbit.py is back in src.')).toBeVisible()
+  await expect(page.locator('.toast', { hasText: 'orbit.py is back in src.' })).toBeVisible()
   expect(await page.evaluate(() => window.restores.map(({ to, replace }) => [to, replace]))).toEqual([['src/orbit_old.py', false], ['src/orbit.py', true]])
 })
 

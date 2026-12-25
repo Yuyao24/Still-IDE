@@ -1375,13 +1375,10 @@ pub fn shut_down(app: &AppHandle) {
     stop_helpers(app, true);
 }
 
-/// Called by the page just before an update is installed. On Windows the updater closes Still
-/// straight away to run the installer, so `RunEvent::Exit` never comes; the helpers stop here.
-/// Elsewhere Still restarts after installing, which runs the usual clean-up as well. New
-/// connections are still allowed, so if installing fails Still keeps working as before.
-#[tauri::command]
-pub fn ssh_before_update(app: AppHandle) {
-    stop_helpers(&app, false);
+/// The same before an update, but new connections are still allowed: if installing fails, Still keeps
+/// working as before.
+pub fn before_update(app: &AppHandle) {
+    stop_helpers(app, false);
 }
 
 fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
@@ -1419,7 +1416,6 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
     thread::spawn(move || {
         use base64::Engine;
         use std::io::BufRead;
-        use tauri::Emitter;
         for line in std::io::BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             // A terminal that kept its line endings adds \r; the protocol doesn't use it.
@@ -1430,11 +1426,10 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
                 let (kind, id, value) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or(""));
                 if kind == "data" {
                     let bytes = base64::engine::general_purpose::STANDARD.decode(value.trim()).unwrap_or_default();
-                    let _ = terminal_app.emit("terminal-data", crate::terminal::TerminalData { id, bytes });
+                    terminal_app.state::<crate::terminal::TerminalState>().relayed(&id, bytes);
                 } else if kind == "exit" {
                     if let Ok(mut open) = open_sessions.lock() { open.remove(&id); }
-                    terminal_app.state::<crate::terminal::TerminalState>().forget(&id);
-                    let _ = terminal_app.emit("terminal-exit", crate::terminal::TerminalExit { id, code: value.trim().parse().ok() });
+                    terminal_app.state::<crate::terminal::TerminalState>().ended(&id, value.trim().parse().ok());
                 }
                 continue;
             }
@@ -1446,8 +1441,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
         // The connection ended: close the terminals that were riding on it.
         let ids: Vec<String> = open_sessions.lock().map(|open| open.iter().cloned().collect()).unwrap_or_default();
         for id in ids {
-            terminal_app.state::<crate::terminal::TerminalState>().forget(&id);
-            let _ = terminal_app.emit("terminal-exit", crate::terminal::TerminalExit { id, code: None });
+            terminal_app.state::<crate::terminal::TerminalState>().ended(&id, None);
         }
     });
     let errors = std::sync::Arc::new(Mutex::new(String::new()));
