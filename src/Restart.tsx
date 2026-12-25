@@ -7,6 +7,8 @@ export interface RestartWork {
   /** Unsaved files. `kept`: comes back as an unsaved tab after the restart. */
   files: { path: string; kept: boolean }[]
   running: { name: string; where: string }[]
+  /** Databases with an open transaction, whose changes the restart undoes. */
+  open: string[]
   /** "Keep unsaved changes when closing" is on. */
   keeps: boolean
 }
@@ -20,6 +22,7 @@ export const restart: {
 /** Whether everything in `now` was already in what the person agreed to. */
 export const covered = (now: RestartWork, agreed: RestartWork | null) =>
   now.files.every(file => agreed?.files.some(item => item.path === file.path)) && now.running.every(item => agreed?.running.some(old => old.name === item.name && old.where.split(',')[0] === item.where.split(',')[0]))
+  && now.open.every(name => agreed?.open.includes(name))
 
 export function RestartQuestion({ version, work, onLater, onClose, onRestart }: { version: string; work: RestartWork; onLater: () => void; onClose: () => void; onRestart: (save: boolean) => void }) {
   const [save, setSave] = useState(true)
@@ -39,6 +42,11 @@ export function RestartQuestion({ version, work, onLater, onClose, onRestart }: 
         <h3>Still running</h3>
         <ul className="restart-list">{work.running.map((item, index) => <li key={index}><i className="restart-dot" /><div><b>{item.name}</b><small>{item.where}</small></div></li>)}</ul>
         <p className="sheet-text">{work.running.length === 1 ? 'This stops' : 'These stop'} when Still restarts.</p>
+      </>}
+      {work.open.length > 0 && <>
+        <h3>Not saved in a database</h3>
+        <ul className="restart-list">{work.open.map(name => <li key={name}><i className="restart-dot" /><div><b>{name}</b><small>A transaction is open</small></div></li>)}</ul>
+        <p className="sheet-text">Restarting undoes {work.open.length === 1 ? 'its' : 'their'} changes. To keep them, run COMMIT first.</p>
       </>}
       <div className="sheet-actions">
         <button type="button" className="text-btn" onClick={onLater}>Later</button>

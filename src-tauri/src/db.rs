@@ -41,6 +41,14 @@ pub struct DbConn {
 impl DbConn {
     /// What tells this database from others.
     fn database(&self) -> String { [&self.root_path, &self.path, &self.url].map(|part| part.as_deref().unwrap_or("")).join("\n") }
+
+    /// What the page calls it: the file, or "shop on localhost". Never the whole address, which can have a password.
+    fn label(&self) -> String {
+        if let Some(path) = &self.path { return path.clone() }
+        let Some(config) = self.url.as_deref().and_then(|url| tokio_postgres::Config::from_str(url.split('?').next().unwrap_or(url)).ok()) else { return "a database".into() };
+        let name = config.get_dbname().unwrap_or("postgres");
+        match config.get_hosts().first() { Some(tokio_postgres::config::Host::Tcp(host)) => format!("{name} on {host}"), _ => name.into() }
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -80,14 +88,17 @@ impl Stop {
 pub struct Queries(Arc<Mutex<Open>>);
 
 #[derive(Default)]
-struct Open { running: HashMap<String, Arc<Stop>>, waiting: HashMap<String, (u64, Reading)>, turn: u64, transactions: HashMap<String, Option<Link>>, closed: u64 }
+struct Open { running: HashMap<String, Arc<Stop>>, waiting: HashMap<String, (u64, Reading)>, turn: u64, transactions: HashMap<String, Pending>, closed: u64 }
+
+/// An open transaction. `link` is empty while a query runs in it.
+struct Pending { label: String, link: Option<Link> }
 
 /// A connection whose transaction is still open.
 enum Link { Sqlite(rusqlite::Connection), Postgres(Server) }
 
 /// One use of a database: it has the connection with the open transaction, if there is one. What `link`
 /// holds at the end is kept for the next use.
-struct Turn { queries: Queries, database: String, link: Option<Link>, had: bool, closed: u64 }
+struct Turn { queries: Queries, database: String, label: String, link: Option<Link>, had: bool, closed: u64 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -95,7 +106,7 @@ impl Drop for Turn {
         // It was let go of meanwhile: the project was closed, or the server removed.
         if open.closed != self.closed || (self.had && !open.transactions.contains_key(&self.database)) { return }
         match self.link.take() {
-            Some(link) => { open.transactions.insert(self.database.clone(), Some(link)); }
+            Some(link) => { open.transactions.insert(self.database.clone(), Pending { label: std::mem::take(&mut self.label), link: Some(link) }); }
             None if self.had => { open.transactions.remove(&self.database); }
             None => {}
         }
@@ -115,9 +126,9 @@ impl Queries {
         let (database, closed) = (conn.database(), open.closed);
         let link = match open.transactions.get_mut(&database) {
             None => None,
-            Some(link) => Some(link.take().ok_or("A query is still running in this database’s open transaction. Try again when it’s done.")?),
+            Some(pending) => Some(pending.link.take().ok_or("A query is still running in this database’s open transaction. Try again when it’s done.")?),
         };
-        Ok(Turn { queries: self.clone(), database, had: link.is_some(), link, closed })
+        Ok(Turn { queries: self.clone(), database, label: conn.label(), had: link.is_some(), link, closed })
     }
 
     fn end(&self, id: &str) { if let Ok(mut open) = self.0.lock() { open.running.remove(id); } }
@@ -607,6 +618,12 @@ impl Queries {
         result
     }
 
+    fn open(&self) -> Result<Vec<String>> {
+        let mut labels: Vec<String> = self.0.lock().map_err(err)?.transactions.values().map(|pending| pending.label.clone()).collect();
+        labels.sort();
+        Ok(labels)
+    }
+
     /// Lets go of one database's open transaction, or of all of them. That undoes them.
     fn close(&self, conn: Option<&DbConn>) {
         let Ok(mut open) = self.0.lock() else { return };
@@ -663,6 +680,10 @@ pub fn db_release(queries: State<Queries>, id: String) { queries.take(&id); }
 /// Whether a transaction is open on this database, so changes aren't saved yet.
 #[tauri::command]
 pub fn db_in_transaction(queries: State<Queries>, conn: DbConn) -> Result<bool> { Ok(queries.0.lock().map_err(err)?.transactions.contains_key(&conn.database())) }
+
+/// The databases with an open transaction: closing Still or the project undoes those.
+#[tauri::command]
+pub fn db_open_transactions(queries: State<Queries>) -> Result<Vec<String>> { queries.open() }
 
 /// Undoes the open transaction of one database, or of all when the project is closed.
 #[tauri::command]
@@ -739,7 +760,7 @@ mod check {
         assert_eq!((held(), saved()), (0, 1), "saved at once, and nothing kept");
         run("BEGIN").await.unwrap();
         run("insert into t values (2)").await.unwrap();
-        assert_eq!((held(), saved()), (1, 1));
+        assert_eq!((held(), saved(), queries.open().unwrap()), (1, 1, vec!["a.db".to_owned()]));
         assert_eq!(run("select count(*) from t").await.unwrap().rows[0][0].as_deref(), Some("2"));
         run("ROLLBACK").await.unwrap();
         assert_eq!((held(), saved()), (0, 1));
@@ -752,6 +773,7 @@ mod check {
         let (stopped, ()) = tokio::join!(run("with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n"), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(queries.turn(&conn).is_err(), "nothing runs beside it");
+            assert_eq!(queries.open().unwrap(), ["a.db"], "it's open all the while");
             queries.0.lock().unwrap().running["q"].ring();
         });
         assert_eq!(stopped.unwrap_err(), STOPPED);
@@ -805,6 +827,14 @@ mod check {
         ringing.join().unwrap();
         assert!(error.starts_with(STOPPED) && error.contains("their changes are saved"), "{error}");
         assert_eq!(count(&db), 1);
+    }
+
+    #[test]
+    fn a_label_never_has_the_password() {
+        let label = |url: &str| DbConn { kind: "postgres".into(), path: None, root_path: None, url: Some(url.into()), key: None }.label();
+        assert_eq!(label("postgres://me:secret@localhost:5432/shop?sslmode=verify-full"), "shop on localhost");
+        assert_eq!(label("postgres://me:secret@db.example"), "postgres on db.example");
+        assert_eq!(label("postgres://me:se%cret@@:x"), "a database");
     }
 
     #[test]

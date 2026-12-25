@@ -267,6 +267,7 @@ fn main() {
             db::db_stop,
             db::db_release,
             db::db_in_transaction,
+            db::db_open_transactions,
             db::db_undo_open,
             db::db_save_password,
             db::db_forget_password,

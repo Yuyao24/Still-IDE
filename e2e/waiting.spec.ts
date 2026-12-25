@@ -104,6 +104,53 @@ test('an open transaction is shown until it ends', async ({ page }) => {
   await expect(note).toHaveCount(0)
 })
 
+test('closing Still and leaving the project ask while a transaction is open', async ({ page }) => {
+  await openDatabase(page)
+  await page.evaluate(() => { window.replies.db_open_transactions = () => ['sky.db'] })
+  const closed = () => page.evaluate(() => window.order.includes('plugin:window|destroy'))
+  const close = () => page.evaluate(() => window.emit('tauri://close-requested', null))
+  await close()
+  const ask = page.getByRole('dialog', { name: 'Close Still?' })
+  await expect(ask).toContainText('A transaction is still open in sky.db. Closing Still undoes its changes. To keep them, run COMMIT first.')
+  await ask.getByRole('button', { name: 'Cancel' }).click()
+  await page.keyboard.press('Control+Shift+H')
+  const leave = page.getByRole('dialog', { name: 'Leave Test?' })
+  await expect(leave).toContainText('Leaving the project undoes its changes.')
+  await expect(leave.getByRole('button', { name: 'Undo and leave' })).toBeVisible()
+  await leave.getByRole('button', { name: 'Cancel' }).click()
+  // Two of them are listed.
+  await page.evaluate(() => { window.replies.db_open_transactions = () => ['sea.db', 'sky.db'] })
+  await close()
+  await expect(ask).toContainText('sea.db: open transaction')
+  await expect(ask).toContainText('sky.db: open transaction')
+  expect(await page.evaluate(() => window.calls.db_undo_open ?? 0)).toBe(0)
+  expect(await closed()).toBe(false)
+  await ask.getByRole('button', { name: 'Undo and close' }).click()
+  await expect.poll(closed).toBe(true)
+})
+
+test('restarting to update names the open transaction', async ({ page }) => {
+  await openDatabase(page)
+  await page.evaluate(() => {
+    window.replies.db_open_transactions = () => ['sky.db']
+    dispatchEvent(new CustomEvent('still-update', { detail: { version: '9.9.9', download: async (progress: (event: object) => void) => progress({ event: 'Finished' }), install: async () => { window.order.push('install') } } }))
+  })
+  await page.locator('.update-bar').getByRole('button', { name: 'Restart to update' }).click()
+  const ask = page.getByRole('dialog', { name: 'Restart to update to 9.9.9?' })
+  await expect(ask).toContainText('sky.db')
+  await expect(ask).toContainText('Restarting undoes its changes. To keep them, run COMMIT first.')
+  expect(await page.evaluate(() => window.order.includes('install'))).toBe(false)
+  await ask.getByRole('button', { name: 'Restart to update' }).click()
+  await expect.poll(() => page.evaluate(() => window.order.includes('plugin:process|restart'))).toBe(true)
+})
+
+test('closing Still doesn’t ask when no transaction is open', async ({ page }) => {
+  await openDatabase(page)
+  await page.evaluate(() => { window.replies.db_open_transactions = () => []; window.emit('tauri://close-requested', null) })
+  await expect.poll(() => page.evaluate(() => window.order.includes('plugin:window|destroy'))).toBe(true)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
 test('a long notebook output shows its ends, all of it, or a tab of its own', async ({ page }) => {
   const text = Array.from({ length: 3000 }, (_, index) => 'line ' + (index + 1)).join('\n') + '\n'
   const book = JSON.stringify({ cells: [{ cell_type: 'code', execution_count: 1, id: 'c', metadata: {}, source: ['x'], outputs: [{ output_type: 'stream', name: 'stdout', text: [text] }] }], metadata: {}, nbformat: 4, nbformat_minor: 5 }, null, 1) + '\n'
