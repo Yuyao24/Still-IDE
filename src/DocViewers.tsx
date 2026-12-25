@@ -409,7 +409,7 @@ export function SvgView({ text, memory }: { text: string; memory?: string }) {
 }
 
 // ---- LaTeX ----
-export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string; notes?: string[] }
+export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string; notes?: string[]; /** Not compiled: the folder isn't trusted. */ restricted?: boolean }
 
 export function TexPreview({ text, result, compiling, onJump, memory }: { text: string; result: TexResult | null; compiling: boolean; onJump: (line: number) => void; memory?: string }) {
   const pdf = useMemo(() => result?.pdf ? fromBase64(result.pdf) : null, [result?.pdf])
@@ -420,6 +420,7 @@ export function TexPreview({ text, result, compiling, onJump, memory }: { text: 
     <div className={'tex-status' + (result?.errors.length || failed ? ' is-error' : '')}>
       {compiling ? 'Compiling…'
         : !result ? 'Save to compile.'
+          : result.restricted ? 'This folder is restricted: showing a quick reading view.'
           : !result.engine ? 'No TeX found: showing a quick reading view. Install MiKTeX, TeX Live or Tectonic for the real PDF (if you just installed one, save again).'
             : result.errors.length ? `${result.errors.length} ${result.errors.length === 1 ? 'error' : 'errors'} · ${result.engine}`
               : !pdf ? `${result.engine} stopped without making a PDF`

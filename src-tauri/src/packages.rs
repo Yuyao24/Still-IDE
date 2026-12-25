@@ -49,7 +49,9 @@ pub async fn package_state(root_path: String) -> Result<PackageState> {
             } else {
                 version
             });
-            let result = command(program, &cwd)
+            let mut pip = command(program, &crate::trust::tool_dir(&cwd));
+            crate::trust::confine(&mut pip, &cwd);
+            let result = pip
                 .args([
                     "-m",
                     "pip",
@@ -147,6 +149,7 @@ pub fn package_action(
     name: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     jobs.start(app, id, false, move |job| {
         let (mut cmd, label) = match action.as_str() {
             "install" | "remove" | "requirements" => {

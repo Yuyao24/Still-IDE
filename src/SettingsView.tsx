@@ -14,6 +14,7 @@ import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
 import { Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { TrustedFolders } from './Trust'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -652,6 +653,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
     } catch (error) { notify(error) }
   }
   return <>
+    <TrustedFolders notify={notify} />
     <section className="settings-group">
       <h3>Projects folder</h3>
       <p className="help mb-3">New projects are created here, and every folder inside it appears on Home. Individual projects can live anywhere else too; open them with {mod}+O or choose “Somewhere else” when creating one.</p>

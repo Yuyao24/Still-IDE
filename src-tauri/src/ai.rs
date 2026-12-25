@@ -4,6 +4,7 @@
 
 use crate::{
     process::command,
+    process_tree::{piped, supervise, Output, Tree},
     workspace::{err, Result},
 };
 use serde::Serialize;
@@ -11,7 +12,6 @@ use std::{
     io::Read,
     path::Path,
     process::Stdio,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -106,6 +106,7 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
         if !root.is_dir() {
             return Err("The project folder is missing.".to_string());
         }
+        crate::trust::require(root)?;
         let mut cmd = if cfg!(windows) {
             let mut cmd = command("powershell", root);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command_line]);
@@ -115,35 +116,73 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
             cmd.args(["-c", &command_line]);
             cmd
         };
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(err)?;
-        let mut out = child.stdout.take().unwrap();
-        let mut errs = child.stderr.take().unwrap();
-        let reader = thread::spawn(move || { let mut bytes = Vec::new(); let _ = out.read_to_end(&mut bytes); bytes });
-        let error_reader = thread::spawn(move || { let mut bytes = Vec::new(); let _ = errs.read_to_end(&mut bytes); bytes });
+        cmd.stdin(Stdio::null());
+        // The limit covers the whole command: programs it leaves behind that keep its output open are
+        // waited for only until then, and are stopped with it.
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(120).clamp(5, 900));
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(err)? {
-                break Some(status);
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                timed_out = true;
-                break None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let tree = Tree::spawn(piped(&mut cmd)).map_err(err)?;
+        let read = |mut output: Output| { let mut bytes = Vec::new(); let _ = output.read_to_end(&mut bytes); bytes };
+        let ended = supervise(tree, || Instant::now() > deadline, || {}, read, read);
         Ok(CommandResult {
-            code: status.and_then(|status| status.code()),
-            stdout: tail(String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned(), 30000),
-            stderr: tail(String::from_utf8_lossy(&error_reader.join().unwrap_or_default()).into_owned(), 12000),
-            timed_out,
+            code: ended.code,
+            stdout: tail(String::from_utf8_lossy(&ended.stdout).into_owned(), 30000),
+            stderr: tail(String::from_utf8_lossy(&ended.stderr).into_owned(), 12000),
+            timed_out: ended.stopped,
         })
     })
     .await
     .map_err(err)?
+}
+
+#[cfg(all(test, unix))]
+mod command_tests {
+    use super::*;
+
+    fn run(line: &str) -> (CommandResult, Duration) {
+        let started = Instant::now();
+        crate::trust::trust_for_test(&std::env::temp_dir());
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = tauri::async_runtime::block_on(ai_run_command(root, line.to_owned(), Some(5))).unwrap();
+        (result, started.elapsed())
+    }
+
+    #[test]
+    fn the_time_limit_holds_when_a_program_left_behind_keeps_the_output_open() {
+        // `sleep` inherits the output and outlives the shell.
+        let (result, took) = run("echo started; sleep 25 & echo $!");
+        assert!(took < Duration::from_secs(9), "took {took:?}");
+        assert!(result.timed_out);
+        assert_child_gone(&result.stdout);
+    }
+
+    #[test]
+    fn the_time_limit_stops_what_the_command_started() {
+        let (result, took) = run("sleep 25 & echo $!; wait");
+        assert!(took < Duration::from_secs(9), "took {took:?}");
+        assert!(result.timed_out && result.code.is_none());
+        assert_child_gone(&result.stdout);
+    }
+
+    #[test]
+    fn a_finished_command_returns_its_output_and_code() {
+        let (result, took) = run("echo out; echo problem >&2; exit 4");
+        assert!(took < Duration::from_secs(4), "took {took:?}");
+        assert_eq!((result.code, result.timed_out, result.stdout.as_str(), result.stderr.as_str()), (Some(4), false, "out\n", "problem\n"));
+    }
+
+    /// The last line printed is the child's process id.
+    fn assert_child_gone(stdout: &str) {
+        let pid = stdout.lines().last().unwrap().trim();
+        // A killed orphan may wait a moment for init to reap it; a zombie is gone too.
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap().stdout;
+            let state = String::from_utf8_lossy(&state).trim().to_owned();
+            if state.is_empty() || state.starts_with('Z') { return }
+            assert!(Instant::now() < end, "process {pid} is still running ({state})");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// Windows Credential Manager checks. They work only on their own disposable entries under a

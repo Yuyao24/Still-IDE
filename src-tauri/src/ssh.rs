@@ -1691,6 +1691,9 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
         host.id = format!("host-{}", now());
     }
     let saved = host.clone();
+    // Its folders were trusted on the machine it was.
+    let machine = |host: &SshHost| (host.host.clone(), host.user.clone(), host.port, host.jump.clone());
+    if store.read(|config| config.ssh_hosts.iter().any(|item| item.id == host.id && machine(item) != machine(&host)))? { crate::trust::forget_host(&host.id)?; }
     store.update(|config| {
         match config.ssh_hosts.iter_mut().find(|item| item.id == host.id) {
             Some(existing) => *existing = host,
@@ -1703,6 +1706,7 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
 
 #[tauri::command]
 pub fn ssh_delete_host(store: State<Store>, id: String) -> Result<()> {
+    crate::trust::forget_host(&id)?;
     store.update(|config| {
         config.ssh_hosts.retain(|host| host.id != id);
         Ok(())
@@ -1958,6 +1962,7 @@ pub fn ssh_run(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
     let target = crate::run_env::FileRef {
@@ -2022,6 +2027,7 @@ pub fn ssh_run(
 #[tauri::command]
 pub async fn ssh_command(app: AppHandle, store: State<'_, Store>, id: String, root: String, command_line: String) -> Result<String> {
     let host = find_host(&store, &id)?;
+    crate::trust::require_remote(&id, &root)?;
     blocking(move || {
         let script = format!("cd -- {} && {{ {}\n}} 2>&1; echo \"[exit $?]\"", quote(&root), command_line);
         let out = exec(&app, &host, &script, None, 300)?;
@@ -2118,6 +2124,7 @@ pub fn ssh_debug_start(
     let debugger = crate::run_env::launch::debugger_for(&path)
         .ok_or("Debugging on a server works with Python and Java files.")?;
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let full = remote_path(&root, &path)?;
     let args = parse_args(args)?;
     let target = crate::run_env::FileRef {
@@ -2194,9 +2201,9 @@ pub fn ssh_debug_start(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = job.spawn_child(&mut cmd, true)?;
+        let mut tree = job.spawn_child(&mut cmd, true)?;
         let slot = job.input_slot();
-        if let Ok(mut input) = slot.lock() { *input = child.stdin.take(); }
+        if let Ok(mut input) = slot.lock() { *input = tree.child.stdin.take(); }
         let send = |slot: &crate::process::Input, line: String| {
             if let Ok(mut input) = slot.lock() {
                 if let Some(stdin) = input.as_mut() { let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()); }
@@ -2205,11 +2212,12 @@ pub fn ssh_debug_start(
         send(&slot, format!("\x1eSTILL {setup}\n"));
         let forward = slot.clone();
         thread::spawn(move || { for command in commands { send(&forward, format!("\x1eSTILL {command}\n")); } });
-        let stdout = child.stdout.take().ok_or("no output")?;
-        let mut stderr = child.stderr.take().ok_or("no output")?;
-        let code = thread::scope(|scope| {
-            scope.spawn(|| crate::process::stream(stdout, job, "stdout", false));
-            scope.spawn(|| {
+        let ended = crate::process_tree::supervise(
+            tree,
+            || job.is_cancelled(),
+            || {},
+            |stdout| { crate::process::stream(stdout, job, "stdout", false); },
+            |mut stderr| {
                 let mut buffer = [0u8; 8192];
                 let mut pending = String::new();
                 let mut bytes = Vec::new();
@@ -2237,13 +2245,9 @@ pub fn ssh_debug_start(
                     if !pending.is_empty() && !pending.contains('\x1e') { job.emit("stderr", std::mem::take(&mut pending)); }
                 }
                 if !pending.is_empty() { job.emit("stderr", pending); }
-            });
-            loop {
-                if job.is_cancelled() { let _ = child.kill(); let _ = child.wait(); break 130 }
-                if let Ok(Some(status)) = child.try_wait() { break status.code().unwrap_or(1) }
-                thread::sleep(Duration::from_millis(25));
-            }
-        });
+            },
+        );
+        let code = if ended.stopped { 130 } else { ended.code.unwrap_or(1) };
         if let Ok(mut input) = slot.lock() { input.take(); }
         if let Ok(mut map) = events.state::<crate::debug::Debuggers>().0.lock() { map.remove(&session_id); }
         let _ = events.emit("debug-event", serde_json::json!({ "id": session_id, "event": "ended" }));
@@ -2401,8 +2405,8 @@ fn java_debug(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = job.spawn_child(&mut cmd, true)?;
-    crate::jdebug::follow(job, app.clone(), id, crate::jdebug::Launch { child, class, sources, read: Box::new(read), diagnostics }, setup, commands)
+    let tree = job.spawn_child(&mut cmd, true)?;
+    crate::jdebug::follow(job, app.clone(), id, crate::jdebug::Launch { tree, class, sources, read: Box::new(read), diagnostics }, setup, commands)
 }
 
 /// A binary file on the server (a PDF or an image), as base64.
@@ -2574,6 +2578,7 @@ pub async fn ssh_listening_ports(app: AppHandle, store: State<'_, Store>, id: St
 #[tauri::command]
 pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::lsp::Servers>, id: String, root: String, language: String) -> Result<crate::lsp::Started> {
     let host = find_host(&store, &id)?;
+    crate::trust::require_remote(&id, &root)?;
     let key = format!("{language}:{}:{root}", host.id);
     if let Some(started) = crate::lsp::running(&servers, &key) { return Ok(started) }
     let choices = match language.as_str() {
@@ -2604,6 +2609,7 @@ pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::
 #[tauri::command]
 pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id: String, host_id: String, root: String, target: Option<String>) -> Result<()> {
     let host = find_host(&store, &host_id)?;
+    crate::trust::require_remote(&host_id, &root)?;
     let target = target.filter(|value| !value.trim().is_empty());
     if target.as_deref().is_some_and(|value| value.starts_with('-')) { return Err("Unknown test.".into()) }
     let report = format!("/tmp/still-junit-{}.xml", std::process::id());
@@ -2625,13 +2631,13 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
         let mut cmd = command(program(), &std::env::temp_dir());
         cmd.args(&ssh_args);
         use_prompts(&prompts_app, &mut cmd, &host);
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
-        let mut stdout = child.stdout.take().ok_or("no output")?;
-        let stderr = child.stderr.take().ok_or("no output")?;
+        let tree = crate::process_tree::Tree::spawn(crate::process_tree::piped(&mut cmd)).map_err(err)?;
         let marker = "\u{1e}STILL-JUNIT\n";
-        let (code, xml) = thread::scope(|scope| {
-            scope.spawn(|| crate::process::stream(stderr, job, "stderr", false));
-            let reader = scope.spawn(|| {
+        let ended = crate::process_tree::supervise(
+            tree,
+            || job.is_cancelled(),
+            || {},
+            |mut stdout| {
                 let mut buffer = [0u8; 8192];
                 let mut seen = String::new();
                 let mut xml = String::new();
@@ -2651,14 +2657,11 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
                 }
                 if !after && !seen.is_empty() { job.emit("stdout", seen); }
                 xml
-            });
-            let code = loop {
-                if job.is_cancelled() { let _ = child.kill(); let _ = child.wait(); break 130 }
-                if let Ok(Some(status)) = child.try_wait() { break status.code().unwrap_or(1) }
-                thread::sleep(Duration::from_millis(25));
-            };
-            (code, reader.join().unwrap_or_default())
-        });
+            },
+            |stderr| { crate::process::stream(stderr, job, "stderr", false); },
+        );
+        let code = if ended.stopped { 130 } else { ended.code.unwrap_or(1) };
+        let xml = ended.stdout;
         let mut results = Vec::new();
         crate::tests::parse_junit(&xml, &mut results);
         crate::tests::emit_report(&events, report_id, "pytest".into(), results, None);

@@ -108,8 +108,9 @@ if tree is not None:
 print(json.dumps(out[:200]))
 "#;
 
-fn pythons() -> &'static Mutex<HashMap<PathBuf, Option<PathBuf>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+/// The interpreter for each project folder, and for whether it was trusted.
+fn pythons() -> &'static Mutex<HashMap<(PathBuf, bool), Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), Option<PathBuf>>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -118,12 +119,15 @@ fn pythons() -> &'static Mutex<HashMap<PathBuf, Option<PathBuf>>> {
 pub async fn check_python(root_path: String, source: String, path: Option<String>, lint: Option<bool>) -> Result<Vec<CodeIssue>> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        let trusted = crate::trust::is_trusted(&cwd);
         let interpreter = {
             let mut cache = pythons().lock().map_err(err)?;
-            cache.entry(cwd.clone()).or_insert_with(|| crate::process::python(&cwd).map(|found| found.0)).clone()
+            cache.entry((cwd.clone(), trusted)).or_insert_with(|| crate::process::python(&cwd).map(|found| found.0)).clone()
         };
         let Some(interpreter) = interpreter else { return Ok(Vec::new()) };
-        let mut child = command(&interpreter, &cwd)
+        let mut cmd = command(&interpreter, &crate::trust::tool_dir(&cwd));
+        crate::trust::confine(&mut cmd, &cwd);
+        let mut child = cmd
             .args(["-I", "-c", PYTHON_CHECK])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -136,8 +140,9 @@ pub async fn check_python(root_path: String, source: String, path: Option<String
         let output = child.wait_with_output().map_err(err)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let mut issues: Vec<CodeIssue> = serde_json::from_str(text.lines().last().unwrap_or("[]")).unwrap_or_default();
-        // Ruff adds unused imports, style problems and more, when it's installed.
-        if lint != Some(false) && !issues.iter().any(|issue| issue.message.contains("syntax")) {
+        // Ruff adds unused imports, style problems and more, when it's installed. It follows the project's
+        // own settings, so not in a restricted folder.
+        if trusted && lint != Some(false) && !issues.iter().any(|issue| issue.message.contains("syntax")) {
             for found in crate::tools::ruff_lint(&cwd, path.as_deref().unwrap_or("file.py"), &source) {
                 if issues.iter().any(|issue| issue.line == found.line && found.message.contains("undefined name")) { continue }
                 issues.push(CodeIssue { line: found.line, column: found.column, end_line: found.end_line, end_column: found.end_column, severity: found.severity, message: found.message });

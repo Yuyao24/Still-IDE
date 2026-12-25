@@ -16,10 +16,12 @@ mod lsp;
 mod notebook;
 mod tests;
 mod tools;
+mod trust;
 mod config;
 mod git;
 mod packages;
 mod process;
+mod process_tree;
 mod profile;
 mod projects;
 mod quarantine;
@@ -63,6 +65,7 @@ fn main() {
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
             let store = config::Store::load(app.handle());
+            trust::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
@@ -219,6 +222,11 @@ fn main() {
             profile::profile_start,
             container::container_status,
             projects::open_loose_file,
+            trust::trust_check,
+            trust::trust_answer,
+            trust::trust_list,
+            trust::trust_add,
+            trust::trust_remove,
             container::container_up,
             container::container_stop,
             container::container_run,
@@ -268,7 +276,7 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 let _ = app.state::<terminal::TerminalState>().stop(None);
-                let _ = app.state::<process::Jobs>().stop(None);
+                let _ = app.state::<process::Jobs>().stop_for_quit();
                 app.state::<lsp::Servers>().stop_all();
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();

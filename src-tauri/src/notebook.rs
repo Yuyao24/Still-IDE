@@ -77,6 +77,8 @@ for line in sys.stdin:
 struct Kernel {
     stdin: ChildStdin,
     child: Child,
+    /// The project it was started for.
+    project: std::path::PathBuf,
 }
 
 #[derive(Default, Clone)]
@@ -94,6 +96,7 @@ impl Kernels {
 #[tauri::command]
 pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String, path: String, id: String) -> Result<String> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     relative(&path)?;
     let file = resolve(&cwd, &path)?;
     let folder = file.parent().unwrap_or(&cwd).to_path_buf();
@@ -128,7 +131,7 @@ pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String
             }
         });
     }
-    kernels.0.lock().map_err(err)?.insert(id, Kernel { stdin, child });
+    kernels.0.lock().map_err(err)?.insert(id, Kernel { stdin, child, project: cwd });
     Ok(version)
 }
 
@@ -136,6 +139,11 @@ pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String
 pub fn notebook_run(kernels: State<Kernels>, id: String, cell: String, code: String) -> Result<()> {
     let mut map = kernels.0.lock().map_err(err)?;
     let kernel = map.get_mut(&id).ok_or("The kernel is not running.")?;
+    // The person may have stopped trusting the folder since.
+    if let Err(refused) = crate::trust::require(&kernel.project) {
+        let _ = kernel.child.kill();
+        return Err(refused);
+    }
     let line = serde_json::json!({ "cell": cell, "code": code }).to_string();
     kernel.stdin.write_all(line.as_bytes()).and_then(|_| kernel.stdin.write_all(b"\n")).and_then(|_| kernel.stdin.flush()).map_err(err)
 }

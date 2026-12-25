@@ -1,4 +1,7 @@
-use crate::workspace::{err, relative, resolve, root, Result};
+use crate::{
+    process_tree::{piped, supervise, Tree},
+    workspace::{err, relative, resolve, root, Result},
+};
 use regex::Regex;
 use serde::Serialize;
 use std::{
@@ -39,8 +42,18 @@ pub fn check(output: Output) -> Result<Output> {
     }
 }
 
+/// One of the person's own programs, by name. On Windows a program missing from the PATH given to it is
+/// looked for on Still's own, so when that leads into a restricted project the full path is found here.
+fn own_program(name: &str, cwd: &Path) -> Option<PathBuf> {
+    let everywhere = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).count();
+    if crate::trust::search_path(cwd).len() == everywhere { return Some(PathBuf::from(name)) }
+    crate::tools::installed(cwd, name)
+}
+
 fn probe(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let mut child = command(program, cwd)
+    let mut cmd = command(program, &crate::trust::tool_dir(cwd));
+    crate::trust::confine(&mut cmd, cwd);
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,10 +97,15 @@ fn venv_python(path: &Path) -> PathBuf {
     }
 }
 
+/// The project's Python: its virtual environment when the folder is trusted, or else the one on PATH
+/// (start that with `trust::tool_dir` and `trust::confine` in a folder that may be restricted).
 pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
     let mut envs = vec![cwd.join(".venv"), cwd.join("venv")];
     if let Some(path) = std::env::var_os("VIRTUAL_ENV") {
         envs.push(PathBuf::from(path));
+    }
+    if !crate::trust::is_trusted(cwd) {
+        envs.retain(|env| env.is_absolute() && !crate::trust::within(env, cwd));
     }
     for env in envs {
         let path = venv_python(&env);
@@ -103,7 +121,7 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
         ["python3", "python"]
     };
     for name in names {
-        let path = PathBuf::from(name);
+        let Some(path) = own_program(name, cwd) else { continue };
         if let Some(version) =
             probe(&path, &["--version"], cwd).filter(|version| version.starts_with("Python 3."))
         {
@@ -115,9 +133,10 @@ pub fn python(cwd: &Path) -> Option<(PathBuf, String, bool)> {
 
 fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let suffix = std::env::consts::EXE_SUFFIX;
-    let path = |name: &str| PathBuf::from(format!("{name}{suffix}"));
+    let path = |name: &str| format!("{name}{suffix}");
     let options = std::env::var_os("JAVA_HOME")
         .map(PathBuf::from)
+        .filter(|home| crate::trust::is_trusted(cwd) || home.is_absolute() && !crate::trust::within(home, cwd))
         .into_iter()
         .map(|home| {
             (
@@ -125,7 +144,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
                 home.join("bin").join(path("java")),
             )
         })
-        .chain([(path("javac"), path("java"))]);
+        .chain(own_program("javac", cwd).zip(own_program("java", cwd)));
     for (javac, java) in options {
         if let Some(version) = probe(&javac, &["-version"], cwd) {
             if probe(&java, &["-version"], cwd).is_some() {
@@ -137,7 +156,7 @@ fn java(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
 }
 
 pub fn node(cwd: &Path) -> Option<(PathBuf, String)> {
-    let path = PathBuf::from(format!("node{}", std::env::consts::EXE_SUFFIX));
+    let path = own_program("node", cwd)?;
     probe(&path, &["--version"], cwd).map(|version| (path, format!("Node {}", version.trim_start_matches('v'))))
 }
 
@@ -235,6 +254,16 @@ type ActiveJob = Option<(String, Arc<AtomicBool>, Input)>;
 pub struct Jobs(Arc<Mutex<ActiveJob>>);
 
 impl Jobs {
+    /// Stops the running job when Still quits, and waits a moment for it: its programs outlive Still
+    /// if Still is gone before they are stopped.
+    pub fn stop_for_quit(&self) {
+        let _ = self.stop(None);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && self.0.lock().is_ok_and(|active| active.is_some()) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn stop(&self, id: Option<&str>) -> Result<()> {
         if let Some((active_id, cancelled, _)) = self.0.lock().map_err(err)?.as_ref() {
             if id.is_none() || id == Some(active_id.as_str()) {
@@ -411,10 +440,10 @@ impl Job {
             .map(|(permit, _)| read(permit.text(), permit.dotenv()))
     }
 
-    /// Starts a process. With a permit, the variables are applied and the permit's state check runs
+    /// Starts a process, with what is needed to stop everything it starts. With a permit, the variables are applied and the permit's state check runs
     /// under the shared index lock, spawning while it holds; a refusal drops (zeroes) the permit.
     /// `last` drops it after a successful spawn: no later process of this job needs the variables.
-    pub fn spawn_child(&self, cmd: &mut Command, last: bool) -> Result<std::process::Child> {
+    pub fn spawn_child(&self, cmd: &mut Command, last: bool) -> Result<Tree> {
         let not_found = |cmd: &Command, error: std::io::Error| match error.kind() {
             std::io::ErrorKind::NotFound => format!(
                 "{} was not found. Install it or add it to PATH.",
@@ -430,7 +459,7 @@ impl Job {
                     cmd.env(key, value);
                 }
             }
-            return cmd.spawn().map_err(|error| not_found(cmd, error));
+            return Tree::spawn(cmd).map_err(|error| not_found(cmd, error));
         };
         let vars = env_dir
             .as_ref()
@@ -441,16 +470,16 @@ impl Job {
         }
         let mut failure = None;
         let result = permit.spawn(|| {
-            cmd.spawn()
+            Tree::spawn(cmd)
                 .inspect_err(|error| failure = Some(error.kind()))
         });
         drop(vars);
         match result {
-            Ok(child) => {
+            Ok(tree) => {
                 if last {
                     slot.take();
                 }
-                Ok(child)
+                Ok(tree)
             }
             Err(block) => {
                 slot.take();
@@ -495,32 +524,23 @@ impl Job {
         if self.interactive {
             cmd.stdin(Stdio::piped());
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = self.spawn_child(cmd, last)?;
-        if let (Some(stdin), Ok(mut slot)) = (child.stdin.take(), self.input.lock()) {
+        let mut tree = self.spawn_child(piped(cmd), last)?;
+        if let (Some(stdin), Ok(mut slot)) = (tree.child.stdin.take(), self.input.lock()) {
             *slot = Some(stdin);
         }
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        thread::scope(|scope| {
-            scope.spawn(move || stream(stdout, self, "stdout", false));
-            let captured = scope.spawn(move || stream(stderr, self, "stderr", capture_stderr));
-            let code = loop {
-                if self.cancelled.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 130;
+        let ended = supervise(
+            tree,
+            || self.is_cancelled(),
+            || {
+                if let Ok(mut slot) = self.input.lock() {
+                    slot.take();
                 }
-                if let Some(status) = child.try_wait().map_err(err)? {
-                    break status.code().unwrap_or(1);
-                }
-                thread::sleep(Duration::from_millis(22));
-            };
-            if let Ok(mut slot) = self.input.lock() {
-                slot.take();
-            }
-            Ok((code, captured.join().unwrap_or_default()))
-        })
+            },
+            |stdout| stream(stdout, self, "stdout", false),
+            |stderr| stream(stderr, self, "stderr", capture_stderr),
+        );
+        let code = if ended.stopped { 130 } else { ended.code.unwrap_or(1) };
+        Ok((code, ended.stderr))
     }
 }
 
@@ -678,6 +698,7 @@ pub fn run_file(
     legacy_proof: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let file = resolve(&cwd, &path)?;
     if !file.is_file() {
         return Err("Select a source file to run.".into());
