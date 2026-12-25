@@ -2644,6 +2644,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // ---- Database tab: stays mounted once opened, so SQL and results survive switching tabs ----
   const [dbFocus, setDbFocus] = useState<{ path: string; nonce: number } | null>(null)
   const [dbVisited, setDbVisited] = useState(false)
+  // Closing the project undoes a database transaction that's still open, so its file isn't left locked.
+  useEffect(() => () => { if (desktop) void invoke('db_undo_open').catch(() => {}) }, [])
   useEffect(() => { if (drawer === 'database') setDbVisited(true) }, [drawer])
 
   // ---- Dev container: run, test and open terminals inside the project's container ----

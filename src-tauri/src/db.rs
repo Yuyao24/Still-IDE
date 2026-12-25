@@ -5,6 +5,9 @@
 //! A query runs until it ends or the person stops it, and only the first rows are fetched. For more, a
 //! SQLite query runs again and skips what's shown, so it never keeps the file locked. A Postgres query
 //! waits instead: a server may give rows in another order the second time.
+//!
+//! Each run has a connection of its own, unless it leaves a transaction open: that connection is kept,
+//! and everything on that database uses it until the transaction ends, or the project is closed.
 use crate::workspace::{relative, root, Result};
 use futures_util::StreamExt;
 use rusqlite::fallible_iterator::FallibleIterator;
@@ -35,6 +38,11 @@ pub struct DbConn {
     key: Option<String>,
 }
 
+impl DbConn {
+    /// What tells this database from others.
+    fn database(&self) -> String { [&self.root_path, &self.path, &self.url].map(|part| part.as_deref().unwrap_or("")).join("\n") }
+}
+
 #[derive(Serialize, Default)]
 pub struct DbColumn { name: String, #[serde(rename = "type")] kind: String, key: bool }
 
@@ -52,8 +60,6 @@ pub struct DbResult {
     truncated: bool,
     /// `db_more` can fetch them.
     more: bool,
-    /// A transaction was left open, so its changes are gone.
-    unsaved: bool,
     millis: u64,
     statements: usize,
 }
@@ -68,18 +74,50 @@ impl Stop {
     async fn wait(&self) { while !self.rung() { self.bell.notified().await } }
 }
 
-/// The queries that are running, and the Postgres ones waiting to give more rows, by the page's id.
+/// The queries that are running, the Postgres ones waiting to give more rows (both by the page's id), and
+/// the connections with an open transaction.
 #[derive(Default, Clone)]
 pub struct Queries(Arc<Mutex<Open>>);
 
 #[derive(Default)]
-struct Open { running: HashMap<String, Arc<Stop>>, waiting: HashMap<String, (u64, Reading)>, turn: u64 }
+struct Open { running: HashMap<String, Arc<Stop>>, waiting: HashMap<String, (u64, Reading)>, turn: u64, transactions: HashMap<String, Option<Link>>, closed: u64 }
+
+/// A connection whose transaction is still open.
+enum Link { Sqlite(rusqlite::Connection), Postgres(Server) }
+
+/// One use of a database: it has the connection with the open transaction, if there is one. What `link`
+/// holds at the end is kept for the next use.
+struct Turn { queries: Queries, database: String, link: Option<Link>, had: bool, closed: u64 }
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let Ok(mut open) = self.queries.0.lock() else { return };
+        // It was let go of meanwhile: the project was closed, or the server removed.
+        if open.closed != self.closed || (self.had && !open.transactions.contains_key(&self.database)) { return }
+        match self.link.take() {
+            Some(link) => { open.transactions.insert(self.database.clone(), Some(link)); }
+            None if self.had => { open.transactions.remove(&self.database); }
+            None => {}
+        }
+    }
+}
 
 impl Queries {
     fn begin(&self, id: &str) -> Result<Arc<Stop>> {
         let stop = Arc::new(Stop::default());
         self.0.lock().map_err(err)?.running.insert(id.to_owned(), stop.clone());
         Ok(stop)
+    }
+
+    /// While one use has the transaction, others are refused: outside it, a change would be saved at once.
+    fn turn(&self, conn: &DbConn) -> Result<Turn> {
+        let mut open = self.0.lock().map_err(err)?;
+        let (database, closed) = (conn.database(), open.closed);
+        let link = match open.transactions.get_mut(&database) {
+            None => None,
+            Some(link) => Some(link.take().ok_or("A query is still running in this database’s open transaction. Try again when it’s done.")?),
+        };
+        Ok(Turn { queries: self.clone(), database, had: link.is_some(), link, closed })
     }
 
     fn end(&self, id: &str) { if let Ok(mut open) = self.0.lock() { open.running.remove(id); } }
@@ -139,10 +177,11 @@ fn saved_password_in(service: &str, key: &str) -> Option<String> {
 }
 
 // ---- SQLite ----
-fn sqlite(conn: &DbConn) -> Result<rusqlite::Connection> {
+fn sqlite(conn: &DbConn, kept: Option<rusqlite::Connection>) -> Result<rusqlite::Connection> {
     let cwd = root(conn.root_path.as_deref().ok_or("No project folder.")?)?;
     let path = cwd.join(relative(conn.path.as_deref().ok_or("No database file.")?)?);
     if !path.is_file() { return Err(format!("{} isn't there any more.", conn.path.as_deref().unwrap_or(""))) }
+    if let Some(db) = kept { return Ok(db) }
     // Open what's there; never create an empty database by accident.
     let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
     db.busy_timeout(Duration::from_secs(4)).map_err(err)?;
@@ -175,14 +214,30 @@ fn sqlite_tables(db: &rusqlite::Connection) -> Result<Vec<DbTable>> {
 
 /// Runs every statement and returns what the last one gave, without its first `skip` rows. SQLite itself
 /// finds where each statement ends: a trigger has semicolons inside.
+///
+/// A transaction these statements began is undone if one of them fails, so that they can be corrected and
+/// run again. One that was open before stays open.
 fn sqlite_query(db: &mut rusqlite::Connection, sql: &str, skip: usize, stop: &Arc<Stop>) -> Result<DbResult> {
-    let started = Instant::now();
     let flag = stop.clone();
     db.progress_handler(1000, Some(move || flag.rung())).map_err(err)?;
-    let db = &*db;
+    let result = sqlite_statements(db, sql, skip, stop);
+    // The connection may be used again, and this would stop that too.
+    db.progress_handler(0, None::<fn() -> bool>).map_err(err)?;
+    result.map_err(|(message, undo)| {
+        if undo { let _ = db.execute_batch("ROLLBACK"); }
+        message
+    })
+}
+
+/// The second part of the error: whether a transaction is open that must be undone.
+fn sqlite_statements(db: &rusqlite::Connection, sql: &str, skip: usize, stop: &Stop) -> std::result::Result<DbResult, (String, bool)> {
+    let started = Instant::now();
     let mut result = DbResult::default();
     // Statements that changed something: those that are saved, and those in a transaction still open.
     let (mut saved, mut pending) = (0, 0);
+    let mut open = !db.is_autocommit();
+    // Whether the open transaction is from an earlier run.
+    let mut earlier = open;
     let mut resumable = false;
     let mut batch = rusqlite::Batch::new(db, sql);
     let outcome = loop {
@@ -198,7 +253,8 @@ fn sqlite_query(db: &mut rusqlite::Connection, sql: &str, skip: usize, stop: &Ar
         match step {
             Ok(true) => {
                 result.statements += 1;
-                if db.is_autocommit() { saved += std::mem::take(&mut pending); }
+                open = !db.is_autocommit();
+                if !open { saved += std::mem::take(&mut pending); earlier = false; }
             }
             Ok(false) => break Ok(()),
             Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => break Err(STOPPED.to_owned()),
@@ -207,13 +263,15 @@ fn sqlite_query(db: &mut rusqlite::Connection, sql: &str, skip: usize, stop: &Ar
         }
     };
     if let Err(mut message) = outcome {
+        // SQLite itself undoes the transaction after some errors, and when a change is stopped.
+        let undone = db.is_autocommit();
         if saved > 0 { message.push_str("\nThe statements before it had already run, and their changes are saved."); }
-        if pending > 0 { message.push_str("\nThe changes before it in the same transaction weren’t saved."); }
-        return Err(message);
+        if open && earlier && undone { message.push_str("\nThat undid the open transaction, so none of its changes were saved."); }
+        else if pending > 0 && !earlier { message.push_str("\nThe changes before it in the same transaction weren’t saved."); }
+        return Err((message, !undone && !earlier));
     }
-    if result.statements == 0 { return Err("There's no SQL to run.".into()) }
+    if result.statements == 0 { return Err(("There's no SQL to run.".into(), false)) }
     result.more = result.truncated && resumable && result.statements == 1;
-    result.unsaved = pending > 0;
     result.millis = started.elapsed().as_millis() as u64;
     Ok(result)
 }
@@ -289,13 +347,25 @@ async fn postgres(conn: &DbConn) -> Result<Server> {
         if text.contains("password") || detail.contains("password") { format!("The server refused the login: {}", if detail.is_empty() { text } else { detail }) }
         else { format!("Couldn't connect: {}", if detail.is_empty() { text } else { detail }) }
     })?;
-    Ok(Server { client, tls, connection: tokio::spawn(async move { let _ = connection.await; }) })
+    Ok(Server { client, tls, connection: tokio::spawn(async move { let _ = connection.await; }), failed: false })
 }
 
 /// A connection to a Postgres server. Dropping it closes it, and the server then undoes what isn't saved.
-struct Server { client: tokio_postgres::Client, tls: tokio_postgres_rustls::MakeRustlsConnect, connection: tokio::task::JoinHandle<()> }
+struct Server { client: tokio_postgres::Client, tls: tokio_postgres_rustls::MakeRustlsConnect, connection: tokio::task::JoinHandle<()>, /** Its open transaction had an error. */ failed: bool }
 
 impl Drop for Server { fn drop(&mut self) { self.connection.abort(); } }
+
+impl Server {
+    /// Whether a transaction is open, and notes whether it had an error. A savepoint is only possible in
+    /// one, and unlike a query it doesn't fix what the transaction sees, or its isolation level.
+    async fn in_transaction(&mut self) -> bool {
+        use tokio_postgres::error::SqlState;
+        let asked = tokio::time::timeout(Duration::from_secs(5), self.client.simple_query("SAVEPOINT still_check; RELEASE SAVEPOINT still_check")).await;
+        let Ok(asked) = asked else { return false };
+        self.failed = asked.as_ref().is_err_and(|error| error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION));
+        asked.is_ok() || self.failed
+    }
+}
 
 /// Postgres SQL without what's in quotes and comments, in lower case. `None` when that isn't certain.
 fn bare(sql: &str) -> Option<String> {
@@ -368,11 +438,12 @@ fn postgres_error(error: tokio_postgres::Error) -> String {
 fn postgres_row(row: &SimpleQueryRow) -> Vec<Option<String>> { (0..row.len()).map(|index| row.get(index).map(String::from)).collect() }
 
 impl Reading {
-    async fn start(server: Server, sql: &str) -> Result<Reading> {
+    /// `kept`: the server has a transaction open, so its connection is needed for the next query.
+    async fn start(server: Server, sql: &str, kept: bool) -> std::result::Result<Reading, (String, Server)> {
         let bare = bare(sql);
         let words = ["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "prepare", "call", "do"];
-        let stream = Box::pin(server.client.simple_query_raw(sql).await.map_err(postgres_error)?);
-        Ok(Reading { server, stream, columns: Vec::new(), ahead: None, can_wait: bare.as_deref().is_some_and(only_reads), whole: bare.is_some_and(|bare| !has_word(&bare, &words)) })
+        let stream = match server.client.simple_query_raw(sql).await { Ok(stream) => Box::pin(stream), Err(error) => return Err((postgres_error(error), server)) };
+        Ok(Reading { server, stream, columns: Vec::new(), ahead: None, can_wait: !kept && bare.as_deref().is_some_and(only_reads), whole: bare.is_some_and(|bare| !has_word(&bare, &words)) })
     }
 
     /// Reads up to `limit` rows, and then on to the end unless the query can wait.
@@ -405,19 +476,7 @@ impl Reading {
                 _ => {}
             }
         }
-        if !self.whole { result.unsaved = self.left_open().await; }
         Ok(result)
-    }
-
-    /// Whether changes wait in a transaction that wasn't ended.
-    async fn left_open(&self) -> bool {
-        // Servers before Postgres 10 don't know the first one. In a transaction, now() is when it began.
-        for sql in ["SELECT txid_current_if_assigned() IS NOT NULL", "SELECT now() <> statement_timestamp()"] {
-            if let Ok(answer) = self.server.client.simple_query(sql).await {
-                return answer.iter().any(|message| matches!(message, SimpleQueryMessage::Row(row) if row.get(0) == Some("t")));
-            }
-        }
-        false
     }
 
     /// `page`, until the person stops it. The server is asked to stop, and what it says then counts: the
@@ -433,31 +492,66 @@ impl Reading {
             let _ = cancel.cancel_query(tls).await;
             page.await
         }).await;
-        match answer { Ok(Ok(result)) => Ok(result), _ => Err(STOPPED.into()) }
+        match answer {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err(STOPPED.into()),
+            // The server doesn't answer. Closing the connection ends the query.
+            Err(_) => { self.server.connection.abort(); Err(STOPPED.into()) }
+        }
     }
 }
 
-/// Runs SQL on a server; the second part is the query itself when it has more rows to give.
-async fn postgres_query(conn: &DbConn, sql: &str, stop: &Stop) -> Result<(DbResult, Option<Reading>)> {
-    let server = tokio::select! {
-        server = postgres(conn) => server?,
-        () = stop.wait() => return Err(STOPPED.into()),
+/// What is left of a Postgres query: more rows, or an open transaction.
+enum Left { Nothing, Rows(Reading), Transaction(Server) }
+
+const LOST: &str = "The connection to the server closed, and that undid the open transaction: none of its changes were saved.";
+
+/// Runs SQL on a server, in the transaction that `kept` has open if there is one. As with SQLite, an error
+/// undoes a transaction that this SQL began.
+async fn postgres_query(conn: &DbConn, kept: Option<Server>, sql: &str, stop: &Stop) -> (Result<DbResult>, Left) {
+    let earlier = kept.is_some();
+    let server = match kept {
+        // On a new connection, a change meant for the transaction would be saved at once.
+        Some(server) if server.client.is_closed() => return (Err(LOST.into()), Left::Nothing),
+        Some(server) => server,
+        None => tokio::select! {
+            server = postgres(conn) => match server { Ok(server) => server, Err(error) => return (Err(error), Left::Nothing) },
+            () = stop.wait() => return (Err(STOPPED.into()), Left::Nothing),
+        },
     };
-    let started = Instant::now();
-    let mut reading = Reading::start(server, sql).await?;
-    let mut result = reading.page_or_stop(MAX_ROWS, stop).await?;
-    result.millis = started.elapsed().as_millis() as u64;
-    let more = result.more;
-    Ok((result, more.then_some(reading)))
+    let (failed, started) = (server.failed, Instant::now());
+    let (mut result, mut server, whole) = match Reading::start(server, sql, earlier).await {
+        Err((error, server)) => (Err(error), server, false),
+        Ok(mut reading) => {
+            let mut result = reading.page_or_stop(MAX_ROWS, stop).await;
+            if let Ok(result) = &mut result { result.millis = started.elapsed().as_millis() as u64; }
+            if result.as_ref().is_ok_and(|result| result.more) { return (result, Left::Rows(reading)) }
+            (result, reading.server, reading.whole)
+        }
+    };
+    let open = (earlier || !whole) && server.in_transaction().await;
+    if let Err(message) = &mut result {
+        let note = if open && !earlier { "The transaction it was in was undone: none of its changes were saved." }
+            else if open && server.failed { "Postgres runs nothing more in this transaction until you run ROLLBACK." }
+            else if earlier && server.client.is_closed() { LOST }
+            else { "" };
+        if !note.is_empty() { message.push('\n'); message.push_str(note); }
+        if !earlier { return (result, Left::Nothing) }
+    } else if failed && !open && bare(sql).is_some_and(|bare| has_word(&bare, &["commit", "end"]) && !has_word(&bare, &["rollback", "abort"])) {
+        // Postgres answers such a COMMIT with ROLLBACK, not with an error.
+        result = Err("The transaction had an error, so COMMIT undid it: none of its changes were saved.".into());
+    }
+    (result, if open { Left::Transaction(server) } else { Left::Nothing })
 }
 
-async fn postgres_tables(server: Server) -> Result<Vec<DbTable>> {
+async fn postgres_tables(server: Server) -> (Result<Vec<DbTable>>, Server) {
     let sql = "SELECT c.table_schema, c.table_name, t.table_type, c.column_name, c.data_type, \
         EXISTS (SELECT 1 FROM information_schema.table_constraints k JOIN information_schema.key_column_usage u ON k.constraint_name = u.constraint_name AND k.table_schema = u.table_schema \
           WHERE k.constraint_type = 'PRIMARY KEY' AND u.table_schema = c.table_schema AND u.table_name = c.table_name AND u.column_name = c.column_name) \
         FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
         WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY c.table_schema, c.table_name, c.ordinal_position";
-    let result = Reading::start(server, sql).await?.page(usize::MAX).await?;
+    let mut reading = match Reading::start(server, sql, true).await { Ok(reading) => reading, Err((error, server)) => return (Err(error), server) };
+    let result = match reading.page(usize::MAX).await { Ok(result) => result, Err(error) => return (Err(error), reading.server) };
     let mut tables: Vec<DbTable> = Vec::new();
     for row in result.rows {
         let text = |index: usize| row.get(index).cloned().flatten().unwrap_or_default();
@@ -467,45 +561,81 @@ async fn postgres_tables(server: Server) -> Result<Vec<DbTable>> {
         }
         tables.last_mut().unwrap().columns.push(DbColumn { name: text(3), kind: text(4), key: text(5) == "t" });
     }
-    Ok(tables)
+    (Ok(tables), reading.server)
 }
 
 #[tauri::command]
-pub async fn db_tables(conn: DbConn) -> Result<Vec<DbTable>> {
+pub async fn db_tables(queries: State<'_, Queries>, conn: DbConn) -> Result<Vec<DbTable>> {
+    let mut turn = queries.turn(&conn)?;
     match conn.kind.as_str() {
-        "sqlite" => tauri::async_runtime::spawn_blocking(move || sqlite_tables(&sqlite(&conn)?)).await.map_err(err)?,
-        "postgres" => postgres_tables(postgres(&conn).await?).await,
+        "sqlite" => turn.sqlite(conn, |db| sqlite_tables(db)).await,
+        "postgres" => match turn.link.take() {
+            Some(Link::Postgres(server)) if !server.failed && !server.client.is_closed() => {
+                let (tables, server) = postgres_tables(server).await;
+                turn.link = Some(Link::Postgres(server));
+                tables
+            }
+            other => { turn.link = other; postgres_tables(postgres(&conn).await?).await.0 }
+        },
         _ => Err("Unknown kind of database.".into()),
     }
 }
 
 /// Runs SQL and returns the first rows of what the last statement gave. `id` is for the commands below.
 #[tauri::command]
-pub async fn db_query(queries: State<'_, Queries>, id: String, conn: DbConn, sql: String) -> Result<DbResult> {
-    let queries = queries.inner().clone();
-    let stop = queries.begin(&id)?;
-    let result = match conn.kind.as_str() {
-        "sqlite" => sqlite_page(conn, sql, 0, stop).await,
-        "postgres" => postgres_query(&conn, &sql, &stop).await.map(|(result, reading)| {
-            if let Some(reading) = reading { queries.keep(&id, reading, WAITS); }
-            result
-        }),
-        _ => Err("Unknown kind of database.".into()),
-    };
-    queries.end(&id);
-    result
+pub async fn db_query(queries: State<'_, Queries>, id: String, conn: DbConn, sql: String) -> Result<DbResult> { queries.query(&id, conn, sql).await }
+
+impl Queries {
+    async fn query(&self, id: &str, conn: DbConn, sql: String) -> Result<DbResult> {
+        let mut turn = self.turn(&conn)?;
+        let stop = self.begin(id)?;
+        let result = match conn.kind.as_str() {
+            "sqlite" => turn.sqlite(conn, move |db| sqlite_query(db, &sql, 0, &stop)).await,
+            "postgres" => {
+                let kept = match turn.link.take() { Some(Link::Postgres(server)) => Some(server), _ => None };
+                let (result, left) = postgres_query(&conn, kept, &sql, &stop).await;
+                match left {
+                    Left::Nothing => {}
+                    Left::Rows(reading) => self.keep(id, reading, WAITS),
+                    Left::Transaction(server) => turn.link = Some(Link::Postgres(server)),
+                }
+                result
+            }
+            _ => Err("Unknown kind of database.".into()),
+        };
+        self.end(id);
+        result
+    }
+
+    /// Lets go of one database's open transaction, or of all of them. That undoes them.
+    fn close(&self, conn: Option<&DbConn>) {
+        let Ok(mut open) = self.0.lock() else { return };
+        match conn {
+            Some(conn) => { open.transactions.remove(&conn.database()); }
+            None => { open.closed += 1; open.transactions.clear(); }
+        }
+    }
 }
 
-async fn sqlite_page(conn: DbConn, sql: String, skip: usize, stop: Arc<Stop>) -> Result<DbResult> {
-    tauri::async_runtime::spawn_blocking(move || sqlite_query(&mut sqlite(&conn)?, &sql, skip, &stop)).await.map_err(err)?
+impl Turn {
+    async fn sqlite<T: Send + 'static>(&mut self, conn: DbConn, work: impl FnOnce(&mut rusqlite::Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        let kept = match self.link.take() { Some(Link::Sqlite(db)) => Some(db), _ => None };
+        let (result, db) = tauri::async_runtime::spawn_blocking(move || {
+            let mut db = sqlite(&conn, kept)?;
+            Ok::<_, String>((work(&mut db), db))
+        }).await.map_err(err)??;
+        if !db.is_autocommit() { self.link = Some(Link::Sqlite(db)); }
+        result
+    }
 }
 
 /// The next rows of a query that has more. `skip`: how many are shown.
 #[tauri::command]
 pub async fn db_more(queries: State<'_, Queries>, id: String, conn: DbConn, sql: String, skip: usize) -> Result<DbResult> {
     let queries = queries.inner().clone();
+    let mut turn = if conn.kind == "sqlite" { Some(queries.turn(&conn)?) } else { None };
     let stop = queries.begin(&id)?;
-    let result = if conn.kind == "sqlite" { sqlite_page(conn, sql, skip, stop).await } else {
+    let result = if let Some(turn) = &mut turn { turn.sqlite(conn, move |db| sqlite_query(db, &sql, skip, &stop)).await } else {
         match queries.take(&id) {
             None => Err("The server isn’t holding this result any more. Run the query again to see more rows.".into()),
             Some(mut reading) => {
@@ -529,6 +659,14 @@ pub fn db_stop(queries: State<Queries>, id: String) -> Result<()> {
 /// Lets go of a query that waits to give more rows. One that's running goes on.
 #[tauri::command]
 pub fn db_release(queries: State<Queries>, id: String) { queries.take(&id); }
+
+/// Whether a transaction is open on this database, so changes aren't saved yet.
+#[tauri::command]
+pub fn db_in_transaction(queries: State<Queries>, conn: DbConn) -> Result<bool> { Ok(queries.0.lock().map_err(err)?.transactions.contains_key(&conn.database())) }
+
+/// Undoes the open transaction of one database, or of all when the project is closed.
+#[tauri::command]
+pub async fn db_undo_open(queries: State<'_, Queries>, conn: Option<DbConn>) -> Result<()> { queries.close(conn.as_ref()); Ok(()) }
 
 #[cfg(test)]
 mod check {
@@ -561,12 +699,80 @@ mod check {
         assert!(!error.contains("saved"), "{error}");
         let error = run(&mut db, "begin; insert into t values (2); insert into nowhere values (2)").unwrap_err();
         assert!(error.contains("weren’t saved") && !error.contains("are saved"), "{error}");
-        db.execute_batch("rollback").unwrap();
-        assert!(run(&mut db, "begin; update t set a = 5").unwrap().unsaved, "left open");
-        db.execute_batch("rollback").unwrap();
-        assert!(!run(&mut db, "begin; update t set a = 5; commit").unwrap().unsaved);
-        assert!(!run(&mut db, "begin; update t set a = 6; rollback").unwrap().unsaved, "the person undid it");
-        assert!(!run(&mut db, "begin; select * from t; ").unwrap().unsaved, "nothing to save");
+        assert!(db.is_autocommit(), "it can be corrected and run again");
+        // In a transaction from an earlier run, an error leaves it open.
+        run(&mut db, "begin").unwrap();
+        run(&mut db, "insert into t values (2)").unwrap();
+        let error = run(&mut db, "insert into t values (3); insert into nowhere values (3)").unwrap_err();
+        assert!(!error.contains("saved") && !db.is_autocommit(), "{error}");
+        assert_eq!(count(&db), 3);
+        // But not one that a run began after ending that.
+        let error = run(&mut db, "commit; begin; insert into t values (4); insert into nowhere values (4)").unwrap_err();
+        assert!(error.contains("weren’t saved") && db.is_autocommit(), "{error}");
+        assert_eq!(count(&db), 3);
+        // Some errors make SQLite undo it all.
+        run(&mut db, "create unique index one on t (a); begin; insert into t values (5)").unwrap();
+        let error = run(&mut db, "insert or rollback into t values (5)").unwrap_err();
+        assert!(error.contains("undid the open transaction") && db.is_autocommit(), "{error}");
+        assert_eq!(count(&db), 3);
+    }
+
+    /// A project with a database that has an empty table `t`.
+    fn project(name: &str) -> (std::path::PathBuf, DbConn) {
+        let root = std::env::temp_dir().join(format!("still-db-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        rusqlite::Connection::open(root.join("a.db")).unwrap().execute_batch("create table t (a)").unwrap();
+        let conn = DbConn { kind: "sqlite".into(), path: Some("a.db".into()), root_path: Some(root.to_string_lossy().into_owned()), url: None, key: None };
+        (root, conn)
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_transaction_goes_on_in_the_next_run() {
+        let (root, conn) = project("runs");
+        let queries = Queries::default();
+        let run = async |sql: &str| queries.query("q", conn.clone(), sql.into()).await;
+        let held = || queries.0.lock().unwrap().transactions.len();
+        // What another program sees.
+        let saved = || count(&rusqlite::Connection::open(root.join("a.db")).unwrap());
+        run("insert into t values (1)").await.unwrap();
+        assert_eq!((held(), saved()), (0, 1), "saved at once, and nothing kept");
+        run("BEGIN").await.unwrap();
+        run("insert into t values (2)").await.unwrap();
+        assert_eq!((held(), saved()), (1, 1));
+        assert_eq!(run("select count(*) from t").await.unwrap().rows[0][0].as_deref(), Some("2"));
+        run("ROLLBACK").await.unwrap();
+        assert_eq!((held(), saved()), (0, 1));
+        run("begin; insert into t values (2)").await.unwrap();
+        run("commit").await.unwrap();
+        assert_eq!((held(), saved()), (0, 2));
+        assert!(run("commit").await.is_err());
+        // Stopping a query that reads leaves the transaction open, and the next one runs.
+        run("begin; insert into t values (3)").await.unwrap();
+        let (stopped, ()) = tokio::join!(run("with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n"), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(queries.turn(&conn).is_err(), "nothing runs beside it");
+            queries.0.lock().unwrap().running["q"].ring();
+        });
+        assert_eq!(stopped.unwrap_err(), STOPPED);
+        assert_eq!(run("select count(*) from t").await.unwrap().rows[0][0].as_deref(), Some("3"));
+        // Closing the project undoes it, also while a query runs.
+        queries.close(None);
+        assert_eq!((held(), saved()), (0, 2));
+        let turn = queries.turn(&conn).unwrap();
+        queries.close(None);
+        drop(turn);
+        run("begin; delete from t").await.unwrap();
+        let turn = queries.turn(&conn).unwrap();
+        queries.close(Some(&conn));
+        drop(turn);
+        assert_eq!((held(), saved()), (0, 2));
+        // A file that's gone.
+        run("begin").await.unwrap();
+        // Windows doesn't delete a file that's open.
+        if std::fs::remove_file(root.join("a.db")).is_ok() { assert!(run("select 1").await.is_err() && held() == 0); }
+        queries.close(None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -629,7 +835,10 @@ mod check {
         let conn = DbConn { kind: "postgres".into(), path: None, root_path: None, url: Some(url), key: None };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         runtime.block_on(async {
-            let run = async |sql: &str| postgres_query(&conn, sql, &Stop::default()).await;
+            let run = async |sql: &str| match postgres_query(&conn, None, sql, &Stop::default()).await {
+                (Ok(result), Left::Rows(reading)) => Ok((result, Some(reading))),
+                (result, _) => result.map(|result| (result, None)),
+            };
             run("drop table if exists t; create table t (a int)").await.unwrap();
             // Far more rows than fit in memory: only the first are fetched.
             let started = Instant::now();
@@ -657,16 +866,44 @@ mod check {
             let bell = stop.clone();
             tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(300)).await; bell.ring() });
             let started = Instant::now();
-            assert_eq!(postgres_query(&conn, "select pg_sleep(30)", &stop).await.err().as_deref(), Some(STOPPED));
+            assert_eq!(postgres_query(&conn, None, "select pg_sleep(30)", &stop).await.0.err().as_deref(), Some(STOPPED));
             assert!(started.elapsed() < Duration::from_secs(4));
             // What was saved.
             let error = run("delete from t; select * from nowhere").await.err().unwrap();
             assert!(error.starts_with("Statement 2: ") && error.contains("weren’t saved either"), "{error}");
             assert_eq!(run("select count(*) from t").await.unwrap().0.rows[0][0].as_deref(), Some("5000"));
-            assert!(run("begin; delete from t").await.unwrap().0.unsaved);
-            assert!(!run("begin; delete from t where a = 1; commit").await.unwrap().0.unsaved);
-            assert!(!run("begin; select 1").await.unwrap().0.unsaved);
-            let tables = postgres_tables(postgres(&conn).await.unwrap()).await.unwrap();
+            // A transaction that goes on in the next run.
+            let queries = Queries::default();
+            let step = async |sql: &str| queries.query("q", conn.clone(), sql.into()).await;
+            let held = || queries.0.lock().unwrap().transactions.len();
+            let saved = async || run("select count(*) from t").await.unwrap().0.rows[0][0].clone().unwrap();
+            step("begin").await.unwrap();
+            step("set transaction isolation level serializable").await.unwrap();
+            step("delete from t").await.unwrap();
+            assert_eq!((held(), saved().await.as_str()), (1, "5000"));
+            assert_eq!(step("select count(*) from t").await.unwrap().rows[0][0].as_deref(), Some("0"));
+            let many = step("select generate_series(1, 5000)").await.unwrap();
+            assert!(many.truncated && !many.more, "it can't wait: the next query needs the connection");
+            step("rollback").await.unwrap();
+            assert_eq!((held(), saved().await.as_str()), (0, "5000"));
+            step("begin; delete from t where a = 1").await.unwrap();
+            step("commit").await.unwrap();
+            assert_eq!((held(), saved().await.as_str()), (0, "4999"));
+            // After an error.
+            let error = step("begin; delete from t; select * from nowhere").await.unwrap_err();
+            assert!(error.contains("was undone") && held() == 0, "{error}");
+            step("begin; delete from t").await.unwrap();
+            let error = step("select * from nowhere").await.unwrap_err();
+            assert!(error.contains("until you run ROLLBACK") && held() == 1, "{error}");
+            let error = step("commit").await.unwrap_err();
+            assert!(error.contains("COMMIT undid it") && held() == 0, "{error}");
+            // A connection that closed.
+            step("begin; delete from t").await.unwrap();
+            run("select pg_terminate_backend(pid) from pg_stat_activity where state = 'idle in transaction' and datname = current_database()").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(step("delete from t").await.unwrap_err(), LOST);
+            assert_eq!((held(), saved().await.as_str()), (0, "4999"));
+            let tables = postgres_tables(postgres(&conn).await.unwrap()).await.0.unwrap();
             assert!(tables.iter().any(|table| table.name == "t" && table.columns[0].name == "a"));
             run("drop table t").await.unwrap();
         });
