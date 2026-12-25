@@ -3789,6 +3789,8 @@ function FollowingPreview({ viewports, pane, ...props }: { viewports: Viewports;
 function FullView({ title, project, onClose, children }: { title: string; project: string; onClose: () => void; children: React.ReactNode }) {
   const root = useRef<HTMLDivElement>(null)
   useExitAnimation(root)
+  // Keys go to this screen, not to the editor behind it.
+  useEffect(() => { if (!root.current?.contains(document.activeElement)) root.current?.focus() }, [])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || overlayOpen('.modal-backdrop, .menu, .cm-panels')) return
@@ -3797,7 +3799,7 @@ function FullView({ title, project, onClose, children }: { title: string; projec
     addEventListener('keydown', key)
     return () => removeEventListener('keydown', key)
   }, [onClose])
-  return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title}>
+  return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title} tabIndex={-1}>
     <header className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>{title}</span>
       <button className="quiet-link" onClick={onClose}>Esc to return</button>

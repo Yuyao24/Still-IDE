@@ -6,7 +6,7 @@ use crate::{
     quarantine, sensitive,
     workspace::{err, relative, root, Result},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::hash_map::DefaultHasher,
     fs,
@@ -23,7 +23,7 @@ const KEEP_PER_FILE: usize = 100;
 /// In each file's history folder: the project folder and the file's path (in folders older versions of
 /// Still made, every path saved into it: see `mangle`).
 pub(crate) const META: &str = "meta.json";
-/// In the history folder of a file deleted in Still: when, in milliseconds.
+/// In the history folder of a path whose file was deleted: a `Note`.
 const DELETED: &str = "deleted";
 
 /// The name of a project's history folder: a hash of the project folder as the editor wrote it.
@@ -230,9 +230,44 @@ fn recorded(base: &Path, root_path: &str, from: &str) -> Vec<String> {
     list
 }
 
+/// Which of the copies at a path belong to a file that's no longer there.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Note {
+    /// When it was deleted in Still, in milliseconds; None when that isn't known.
+    at: Option<u64>,
+    copies: Vec<u64>,
+    /// Whether its lines ended in CRLF (copies always hold LF).
+    crlf: bool,
+    /// Copies of a file since renamed to a protected name. They're never listed as a deleted file's.
+    hidden: Vec<u64>,
+}
+
+fn note(base: &Path, root_path: &str, path: &str) -> Note {
+    homes(base, root_path).iter().find_map(|home| serde_json::from_str(&fs::read_to_string(home.join(key(path)).join(DELETED)).ok()?).ok()).unwrap_or_default()
+}
+
+fn write_note(base: &Path, root_path: &str, path: &str, note: &Note) -> Result<()> {
+    for home in homes(base, root_path) { let _ = fs::remove_file(home.join(key(path)).join(DELETED)); }
+    if note.copies.is_empty() && note.hidden.is_empty() { return Ok(()) }
+    quarantine::write_private(&make_folder(base, root_path, path)?.join(DELETED), &serde_json::to_vec(note).map_err(err)?, false).map_err(err)
+}
+
+/// Whether the file now at `path` is the deleted one back again (from Git, say): it holds the text of its
+/// last version, or of any other that isn't empty.
+fn returned(root_path: &str, path: &str, versions: &[(u128, PathBuf)]) -> bool {
+    let Ok(now) = root(root_path).and_then(|root| fs::read_to_string(root.join(path)).map_err(err)) else { return false };
+    let now = plain(&now);
+    versions.iter().enumerate().any(|(index, (_, file))| (index == 0 || !now.is_empty()) && fs::read_to_string(file).is_ok_and(|text| plain(&text) == now))
+}
+
+fn keep(list: &mut Vec<(u128, PathBuf)>, stamps: &[u64], listed: bool) { list.retain(|(stamp, _)| stamps.contains(&(*stamp as u64)) == listed) }
+fn stamps(list: &[(u128, PathBuf)]) -> Vec<u64> { list.iter().map(|(stamp, _)| *stamp as u64).collect() }
+
 /// Renames or moves a project file or folder with `rename`, and its history with it. A file that is
 /// protected under its old or its new name leaves its history behind: copies an older Still made of a
-/// protected file must stay where nothing offers them and the clean-up finds them. Trouble with the history never stops the
+/// protected file must stay where nothing offers them and the clean-up finds them. Copies of a deleted
+/// file that had the old or the new name stay its own. Trouble with the history never stops the
 /// rename: copies that couldn't be moved stay under the old path.
 pub(crate) fn rename_in(base: &Path, root_path: &str, from: &str, to: &str, rename: impl FnOnce() -> Result<()>) -> Result<()> {
     let _turn = turn();
@@ -240,23 +275,53 @@ pub(crate) fn rename_in(base: &Path, root_path: &str, from: &str, to: &str, rena
     let from = tidy(root_path, from)?;
     let found: Vec<_> = recorded(base, root_path, &from).into_iter()
         .filter(|path| !protected(root_path, path))
-        .map(|path| { let list = copies(base, root_path, &path); (path, list) })
-        .filter(|(_, list)| !list.is_empty()).collect();
+        .map(|path| {
+            let mut list = copies(base, root_path, &path);
+            let mut note = note(base, root_path, &path);
+            keep(&mut list, &note.hidden, false);
+            // The file itself leaves behind what a deleted one of its name had. In a renamed folder all goes along.
+            if path == from {
+                let mut ended = list.clone();
+                keep(&mut ended, &note.copies, true);
+                if !ended.is_empty() && !returned(root_path, &path, &ended) { keep(&mut list, &note.copies, false) }
+                note = Note::default();
+            }
+            let new = tidy(root_path, &format!("{to}{}", &path[from.len()..]));
+            let there = new.as_ref().ok().filter(|new| **new != path).map(|new| copies(base, root_path, new)).unwrap_or_default();
+            (path, list, note, there)
+        })
+        .filter(|(_, list, ..)| !list.is_empty()).collect();
     rename()?;
-    for (path, list) in found {
-        let _ = carry(base, root_path, &path, &format!("{to}{}", &path[from.len()..]), list);
+    for (path, list, note, there) in found {
+        let _ = carry(base, root_path, &path, &format!("{to}{}", &path[from.len()..]), list, note, there);
     }
     Ok(())
 }
 
-/// Moves a file's copies to its new path's folder, beside any kept for a file that was there before.
-fn carry(base: &Path, root_path: &str, old: &str, new: &str, list: Vec<(u128, PathBuf)>) -> Result<()> {
-    if protected(root_path, new) { return Ok(()) }
-    let dir = make_folder(base, root_path, &tidy(root_path, new)?)?;
+/// Moves a file's copies to its new path's folder, with its note, beside any kept for a file that was
+/// `there` before.
+fn carry(base: &Path, root_path: &str, old: &str, new: &str, list: Vec<(u128, PathBuf)>, moving: Note, mut there: Vec<(u128, PathBuf)>) -> Result<()> {
+    if protected(root_path, new) {
+        let mut left = note(base, root_path, old);
+        left.hidden.extend(stamps(&list));
+        left.copies.retain(|stamp| !left.hidden.contains(stamp));
+        return write_note(base, root_path, old, &left);
+    }
+    let new = &tidy(root_path, new)?;
+    let dir = make_folder(base, root_path, new)?;
+    let mut kept = note(base, root_path, new);
+    keep(&mut there, &kept.hidden, false);
+    let before = stamps(&there);
+    if before.iter().any(|stamp| !kept.copies.contains(stamp)) { (kept.at, kept.crlf) = (None, false) }
+    kept.copies = before;
+    if !moving.copies.is_empty() { (kept.at, kept.crlf) = (moving.at, moving.crlf) }
     for (mut stamp, file) in list.into_iter().rev() {
+        let ended = moving.copies.contains(&(stamp as u64));
         while dir.join(format!("{stamp}.txt")).exists() { stamp += 1 }
         fs::rename(file, dir.join(format!("{stamp}.txt"))).map_err(err)?;
+        if ended { kept.copies.push(stamp as u64) }
     }
+    write_note(base, root_path, new, &kept)?;
     for left in homes(base, root_path).into_iter().map(|project| project.join(key(old))).filter(|left| *left != dir && versions(left).is_empty()) {
         for name in [META, DELETED] { let _ = fs::remove_file(left.join(name)); }
         let _ = fs::remove_dir(left);
@@ -277,15 +342,24 @@ pub(crate) fn renaming(app: &AppHandle, root_path: &str, from: &str, to: &str, r
 /// Deletes a project file or folder with `delete`, and notes when in the history of each file in it.
 /// Trouble with the note never stops the deletion.
 pub(crate) fn delete_in(base: &Path, root_path: &str, path: &str, delete: impl FnOnce() -> Result<()>) -> Result<()> {
-    let _turn = turn();
+    // Not while deleting: the trash can be slow, and saves would wait.
+    let turned = turn();
     let path = tidy(root_path, path)?;
-    let found: Vec<String> = recorded(base, root_path, &path).into_iter()
-        .filter(|path| !protected(root_path, path) && !copies(base, root_path, path).is_empty()).collect();
+    let project = root(root_path)?;
+    let found: Vec<(String, Note)> = recorded(base, root_path, &path).into_iter()
+        .filter(|path| !protected(root_path, path) && fs::symlink_metadata(project.join(path)).is_ok())
+        .map(|path| {
+            let hidden = note(base, root_path, &path).hidden;
+            let mut list = copies(base, root_path, &path);
+            keep(&mut list, &hidden, false);
+            let crlf = !list.is_empty() && fs::read_to_string(project.join(&path)).is_ok_and(|text| text.contains("\r\n"));
+            (path, Note { at: None, copies: stamps(&list), crlf, hidden })
+        }).filter(|(_, note)| !note.copies.is_empty()).collect();
+    drop(turned);
     delete()?;
-    for path in found {
-        if let Ok(dir) = make_folder(base, root_path, &path) {
-            let _ = quarantine::write_private(&dir.join(DELETED), now_ms().to_string().as_bytes(), false);
-        }
+    let _turn = turn();
+    for (path, note) in found {
+        let _ = write_note(base, root_path, &path, &Note { at: Some(now_ms() as u64), ..note });
     }
     Ok(())
 }
@@ -321,26 +395,24 @@ pub(crate) fn deleted_in(base: &Path, root_path: &str) -> Result<Vec<Deleted>> {
         for path in quarantine::read_meta(&folder.path()).map(|(_, paths)| paths).unwrap_or_default() {
             let Ok(path) = tidy(root_path, &path) else { continue };
             if !seen.insert(path.clone()) || protected(root_path, &path) { continue }
+            let note = note(base, root_path, &path);
             let mut versions = copies(base, root_path, &path);
-            let noted = homes(base, root_path).iter()
-                .filter_map(|home| fs::read_to_string(home.join(key(&path)).join(DELETED)).ok()?.parse::<u128>().ok()).max();
+            keep(&mut versions, &note.hidden, false);
             let deleted = match fs::symlink_metadata(project.join(&path)) {
-                // A note older than the newest copy is from an earlier deletion.
+                // Newer copies than the note's are of a file that went some other way.
                 Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-                    noted.filter(|time| versions.first().is_some_and(|(newest, _)| time >= newest)),
+                    note.at.filter(|_| stamps(&versions).iter().all(|stamp| note.copies.contains(stamp))),
                 // One that can't be looked at isn't called deleted.
                 Err(_) => continue,
                 Ok(_) => {
-                    let Some(time) = noted else { continue };
-                    versions.retain(|(stamp, _)| *stamp <= time);
-                    let now = fs::read_to_string(project.join(&path)).map(|text| plain(&text)).ok();
-                    if now.is_some_and(|now| versions.iter().any(|(_, file)| fs::read_to_string(file).is_ok_and(|text| plain(&text) == now))) { continue }
-                    noted
+                    keep(&mut versions, &note.copies, true);
+                    if versions.is_empty() || returned(root_path, &path, &versions) { continue }
+                    note.at
                 }
             };
-            let Some(newest) = versions.first().map(|(stamp, _)| *stamp) else { continue };
-            if deleted.unwrap_or(newest) < cutoff { continue }
-            list.push(Deleted { path, deleted: deleted.map(|time| time as u64), versions: described(versions) });
+            let Some(newest) = versions.first().map(|(stamp, _)| *stamp as u64) else { continue };
+            if u128::from(deleted.unwrap_or(newest)) < cutoff { continue }
+            list.push(Deleted { path, deleted, versions: described(versions) });
         }
     }
     list.sort_by_key(|file| std::cmp::Reverse(file.deleted.unwrap_or(file.versions[0].time)));
@@ -354,10 +426,13 @@ fn plain(text: &str) -> String { text.replace("\r\n", "\n").replace('\r', "\n") 
 /// nothing, when `to` is taken; with `replace`, its text is kept in its own history first, or it stays.
 pub(crate) fn restore_in(base: &Path, root_path: &str, path: &str, id: &str, to: &str, replace: bool, ever_sensitive: bool) -> Result<bool> {
     let text = read_in(base, root_path, path, id)?;
+    let was = note(base, root_path, &tidy(root_path, path)?);
+    let crlf = was.crlf && was.copies.iter().any(|stamp| stamp.to_string() == id);
     crate::write_lock::with_project_writes(|held| {
         let full = root(root_path)?.join(relative(to)?);
         if fs::symlink_metadata(&full).is_ok() {
             if !replace { return Ok(false) }
+            if full.is_dir() { return Err("A folder has this name now. Restore the file under another name.".into()) }
             let to = &tidy(root_path, to)?;
             let current = plain(&fs::read_to_string(crate::workspace::resolve(&root(root_path)?, to)?).map_err(err)?);
             save_in(base, root_path, to, &current, ever_sensitive)?;
@@ -366,7 +441,7 @@ pub(crate) fn restore_in(base: &Path, root_path: &str, path: &str, id: &str, to:
             crate::workspace::save_locked(held, root_path, to, text.clone(), &current)?;
         } else {
             crate::workspace::create_file(root_path.into(), to.into())?;
-            if let Err(error) = crate::workspace::save_locked(held, root_path, to, text.clone(), "") {
+            if let Err(error) = crate::workspace::save_locked(held, root_path, to, if crlf { text.replace('\n', "\r\n") } else { text.clone() }, "") {
                 let _ = fs::remove_file(&full);
                 return Err(error);
             }
@@ -377,7 +452,8 @@ pub(crate) fn restore_in(base: &Path, root_path: &str, path: &str, id: &str, to:
         // The file is back: its latest version is this one, and it's no longer deleted.
         let _ = save_in(base, root_path, to, &text, ever_sensitive);
         if let (Ok(path), Ok(to)) = (tidy(root_path, path), tidy(root_path, to)) {
-            if path == to { for home in homes(base, root_path) { let _ = fs::remove_file(home.join(key(&path)).join(DELETED)); } }
+            let _turn = turn();
+            if path == to { let _ = write_note(base, root_path, &path, &Note { hidden: note(base, root_path, &path).hidden, ..Note::default() }); }
         }
     })
 }

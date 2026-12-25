@@ -423,7 +423,9 @@ export const api = {
     if (unstage) staged.clear()
     else for (const change of demoGit().changes) staged.set(change.path, disk()[change.path])
   },
-  discard: (rootPath: string, change: Change) => invoke<void>('git_discard', { rootPath, path: change.path, untracked: change.worktree === '?' }),
+  /** An untracked file goes to the trash like any other deleted file, so its history says when. */
+  discard: (rootPath: string, change: Change) => change.worktree === '?' ? invoke<void>('delete_path', { rootPath, path: change.path })
+    : invoke<void>('git_discard', { rootPath, path: change.path, untracked: false }),
   log: async (rootPath: string): Promise<Commit[]> => desktop ? invoke('git_log', { rootPath })
     : [{ hash: 'a1b2c3d', subject: 'Add orbital period examples', author: 'Still', when: '2 days ago' }],
   gitInit: (rootPath: string) => invoke<void>('git_init', { rootPath }),

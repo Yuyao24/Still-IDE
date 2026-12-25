@@ -83,7 +83,9 @@ test('a deleted file is found, looked at and put back in its folder', async ({ p
   await expect(screen(page).locator('.full-main-head')).toContainText('Last version, saved today at')
   await expect(screen(page).locator('.cm-content')).toContainText('version = 0')
   await expect(screen(page).getByRole('button', { name: /notes\.md/ })).toContainText('Orbit Lab · last saved')
-  await screen(page).getByLabel('Find a deleted file').fill('ORB')
+  // Typing searches; it never reaches the editor behind the screen.
+  await expect(screen(page).getByLabel('Find a deleted file')).toBeFocused()
+  await page.keyboard.type('ORB')
   await expect(screen(page).locator('.history-row')).toHaveCount(1)
   await screen(page).getByRole('button', { name: /^Yesterday, / }).click()
   await expect(screen(page).locator('.full-main-head')).toContainText('Saved yesterday at')
@@ -112,6 +114,11 @@ test('a newer file with the same name is only replaced when asked', async ({ pag
   await restore.click()
   await question.getByRole('button', { name: 'Restore as…' }).click()
   await expect(page.getByRole('dialog', { name: 'Restore as' }).getByRole('textbox')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(screen(page)).toBeVisible()
+  await restore.click()
+  await question.getByRole('button', { name: 'Restore as…' }).click()
+  await expect(page.getByRole('dialog', { name: 'Restore as' }).getByRole('textbox')).toBeFocused()
   await page.keyboard.type('orbit_old') // the name is selected, without its folder and ending
   await page.keyboard.press('Enter')
   await expect(page.locator('.tab', { hasText: 'orbit_old.py' })).toHaveClass(/is-active/)
@@ -122,6 +129,17 @@ test('a newer file with the same name is only replaced when asked', async ({ pag
   await question.getByRole('button', { name: 'Replace it' }).click()
   await expect(page.getByText('orbit.py is back in src.')).toBeVisible()
   expect(await page.evaluate(() => window.restores.map(({ to, replace }) => [to, replace]))).toEqual([['src/orbit_old.py', false], ['src/orbit.py', true]])
+})
+
+test('typing never reaches the editor behind a full screen', async ({ page }) => {
+  await start(page)
+  await page.locator('.cm-content').click()
+  await page.keyboard.press('Control+Shift+P')
+  await page.keyboard.type('pull requests')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('dialog', { name: 'Pull requests' })).toBeVisible()
+  await page.keyboard.type('orbit')
+  await expect(page.locator('.pane .cm-content')).toHaveText('app = 1')
 })
 
 test('nothing deleted', async ({ page }) => {

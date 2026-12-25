@@ -446,6 +446,52 @@ fn deleted_files_are_listed_with_their_versions() {
 }
 
 #[test]
+fn renames_and_deleted_files_keep_their_histories_apart() {
+    let s = Scratch::new("hist-deleted-renames");
+    let base = s.data().join("history");
+    let save = |path: &str, text: &str| { s.file(path, text); assert!(history::save_in(&base, &s.root(), path, text, false).unwrap()) };
+    let delete = |path: &str| history::delete_in(&base, &s.root(), path, || fs::remove_file(s.project().join(path)).map_err(err)).unwrap();
+    let listed = || {
+        let mut list: Vec<_> = history::deleted_in(&base, &s.root()).unwrap().into_iter().map(|file| {
+            let texts: Vec<_> = file.versions.iter().map(|version| history::read_in(&base, &s.root(), &file.path, &version.id).unwrap()).collect();
+            (file.path, file.deleted.is_some(), texts.join(" "))
+        }).collect();
+        list.sort();
+        list
+    };
+    let is = |list: &[(&str, bool, &str)]| assert_eq!(listed(), list.iter().map(|(path, deleted, texts)| (path.to_string(), *deleted, texts.to_string())).collect::<Vec<_>>());
+    // Another file takes a deleted one's name, is edited, and moves on.
+    save("a.py", "old a");
+    save("b.py", "b");
+    delete("a.py");
+    rename(&s, "b.py", "a.py").unwrap();
+    is(&[("a.py", true, "old a")]);
+    save("a.py", "b edited");
+    is(&[("a.py", true, "old a")]);
+    rename(&s, "a.py", "c.py").unwrap();
+    is(&[("a.py", true, "old a")]);
+    assert_eq!(offered(&s, "c.py"), ["b edited", "b"]);
+    // A deleted file in a renamed folder goes along, so it's restored in the folder's new place.
+    save("src/d.py", "d");
+    delete("src/d.py");
+    rename(&s, "src", "lib").unwrap();
+    is(&[("a.py", true, "old a"), ("lib/d.py", true, "d")]);
+    // A file renamed to a protected name isn't deleted, and what it held isn't listed later either.
+    save("keys.txt", "SECRET");
+    rename(&s, "keys.txt", ".env").unwrap();
+    is(&[("a.py", true, "old a"), ("lib/d.py", true, "d")]);
+    save("keys.txt", "plain");
+    delete("keys.txt");
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    // An empty new file isn't an old one back because that was once empty.
+    save("e.py", "");
+    save("e.py", "e");
+    delete("e.py");
+    s.file("e.py", "");
+    assert!(listed().contains(&("e.py".into(), true, "e ".into())));
+}
+
+#[test]
 fn a_deleted_file_is_put_back() {
     let s = Scratch::new("hist-restore");
     let base = s.data().join("history");
@@ -468,6 +514,13 @@ fn a_deleted_file_is_put_back() {
     assert!(restore(last, "src/deep/a.py", true).unwrap());
     assert_eq!(text("src/deep/a.py"), "two\r\n", "the file's line endings stay");
     assert_eq!(offered(&s, "src/deep/a.py")[..2], ["two\n", "newer\n"]);
+    // A deleted file's line endings come back with it.
+    s.file("crlf.txt", "a\r\nb\r\n");
+    assert!(history::save_in(&base, &s.root(), "crlf.txt", "a\nb\n", false).unwrap());
+    history::delete_in(&base, &s.root(), "crlf.txt", || fs::remove_file(s.project().join("crlf.txt")).map_err(err)).unwrap();
+    let id = &history::deleted_in(&base, &s.root()).unwrap()[0].versions[0].id;
+    assert!(history::restore_in(&base, &s.root(), "crlf.txt", id, "crlf.txt", false, false).unwrap());
+    assert_eq!(text("crlf.txt"), "a\r\nb\r\n");
     // Under another name, and never outside the project.
     assert!(restore(first, "other/b.py", false).unwrap());
     assert_eq!(text("other/b.py"), "one\n");

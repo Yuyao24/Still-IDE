@@ -31,6 +31,8 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
   const [taken, setTaken] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const wanted = useRef('')
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => { search.current?.focus() }, [files])
 
   function show(path: string, id: string) {
     const key = wanted.current = path + '\n' + id
@@ -75,7 +77,7 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
   const index = versions.findIndex(version => version.id === shown?.id)
   return <>
     <div className="full-side island side history-side deleted-side">
-      <label className="deleted-search"><Icon glyph={Search} /><input placeholder="Find a deleted file" aria-label="Find a deleted file" spellCheck={false} value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <label className="deleted-search"><Icon glyph={Search} /><input ref={search} placeholder="Find a deleted file" aria-label="Find a deleted file" spellCheck={false} value={query} onChange={event => setQuery(event.target.value)} /></label>
       <div className="history-list">
         {found.map(file => <div key={file.path}>
           <button type="button" className="history-row" aria-expanded={open === file.path} title={file.path} onClick={() => { if (open === file.path) setOpen(null); else choose(file) }}>
