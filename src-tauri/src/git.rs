@@ -1672,13 +1672,44 @@ pub async fn git_signing_check(webview: tauri::Webview, login: Option<String>) -
 pub(crate) mod signing_tests {
     use super::*;
 
-    /// These tests change HOME and git's global settings for the process: one at a time.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How many tests are using the process's own HOME, or -1 while one test has changed it. Git reads
+    /// the settings there, and on Windows it can't while another test's git is writing them.
+    static HOME_USERS: (std::sync::Mutex<i32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    /// For a test that runs git with the HOME there is: none changes it while this is held. A test may
+    /// hold more than one.
+    pub(crate) struct UsualHome(());
+
+    impl UsualHome {
+        pub(crate) fn hold() -> Self { count_home(|users| *users >= 0, 1); UsualHome(()) }
+    }
+
+    impl Drop for UsualHome {
+        fn drop(&mut self) { count_home(|_| true, -1); }
+    }
+
+    /// While HOME is changed, for one test at a time.
+    struct ChangedHome;
+
+    impl ChangedHome {
+        fn hold() -> Self { count_home(|users| *users == 0, -1); ChangedHome }
+    }
+
+    impl Drop for ChangedHome {
+        fn drop(&mut self) { count_home(|_| true, 1); }
+    }
+
+    fn count_home(ready: impl Fn(&i32) -> bool, change: i32) {
+        let (users, changed) = &HOME_USERS;
+        let mut users = changed.wait_while(users.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), |users| !ready(users)).unwrap_or_else(|poisoned| poisoned.into_inner());
+        *users += change;
+        changed.notify_all();
+    }
 
     /// Runs `body` with a fresh home folder (its path has a space, as in "C:\\Users\\First Last")
     /// and git reading only that home's global settings. Restores everything afterwards.
     pub(crate) fn with_home(name: &str, body: impl FnOnce(&Path)) {
-        let _lock = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _changed = ChangedHome::hold();
         let home = std::env::temp_dir().join(format!("still signing {name} {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".still-test")).unwrap();
@@ -2385,6 +2416,7 @@ mod project_program_tests {
     struct Repo {
         dir: PathBuf,
         ran: PathBuf,
+        _home: super::signing_tests::UsualHome,
     }
 
     impl Drop for Repo {
@@ -2397,7 +2429,7 @@ mod project_program_tests {
         fn new(name: &str) -> Self {
             let base = std::env::temp_dir().join(format!("still-git-programs-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
-            let repo = Repo { dir: base.join("project"), ran: base.join("ran") };
+            let repo = Repo { dir: base.join("project"), ran: base.join("ran"), _home: super::signing_tests::UsualHome::hold() };
             make(&repo.dir);
             repo
         }
