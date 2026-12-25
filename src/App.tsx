@@ -37,7 +37,7 @@ export default function App() {
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const [toast, setToast] = useState('')
-  const [badSettings, setBadSettings] = useState<{ bad: BadSetting[]; reset: string[] } | null>(null)
+  const [badSettings, setBadSettings] = useState<{ bad: BadSetting[]; lost: string } | null>(null)
   const [configNotice, setConfigNotice] = useState<string | null>(null)
   const [question, setQuestion] = useState<{ workspace: Workspace; options?: OpenOptions; check: TrustCheck } | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
@@ -131,14 +131,13 @@ export default function App() {
     return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
-    void loadSettings().then(async ({ settings: loaded, bad, reset }) => {
+    void loadSettings().then(async ({ settings: loaded, bad, lost }) => {
       setSettings(loaded)
       // A value Still can't work with: ask first, and save or open nothing until then.
-      if (bad.length) { setBadSettings({ bad, reset }); return }
+      if (bad.length) { setBadSettings({ bad, lost }); return }
       saveSettings(loaded)
-      const resetNotice = reset.length ? 'Still couldn’t use the stored value of ' + reset.join(', ') + ', so ' + (reset.length === 1 ? 'it’s back to its default.' : 'they’re back to their defaults.') : null
-      if (isTauri()) void invoke<string | null>('settings_notice').catch(() => null).then(notice => setConfigNotice([notice, resetNotice].filter(Boolean).join(' ') || null))
-      else setConfigNotice(resetNotice)
+      if (isTauri()) void invoke<string | null>('settings_notice').catch(() => null).then(notice => setConfigNotice([notice, lost].filter(Boolean).join(' ') || null))
+      else setConfigNotice(lost || null)
       const start = () => { void openFirst(loaded.openLastProject) }
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
       // Nothing opens behind it: what Still was started with comes after.

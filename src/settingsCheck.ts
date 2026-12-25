@@ -7,6 +7,7 @@ const oneOf = (...values: unknown[]) => (value: unknown) => values.includes(valu
 const between = (low: number, high: number) => (value: unknown) => typeof value === 'number' && value >= low && value <= high
 const whole = (low: number, high: number) => (value: unknown) => Number.isInteger(value) && between(low, high)(value)
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+const isObject = (value: unknown) => Boolean(value) && typeof value === 'object'
 const providers = oneOf('anthropic', 'ollama', 'github', 'openai', 'gemini', 'deepseek', 'kimi')
 
 /** Settings with fewer possible values than their type. The rest are checked against their default's type. */
@@ -76,8 +77,16 @@ export function badSettings(stored: unknown, defaults: Settings): BadSetting[] {
   return [{ key: 'tabSize', message: 'Tab size is set to ' + (value.length > 40 ? value.slice(0, 40) + '…' : value) + '. It has to be Auto, 2, 4 or 8.', fix: 'Use Auto' }]
 }
 
-/** The other stored settings whose values can't be used: they go back to their defaults, and Still says so. */
-export function resetSettings(stored: unknown, defaults: Settings): string[] {
-  if (!isRecord(stored)) return []
-  return (Object.keys(defaults) as (keyof Settings)[]).filter(key => key !== 'tabSize' && stored[key] !== undefined && !usable(key, stored[key], defaults))
+/** What else in the stored settings can't be used, in words, or '' when nothing is lost. */
+export function lostSettings(stored: unknown, defaults: Settings): string {
+  if (!isRecord(stored)) return ''
+  const size = (value: unknown) => Object.keys(value as object).length
+  const present = (Object.keys(defaults) as (keyof Settings)[]).filter(key => key !== 'tabSize' && stored[key] !== undefined)
+  const reset = present.filter(key => !usable(key, stored[key], defaults))
+  const cleaned = clean({ ...defaults, ...stored } as Settings, defaults)
+  const trimmed = present.filter(key => !reset.includes(key) && isObject(stored[key]) && size(cleaned[key]) < size(stored[key]))
+  return [
+    reset.length ? 'Still can’t use the stored value of ' + reset.join(', ') + ' and goes back to the default.' : '',
+    trimmed.length ? 'Some entries in ' + trimmed.join(', ') + ' can’t be used and are left out.' : '',
+  ].filter(Boolean).join(' ')
 }

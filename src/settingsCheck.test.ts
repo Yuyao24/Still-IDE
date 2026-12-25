@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { type Settings, applySettings, defaults, merge } from './settings'
-import { badSettings } from './settingsCheck'
+import { badSettings, lostSettings } from './settingsCheck'
 import { importable } from './settingsFile'
 import { presets } from './themes'
 
@@ -39,6 +39,13 @@ describe('settings with impossible values', () => {
     expect(result.customThemes[0].colors.editor).toBe('#abcdef')
     expect(result.customThemes[0].colors.ink).toBe(presets.find(theme => theme.id === 'still-light')!.colors.ink)
     expect(() => applySettings(result, false)).not.toThrow()
+  })
+  it('says what else can’t be used, entries left out of a list included', () => {
+    expect(lostSettings(stored({ tabSize: -4 }), defaults)).toBe('')
+    const text = lostSettings(stored({ autoSave: 'afterDelay', customSnippets: [{ prefix: 'a', body: ['x', 'y'] }, { prefix: 'b', body: 'z' }], customThemes: [{ name: 'no id' }] }), defaults)
+    expect(text).toContain('value of autoSave and')
+    expect(text).toContain('Some entries in customThemes, customSnippets can’t')
+    expect(lostSettings(stored({ keybindings: { save: 5 } }), defaults)).toContain('keybindings')
   })
   it('imports only what can be used, and counts the rest', () => {
     const { change, refused } = importable({ tabSize: -4, theme: 'nord', editorFontSize: '12', wordWrap: false, introSeen: false, unknown: 1, toString: 'x' })

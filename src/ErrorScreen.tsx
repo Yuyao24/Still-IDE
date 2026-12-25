@@ -57,7 +57,7 @@ function WindowError({ error, stack }: { error: unknown; stack: string }) {
   useEffect(() => { void keeping.then(setLost) }, [keeping])
   const leave = (toProject: boolean) => {
     // The settings file may have been edited from here. None of this may keep the window from reloading.
-    const ready = keeping.then(() => Promise.allSettled([crash.stopJob?.(), desktop ? invoke('settings_reload') : null]))
+    const ready = Promise.allSettled([keeping, crash.stopJob?.(), desktop ? invoke('settings_reload') : null])
     void Promise.race([ready, new Promise(resolve => setTimeout(resolve, 4000))]).then(() => reloadInto(toProject ? crash.workspace : null))
   }
   const summary = describe(error, stack) + (version ? '\n' + version : '')
@@ -79,12 +79,12 @@ function WindowError({ error, stack }: { error: unknown; stack: string }) {
 }
 
 /** A stored setting Still can't work with: it changes only when the person says so. */
-export function SettingError({ bad, reset }: { bad: BadSetting[]; reset: string[] }) {
+export function SettingError({ bad, lost }: { bad: BadSetting[]; lost: string }) {
   const version = useVersion()
   const message = bad.map(item => item.message).join(' ')
   const repair = (which: 'bad' | 'all', failed: (error: unknown) => void) => { void repairSettings(which).then(() => location.reload()).catch(failed) }
   return <Screen title="A setting stopped Still from opening">{failed => <>
-    <p>{message} {reset.length ? 'Still can’t use the value of ' + reset.join(', ') + ' either, so ' + (reset.length === 1 ? 'it goes back to its default' : 'they go back to their defaults') + ' too.' : 'Nothing else in your settings changes.'}</p>
+    <p>{message} {lost || 'Nothing else in your settings changes.'}</p>
     <div className="error-actions">
       <button type="button" className="text-btn primary" onClick={() => repair('bad', failed)}>{bad.length === 1 ? bad[0].fix : 'Use the defaults'} and reload</button>
       <CopyDetails text={message + (version ? '\n' + version : '')} onError={failed} />

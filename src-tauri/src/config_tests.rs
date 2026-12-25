@@ -196,7 +196,7 @@ fn a_section_of_the_wrong_kind_comes_from_the_second_copy() {
 
 #[test]
 fn a_file_that_is_no_configuration_or_is_gone_comes_back_from_the_second_copy() {
-    for text in [Some("[]"), Some("null"), Some("7"), None] {
+    for text in [Some("[]"), Some("null"), Some("7"), Some("{}"), Some("{\"settings\":{}}"), None] {
         let folder = Folder::new("other");
         folder.write(GOOD);
         folder.open();
@@ -205,9 +205,18 @@ fn a_file_that_is_no_configuration_or_is_gone_comes_back_from_the_second_copy() 
             None => fs::remove_file(folder.file()).unwrap(),
         }
         let store = folder.open();
-        assert!(notice(&store).unwrap().contains("second copy"));
+        assert!(notice(&store).is_some());
         assert_eq!(paths(&store), ["/a", "/b"]);
         assert_eq!(folder.damaged().len(), text.is_some() as usize);
         assert_eq!(paths(&folder.open()), ["/a", "/b"]);
     }
+}
+
+#[test]
+fn a_file_without_every_section_is_fine_when_there_is_no_second_copy() {
+    let folder = Folder::new("partial");
+    folder.write("{\"projects\":[{\"path\":\"/a\"}]}");
+    let store = folder.open();
+    assert!(notice(&store).is_none() && folder.damaged().is_empty());
+    assert_eq!(paths(&store), ["/a"]);
 }

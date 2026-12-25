@@ -72,8 +72,8 @@ struct Trouble {
 const DAMAGED_KEEP: usize = 5;
 
 /// A configuration read from the file's bytes. `None` when it isn't one at all; otherwise everything
-/// usable in it, and whether something had to be left out. A whole section of the wrong kind comes from
-/// `copy`, the second copy.
+/// usable in it, and whether something had to be left out. A whole section that is gone (Still always
+/// writes them all) or of the wrong kind comes from `copy`, the second copy.
 fn parse(bytes: &[u8], copy: impl FnOnce() -> Option<Config>) -> Option<(Config, bool)> {
     use serde_json::Value;
     // Notepad may add a byte order mark.
@@ -81,12 +81,15 @@ fn parse(bytes: &[u8], copy: impl FnOnce() -> Option<Config>) -> Option<(Config,
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let fields = value.as_object()?;
     let settings = fields.get("settings").unwrap_or(&Value::Null);
-    if settings.is_null() || settings.is_object() {
+    let gone = |name: &str| !fields.contains_key(name);
+    let copy = copy();
+    let cut = copy.is_some() && (gone("projects") || gone("sshHosts") || gone("settings"));
+    if !cut && (settings.is_null() || settings.is_object()) {
         if let Ok(config) = Config::deserialize(&value) {
             return Some((config, false));
         }
     }
-    let missing = |name: &str, right: fn(&Value) -> bool| fields.get(name).is_some_and(|value| !right(value));
+    let missing = |name: &str, right: fn(&Value) -> bool| !fields.get(name).is_some_and(right);
     let (no_root, no_projects, no_hosts, no_settings) = (
         missing("projectsRoot", |value| value.is_string() || value.is_null()),
         missing("projects", Value::is_array),
@@ -109,7 +112,7 @@ fn parse(bytes: &[u8], copy: impl FnOnce() -> Option<Config>) -> Option<(Config,
         settings: if no_settings { Value::Null } else { settings.clone() },
     };
     if no_root || no_projects || no_hosts || no_settings {
-        if let Some(copy) = copy() {
+        if let Some(copy) = copy {
             if no_root { config.projects_root = copy.projects_root; }
             if no_projects { config.projects = copy.projects; }
             if no_hosts { config.ssh_hosts = copy.ssh_hosts; }
