@@ -3,6 +3,7 @@
 // itself. Click a bar to zoom into it; double-click a bar or a row to open that line.
 import { useMemo, useState } from 'react'
 import { Flame, Play } from 'lucide-react'
+import { tabKeys } from './focus'
 import { Icon } from './ui'
 
 /** What tracemalloc found: the lines holding the most memory at the end, and the peak. */
@@ -62,9 +63,9 @@ function hue(text: string) {
 /** The profiler's header: which kind of profile (Time or Memory, as quiet tabs), what it found, and Run again. */
 function ProfileHead({ memory, running, canRun, onRun, children, extra }: { memory: boolean; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; children: React.ReactNode; extra?: React.ReactNode }) {
   return <div className="dbg-bar prof-head">
-    <span className="prof-modes" role="tablist" aria-label="Kind of profile">
-      <button role="tab" aria-selected={!memory} className={!memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(false)} title="Where the time goes (flame graph)">Time</button>
-      <button role="tab" aria-selected={memory} className={memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(true)} title="Which lines hold memory">Memory</button>
+    <span className="prof-modes" role="tablist" aria-label="Kind of profile" onKeyDown={event => { tabKeys(event, true) }}>
+      <button role="tab" tabIndex={memory ? -1 : 0} aria-selected={!memory} className={!memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(false)} title="Where the time goes (flame graph)">Time</button>
+      <button role="tab" tabIndex={memory ? 0 : -1} aria-selected={memory} className={memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(true)} title="Which lines hold memory">Memory</button>
     </span>
     <span className="dbg-status">{children}</span>
     {extra}

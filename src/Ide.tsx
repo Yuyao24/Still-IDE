@@ -71,6 +71,7 @@ import { rebaseEdit } from './agentEdits'
 import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, draftOver, FlushError, hasConflict, isDirty, isEdited, isNotebookPath, keptVersions, markGone, markSaved as markSavedIf, onDisk, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
+import { tabKeys, tabStop } from './focus'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 import { notices, watchSave, writeProblem, type Notify } from './notices'
 import { Bell } from './NoticeList'
@@ -143,8 +144,10 @@ function SessionTab({ session, label, active, onPick, onClose }: { session: Term
   const words = <>{session.ssh && <Icon glyph={Server} size={11} />}<span>{label}</span></>
   if (!onPick) return <span className="session"><span className="session-name">{words}</span><i /></span>
   return <div className={'session' + (active ? ' is-active' : '') + (session.exited ? ' exited' : '')}>
-    <button type="button" role="tab" aria-selected={active} className="session-name" title={label === session.label ? undefined : session.label + ': ' + label} onClick={onPick}>{words}</button>
-    <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" onClick={() => onClose?.()} />
+    <button type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} aria-keyshortcuts="Delete" className="session-name" title={label === session.label ? undefined : session.label + ': ' + label} onClick={onPick}
+      onKeyDown={event => { if (event.key === 'Delete') { event.preventDefault(); onClose?.() } }}>{words}</button>
+    {/* Only tabs belong in a list of tabs: with the keyboard, Delete closes one. */}
+    <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" aria-hidden="true" tabIndex={-1} onClick={() => onClose?.()} />
   </div>
 }
 
@@ -1252,6 +1255,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const texShown = shownTabs.filter(tab => !tab.diff && docKind(tab.path) === 'tex' && (tab.view ?? 'split') !== 'edit').map(tab => tab.path).join('|')
   useEffect(() => { for (const path of texShown ? texShown.split('|') : []) if (!texResults[path] && !texBusy.includes(path)) compileTex(path) }, [texShown, trusted])
 
+  /** The arrow keys are going along the tabs: the file shows, but the keyboard stays there. */
+  const stayInTabs = useRef(false)
+  /** The tab being closed was closed from the row of tabs with the keyboard. */
+  const closedInTabs = useRef(false)
+  const focusOpenTab = () => tabSlider.ref.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+  function moveTab(step: number) {
+    const inRow = Boolean(document.activeElement?.closest('.tab-list'))
+    commitTabs(previous => {
+      const from = previous.findIndex(tab => tab.id === latest.current.selected), to = from + step
+      if (from < 0 || to < 0 || to >= previous.length) return previous
+      const next = previous.slice()
+      ;[next[from], next[to]] = [next[to], next[from]]
+      return next
+    })
+    // Moved in the page, the tab lost the focus.
+    if (inRow) requestAnimationFrame(focusOpenTab)
+  }
+
   function activate(path: string) {
     if (latest.current.selected === path) editor.current?.focus()
     else setSelected(path)
@@ -1312,6 +1333,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   useEffect(() => {
+    if (stayInTabs.current) { stayInTabs.current = false; return }
     if (!selected || palette !== null || dialog || !active) return
     const id = requestAnimationFrame(() => editor.current?.focus())
     return () => cancelAnimationFrame(id)
@@ -1337,13 +1359,25 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const index = current.findIndex(item => item.id === latest.current.selected)
     const next = current.filter(item => !ids.has(item.id))
     commitTabs(next)
-    if (ids.has(latest.current.selected)) setSelected(next[Math.min(Math.max(index, 0), next.length - 1)]?.id ?? '')
+    const inTabs = closedInTabs.current
+    closedInTabs.current = false
+    if (ids.has(latest.current.selected)) {
+      stayInTabs.current = inTabs && next.length > 0
+      setSelected(next[Math.min(Math.max(index, 0), next.length - 1)]?.id ?? '')
+    }
+    // What had the focus may have gone with the tab.
+    requestAnimationFrame(() => {
+      stayInTabs.current = false
+      if (inTabs && next.length) focusOpenTab()
+      else if (document.activeElement === document.body) { if (next.length) editor.current?.focus(); else document.querySelector<HTMLElement>('.empty-keys button')?.focus() }
+    })
   }
 
   /** Closes the tabs `select` picks, asking first if any have unsaved changes. Pending pane text is
    *  collected first and the tabs are picked again afterwards, so the question sees the latest state;
    *  if a pane can't hand over its text, nothing closes. */
-  function closeTabsSafely(select: () => Tab[], title: string) {
+  function closeTabsSafely(select: () => Tab[], title: string, inTabs = false) {
+    closedInTabs.current = inTabs
     const flush = flushPendingFor([...new Set(select().map(tab => tab.path))])
     if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     const chosen = select()
@@ -1356,8 +1390,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       () => closeTabs(tabsRef.current.filter(tab => ids.has(tab.id))))
   }
 
-  function closeTab(tab: Tab) {
-    closeTabsSafely(() => tabsRef.current.filter(item => item.id === tab.id), 'Close ' + fileName(tab.path) + '?')
+  function closeTab(tab: Tab, inTabs = false) {
+    closeTabsSafely(() => tabsRef.current.filter(item => item.id === tab.id), 'Close ' + fileName(tab.path) + '?', inTabs)
   }
   const closeSavedTabs = () => closeTabsSafely(() => tabsRef.current.filter(tab => !dirty(tab)), 'Close saved tabs?')
 
@@ -2234,6 +2268,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     save: () => { void saveNow(active) }, close: () => { if (active) closeTab(active) },
     'next-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index + 1) % tabs.length].id) },
     'prev-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index - 1 + tabs.length) % tabs.length].id) },
+    'move-tab-left': () => moveTab(-1), 'move-tab-right': () => moveTab(1),
     split: () => splitRight(), run: () => { void run() }, debug: () => { void startDebug() }, tests: () => { void runTests(null) },
     format: () => { void formatDocument() }, rename: () => { editor.current?.command('rename') }, definition: () => { void goToDefinition() },
     references: () => { editor.current?.command('references') }, quickfix: () => { void showQuickFixes() },
@@ -2434,6 +2469,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     putSessions(next)
     if (activeSession === id) setActiveSession(next[Math.min(index, next.length - 1)]?.id ?? '')
     if (!next.length) terminal.current = null
+    // The tab that had the focus is gone: on to the next one, or the row of panels.
+    requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return
+      document.querySelector<HTMLElement>(next.length ? '.session-tabs [aria-selected="true"]' : '.drawer-tabs [aria-selected="true"], .drawer-pick')?.focus()
+    })
   }
 
   useEffect(() => { try { localStorage.setItem('still.breakpoints.' + workspace.root, JSON.stringify(breakpoints)) } catch { /* ignore */ } }, [breakpoints])
@@ -2781,6 +2821,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && event.key === 'Enter' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void showQuickFixes(); return }
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === 'KeyR' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); event.stopImmediatePropagation(); void showRefactors(); return }
       if (!/^F(5|9|10|11)$/.test(event.key) || event.ctrlKey || event.metaKey || event.altKey || overlayOpen('.modal-backdrop, .settings-backdrop')) return
+      // Shift+F10 opens the menu of what has the focus.
+      if (event.key === 'F10' && event.shiftKey) return
       event.preventDefault()
       const current = debugRef.current
       if (event.key === 'F5') { if (event.shiftKey) debugCommand('stop'); else if (current) debugCommand('continue'); else void startDebug() }
@@ -3036,6 +3078,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const flush = flushPendingFor([active.path])
     if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     commitTabs(previous => previous.map(tab => tab.id === id ? { ...tab, view } : tab))
+    // The editor is made anew (or gone): the keyboard goes on in what shows now.
+    let frames = 30
+    const follow = () => {
+      if (document.activeElement !== document.body || latest.current.selected !== id) return
+      if (view === 'preview') document.querySelector<HTMLElement>('.pane.is-current :is(.doc-preview, .pdf-scroll, .image-view, .nb-editor .cm-content, .nb-markdown)')?.focus({ preventScroll: true })
+      else editor.current?.focus()
+      if (--frames) requestAnimationFrame(follow)
+    }
+    requestAnimationFrame(follow)
   }
 
   function cycleDocView() {
@@ -3261,7 +3312,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (event.shiftKey && event.key.toLowerCase() === 'v' && (event.target as Element | null)?.closest?.('.xterm')) return
       if (overlayOpen('.settings-backdrop, .sheet')) return
       const key = event.key.toLowerCase()
-      const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y'].includes(key)
+      const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y', 'pageup', 'pagedown'].includes(key)
       // Plain Ctrl/Cmd+F outside the editor would open the web view's own find bar; send it to the editor instead.
       if (key === 'f' && !event.shiftKey && !event.altKey && !(event.target as Element | null)?.closest?.('.cm-editor, input, textarea, .xterm')) {
         event.preventDefault(); editor.current?.find(); return
@@ -3282,6 +3333,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       event.preventDefault()
       if (key === 'p' || key === 'k') { palette !== null ? closePalette() : openPalette(event.shiftKey ? '>' : ''); return }
       if (palette !== null) return
+      if (key === 'pageup' || key === 'pagedown') { event.stopPropagation(); moveTab(key === 'pageup' ? -1 : 1); return }
       if (key === 'tab') { cycleTab(event.shiftKey ? -1 : 1); return }
       if (key === '.') { toggleFocus(); return }
       if (key === '\\' && !event.shiftKey) { splitRight(); return }
@@ -3538,6 +3590,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     ] : []),
     ...(doc ? [{ id: 'doc-preview', label: (docView === 'preview' ? 'Edit ' : 'Preview ') + ({ markdown: 'Markdown', text: 'text', tex: 'LaTeX', svg: 'SVG', notebook: 'notebook' } as const)[doc] + ' file', shortcut: mod + '+Shift+V', icon: Eye, action: cycleDocView }] : []),
     ...(active && !active.diff && docView !== 'preview' ? [{ id: 'code-image', label: 'Create image of selected code', icon: Camera, action: captureCode }] : []),
+    ...(tabs.length > 1 ? [{ id: 'move-tab-left', label: 'Move the tab left', shortcut: mod + '+Shift+PageUp', icon: ChevronLeft, action: () => moveTab(-1) }, { id: 'move-tab-right', label: 'Move the tab right', shortcut: mod + '+Shift+PageDown', icon: ChevronRight, action: () => moveTab(1) }] : []),
     { id: 'close-saved', label: 'Close saved tabs', icon: X, action: closeSavedTabs },
     { id: 'settings', label: 'Open settings', shortcut: mod + '+,', icon: Settings2, action: () => onSettings() },
     { id: 'appearance', label: 'Customize theme…', icon: Settings2, action: () => onSettings('appearance') },
@@ -4017,8 +4070,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <div className={'slot slot-side' + (sideShown ? ' is-open' : '')} aria-hidden={!sideShown || undefined}>
       {sideMounted && <aside className="island side tall" style={{ width: maximized === 'side' ? undefined : workspaceWidth }} aria-label={sideItems.find(item => item.key === shownSide)?.label + ' island'} inert={!sideShown || undefined}>
         <nav className="side-views">
-          <div className="side-tabs" role="tablist" aria-label="Sidebar views">{sideItems.map(item => <button key={item.key} type="button" role="tab" aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
-            onClick={() => showSide(item.key)} data-tip={item.label + ' · ' + mod + '+' + item.keys} aria-label={item.label}>
+          <div className="side-tabs" role="tablist" aria-label="Sidebar views" onKeyDown={event => { tabKeys(event) }}>{sideItems.map((item, index) => <button key={item.key} type="button" role="tab" tabIndex={tabStop(shownSide === item.key, index, sideItems.some(other => other.key === shownSide))} aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
+            onClick={() => showSide(item.key)} data-tip={item.label + ' · ' + mod + '+' + item.keys} aria-label={item.label + (item.key === 'git' && status.changes.length > 0 ? ', ' + Math.min(status.changes.length, 99) + ' changed' : '')}>
             <Icon glyph={item.glyph} size={14} />{item.key === 'git' && status.changes.length > 0 && <span className="nav-count">{Math.min(status.changes.length, 99)}</span>}
           </button>)}</div>
           <IconButton glyph={X} label={'Hide the sidebar (' + mod + '+B)'} onClick={() => setSidebar(null)} className="side-close" />
@@ -4047,31 +4100,31 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
       <main className="island main">
         <div className="tab-strip" onDoubleClick={event => { if (event.target === event.currentTarget || (event.target as Element).classList.contains('tab-scroll')) toggleMaximize('editor') }}>
-          <div className="tab-scroll" role="tablist" aria-label="Open files" ref={tabSlider.ref}
+          <div className="tab-scroll" ref={tabSlider.ref}
             onWheel={event => { if (!event.deltaX && !event.shiftKey) event.currentTarget.scrollLeft += event.deltaY }}>
+            <div className="tab-list" role="tablist" aria-label="Open files" onKeyDown={event => { if (tabKeys(event)) stayInTabs.current = true }}>
             {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
               onContextMenu={event => { event.preventDefault(); openTabMenu(event, tab) }}>
-              <button role="tab" type="button" id={'file-tab-' + index} aria-controls="editor-panel" aria-selected={tab.id === selected} className="tab-select"
+              <button role="tab" type="button" id={'file-tab-' + index} aria-controls="editor-panel" aria-selected={tab.id === selected} tabIndex={tabStop(tab.id === selected, index, Boolean(active))} aria-keyshortcuts="Delete" className="tab-select"
+                aria-label={dirty(tab) ? [fileName(tab.path) + tabNote(tab), hints.get(tab.path)].filter(Boolean).join(' ') + ', unsaved' : undefined}
                 title={tab.path} onClick={() => { if (!suppressTabClick.current) activate(tab.id) }}
                 onKeyDown={event => {
                   if (event.key === 'F2' && !tab.diff && !tab.gone) { event.preventDefault(); renameEntry({ path: tab.path, name: fileName(tab.path), directory: false }); return }
-                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-                  event.preventDefault()
-                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowLeft' ? tabs.length - 1 : 1)) % tabs.length
-                  activate(tabs[next].id)
+                  if (event.key === 'Delete') { event.preventDefault(); closeTab(tab, true) }
                 }}>
                 {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
                 <span>{fileName(tab.path)}{tabNote(tab)}</span>{hints.has(tab.path) && <small className="tab-hint">{hints.get(tab.path)}</small>}
               </button>
               {dirty(tab)
-                // Unsaved: a small square that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
-                ? <button type="button" className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
+                // Unsaved: a small square that turns into the close X on hover (styles.css). Same safe close.
+                ? <button type="button" aria-hidden="true" tabIndex={-1} className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
                     <i className="unsaved-mark tab-dot" /><Icon glyph={X} size={12} className="tab-x" />
                   </button>
-                : <IconButton glyph={X} className="tab-close" label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
+                : <IconButton glyph={X} className="tab-close" aria-hidden="true" tabIndex={-1} label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
             </div>)}
+            </div>
             {tabSlider.bar}
             <IconButton glyph={Plus} className="tab-add" label="Find and open a file" onClick={() => openPalette('')} />
           </div>
@@ -4153,15 +4206,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {drawerTabs.map(({ key, label }) => <span key={key} className="drawer-tab">{label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}</span>)}
             {sessionTabs.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} />)}
           </div>
-          {drawerShown.length ? <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref}>
-            {drawerShown.map(({ key, label }) => <button key={key} type="button" role="tab" aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
+          {drawerShown.length ? <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref} onKeyDown={event => { tabKeys(event) }}>
+            {drawerShown.map(({ key, label }) => <button key={key} type="button" role="tab" tabIndex={drawer === key ? 0 : -1} aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
               className={'drawer-tab' + (drawer === key ? ' is-active' : '')} onClick={() => showDrawer(key, true)}>
               {label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}
             </button>)}
             {drawerSlider.bar}
           </div> : <button type="button" className="more-btn drawer-pick" aria-haspopup="menu" title="Show another panel" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs))}>{drawerTabs[drawerIndex]?.label}<Icon glyph={ChevronDown} size={12} /></button>}
           {drawerShown.length > 0 && drawerShown.length < drawerTabs.length && <button type="button" className="more-btn" aria-haspopup="menu" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs.filter(item => !drawerShown.includes(item))))}>More<Icon glyph={ChevronDown} size={12} /></button>}
-          {sessionTabs.length > 0 && (drawerRow.fit.sessions ? <div className="session-tabs" role="tablist" aria-label="Terminal sessions">
+          {sessionTabs.length > 0 && (drawerRow.fit.sessions ? <div className="session-tabs" role="tablist" aria-label="Terminal sessions" onKeyDown={event => { tabKeys(event) }}>
             {sessions.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} active={session.id === activeSession}
               onPick={() => { setActiveSession(session.id); requestAnimationFrame(() => terminal.current?.focus()) }} onClose={() => { void endSession(session.id) }} />)}
           </div> : <div className="session-tabs"><button type="button" className="more-btn" aria-haspopup="menu" title="Show another terminal" onClick={event => sessionMenu(event.currentTarget)}>
@@ -4236,7 +4289,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       {!trusted && <RestrictedStatus onTrust={() => { void trustFolder() }} />}
       {remote ? <button className="status-item" onClick={() => showSide('remote')} title="Connected over SSH">{host ? (host.user ? host.user + '@' : '') + (host.address || host.host) : workspace.hostName}</button>
         : status.branch ? <button className="status-item" onClick={() => showSide('git')} title="Show source control">{status.branch}{status.changes.length > 0 && <span className="status-amber"> · {status.changes.length} changed</span>}</button> : null}
-      <button className="status-item" onClick={() => showDrawer('problems')} aria-label={problemCount + ' errors and ' + warningCount + ' warnings'}>
+      <button className="status-item" onClick={() => showDrawer('problems')}>
         {problemCount} {problemCount === 1 ? 'error' : 'errors'} · {warningCount} {warningCount === 1 ? 'warning' : 'warnings'}
       </button>
       {maximized && <button className="status-item status-strong" onClick={() => setMaximized(null)}>Fullscreen · Esc or {mod}+Shift+M to restore</button>}
@@ -4267,8 +4320,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       onSaveLayout={() => { try { localStorage.setItem('still.layout.custom', JSON.stringify(islands)) } catch { /* ignore */ } notify.done('Saved this layout. Pick it under Layouts as Saved.') }} />}
     {fullView === 'history' && historyFor && <FullView title={'History · ' + fileName(historyFor.path)} project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side history-side">
-        <nav className="side-views" role="tablist" aria-label="History">
-          {(['local', 'commits'] as const).map(kind => <button key={kind} role="tab" aria-selected={historyFor.tab === kind} className={historyFor.tab === kind ? 'is-active' : ''} onClick={() => { setHistoryFor({ ...historyFor, tab: kind }); setHistoryPick(null) }}><span style={{ display: 'inline' }}>{kind === 'local' ? 'Saved versions' : 'Commits'}</span></button>)}
+        <nav className="side-views" role="tablist" aria-label="History" onKeyDown={event => { tabKeys(event) }}>
+          {(['local', 'commits'] as const).map(kind => <button key={kind} role="tab" tabIndex={historyFor.tab === kind ? 0 : -1} aria-selected={historyFor.tab === kind} className={historyFor.tab === kind ? 'is-active' : ''} onClick={() => { setHistoryFor({ ...historyFor, tab: kind }); setHistoryPick(null) }}><span style={{ display: 'inline' }}>{kind === 'local' ? 'Saved versions' : 'Commits'}</span></button>)}
         </nav>
         <div className="history-list">
           {historyFor.tab === 'local' && (historyItems.local.length ? historyItems.local.map(item => <button key={item.id} className={'history-row' + (historyPick?.key === 'local:' + item.id ? ' is-active' : '')}
@@ -4283,8 +4336,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {historyPick ? <>
-          <header className="full-main-head"><b>{historyPick.label}</b><span className="muted">left: that version · right: now</span>
-            <button className="text-btn primary" onClick={() => restoreVersion(historyFor.path, historyPick.before)}>Restore this version</button></header>
+          <div className="full-main-head"><b>{historyPick.label}</b><span className="muted">left: that version · right: now</span>
+            <button className="text-btn primary" onClick={() => restoreVersion(historyFor.path, historyPick.before)}>Restore this version</button></div>
           <div className="full-editor"><Editor key={historyPick.key} path={historyFor.path} text={tabs.find(tab => tab.path === historyFor.path && !tab.diff)?.contents ?? ''}
             diff={{ before: historyPick.before, after: tabs.find(tab => tab.path === historyFor.path && !tab.diff)?.contents ?? '' }} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">Choose a version to compare it with the file as it is now.</p>}
@@ -4310,7 +4363,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {filePreview ? <>
-          <header className="full-main-head"><b>{filePreview.path}</b><button className="text-btn primary" onClick={() => { setFullView(null); void openFile(filePreview.path) }}>Open in editor</button></header>
+          <div className="full-main-head"><b>{filePreview.path}</b><button className="text-btn primary" onClick={() => { setFullView(null); void openFile(filePreview.path) }}>Open in editor</button></div>
           <div className="full-editor"><Editor key={filePreview.path} path={filePreview.path} text={filePreview.text} readOnly options={{ ...editorOptions, changes: false, errors: false }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">Choose a file to preview it here. Open it in the editor when you want to change it.</p>}
       </div>
@@ -4342,8 +4395,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {gitPreview ? <>
-          <header className="full-main-head"><b>{gitPreview.path}</b><span className="muted">{gitPreview.staged ? 'Staged changes' : 'Working tree'}</span>
-            <button className="text-btn" onClick={() => { setFullView(null); void openFile(gitPreview.path) }}>Open file</button></header>
+          <div className="full-main-head"><b>{gitPreview.path}</b><span className="muted">{gitPreview.staged ? 'Staged changes' : 'Working tree'}</span>
+            <button className="text-btn" onClick={() => { setFullView(null); void openFile(gitPreview.path) }}>Open file</button></div>
           <div className="full-editor"><Editor key={gitPreview.path + gitPreview.staged} path={gitPreview.path} text={gitPreview.diff.after} diff={gitPreview.diff} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">{status.changes.length ? 'Choose a change to see what is different.' : 'Nothing has changed since the last commit.'}</p>}
       </div>
@@ -4426,10 +4479,10 @@ function FullView({ title, project, onClose, children }: { title: string; projec
     return () => removeEventListener('keydown', key)
   }, [onClose])
   return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title} tabIndex={-1}>
-    <header className="graph-head">
+    <div className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>{title}</span>
       <button className="quiet-link" onClick={onClose}>Esc to return</button>
-    </header>
+    </div>
     <div className="full-body">{children}</div>
   </div>
 }
