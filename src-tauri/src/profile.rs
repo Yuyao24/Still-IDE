@@ -134,6 +134,7 @@ pub fn profile_start(
         SAMPLER
     };
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let file = resolve(&cwd, &path)?;
     if !path.ends_with(".py") || !file.is_file() {
         return Err("Profiling works with Python files.".into());

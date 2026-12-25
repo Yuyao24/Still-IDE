@@ -3,7 +3,8 @@
 //!
 //! Everything lives in `config.json` inside the app config directory, so the uninstaller knows
 //! exactly what to remove. Beside it: `config.bak.json`, the same text written once more, and
-//! `config.damaged-*.json`, files Still couldn't read, kept as they were.
+//! `config.damaged-*.json`, files Still couldn't read, kept as they were. The trusted
+//! folders have a file of their own there too, see trust.rs.
 
 use crate::workspace::{err, Result};
 use serde::{Deserialize, Serialize};

@@ -14,28 +14,35 @@ use std::{
 };
 use tauri::{AppHandle, State};
 
-fn executable(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn executable(dir: &Path, name: &str) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(windows) { vec![format!("{name}.exe"), format!("{name}.cmd"), format!("{name}.bat")] } else { vec![name.to_owned()] };
     candidates.into_iter().map(|file| dir.join(file)).find(|path| path.is_file())
 }
 
-/// Finds a command: the project's virtual environment and node_modules first, then PATH.
+/// Finds a command: the project's virtual environment and node_modules first, then PATH. In a
+/// restricted folder, only what's outside it.
 pub fn find(cwd: &Path, name: &str) -> Option<PathBuf> {
     let bin = if cfg!(windows) { "Scripts" } else { "bin" };
-    for dir in [cwd.join(".venv").join(bin), cwd.join("venv").join(bin), cwd.join("node_modules").join(".bin")] {
-        if let Some(found) = executable(&dir, name) {
+    let trusted = crate::trust::is_trusted(cwd);
+    if trusted {
+        for dir in [cwd.join(".venv").join(bin), cwd.join("venv").join(bin), cwd.join("node_modules").join(".bin")] {
+            if let Some(found) = executable(&dir, name) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(env) = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from).filter(|env| trusted || env.is_absolute() && !crate::trust::within(env, cwd)) {
+        if let Some(found) = executable(&env.join(bin), name) {
             return Some(found);
         }
     }
-    if let Some(env) = std::env::var_os("VIRTUAL_ENV") {
-        if let Some(found) = executable(&PathBuf::from(env).join(bin), name) {
-            return Some(found);
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        if let Some(found) = std::env::split_paths(&path).find_map(|dir| executable(&dir, name)) { return Some(found) }
-    }
-    extra_dirs().iter().find_map(|dir| executable(dir, name))
+    installed(cwd, name)
+}
+
+/// Finds a command that's installed on the computer, whatever the project has of that name in its
+/// virtual environment or node_modules.
+pub fn installed(cwd: &Path, name: &str) -> Option<PathBuf> {
+    crate::trust::search_path(cwd).iter().chain(&extra_dirs()).find_map(|dir| executable(dir, name))
 }
 
 /// Folders that hold tools but may be missing from Still's own PATH. On Windows, PATH as it is
@@ -87,7 +94,9 @@ fn pipe(cwd: &Path, program: &Path, args: &[&str], input: &str) -> Option<String
 /// Python tools may only be importable as modules (pip install --user without Scripts on PATH).
 fn python_module(cwd: &Path, module: &str) -> Option<PathBuf> {
     let (interpreter, _, _) = python(cwd)?;
-    let ok = command(&interpreter, cwd).args(["-c", &format!("import {module}")]).output().ok()?.status.success();
+    let mut cmd = command(&interpreter, &crate::trust::tool_dir(cwd));
+    crate::trust::confine(&mut cmd, cwd);
+    let ok = cmd.args(["-c", &format!("import {module}")]).output().ok()?.status.success();
     ok.then_some(interpreter)
 }
 
@@ -170,6 +179,10 @@ fn clang_args(cwd: &Path, path: &str, options: &FormatOptions) -> Vec<String> {
 pub async fn format_code(root_path: String, path: String, source: String, options: Option<FormatOptions>) -> Result<Formatted> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        // Formatters run the project's own programs and follow its settings, which can be programs too.
+        if !crate::trust::is_trusted(&cwd) {
+            return Ok(Formatted { text: None, tool: None, hint: Some(format!("{} Trust it to format its files.", crate::trust::RESTRICTED)) });
+        }
         let options = options.unwrap_or_default();
         let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
         let done = |text: Option<String>, tool: &str| Ok(Formatted { text, tool: Some(tool.into()), hint: None });
@@ -295,7 +308,8 @@ pub fn install_tool(app: AppHandle, jobs: State<Jobs>, root_path: Option<String>
     let cwd = match root_path.filter(|path| !path.is_empty()) { Some(path) => root(&path)?, None => std::env::current_dir().map_err(err)? };
     jobs.start(app, id, false, move |job| {
         let (interpreter, _, virtual_env) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
-        let mut cmd = command(&interpreter, &cwd);
+        let mut cmd = command(&interpreter, &crate::trust::tool_dir(&cwd));
+        crate::trust::confine(&mut cmd, &cwd);
         cmd.args(["-m", "pip", "install", "--upgrade"]);
         if !virtual_env { cmd.arg("--user"); }
         cmd.arg(&package);

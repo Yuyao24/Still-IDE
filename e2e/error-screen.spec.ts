@@ -23,6 +23,7 @@ async function start(page: Page, settings: object, more: Partial<Stand> = {}) {
       home_state: () => ({ projectsRoot: '/', suggestedRoot: '/', projects: [] }),
       launch_target: () => stand.opened.length ? null : { path: '/test', directory: true },
       open_project: ({ path }) => { stand.opened.push(path as string); return { name: 'Test', root: path } },
+      trust_check: () => ({ state: 'trusted', parent: null, found: [] }),
       app_paths: () => ({ version: '9.9.9', platform: 'windows', directories: [], config: '', home: '' }),
       list_directory: () => [{ path: stand.file, name: stand.file, directory: false }], list_files: () => [{ path: stand.file, name: stand.file, directory: false }],
       read_file: () => text(), read_file_checked: () => ({ contents: text(), sensitive: false }),

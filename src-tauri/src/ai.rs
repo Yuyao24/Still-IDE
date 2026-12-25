@@ -106,6 +106,7 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
         if !root.is_dir() {
             return Err("The project folder is missing.".to_string());
         }
+        crate::trust::require(root)?;
         let mut cmd = if cfg!(windows) {
             let mut cmd = command("powershell", root);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command_line]);
@@ -139,6 +140,7 @@ mod command_tests {
 
     fn run(line: &str) -> (CommandResult, Duration) {
         let started = Instant::now();
+        crate::trust::trust_for_test(&std::env::temp_dir());
         let root = std::env::temp_dir().to_string_lossy().into_owned();
         let result = tauri::async_runtime::block_on(ai_run_command(root, line.to_owned(), Some(5))).unwrap();
         (result, started.elapsed())

@@ -116,6 +116,7 @@ fn report_dir() -> PathBuf {
 #[allow(clippy::too_many_arguments)]
 pub fn tests_run(app: AppHandle, jobs: State<Jobs>, root_path: String, id: String, target: Option<String>, language: String, dotenv: Option<bool>, coverage: Option<bool>) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let vars = crate::process::project_env(&cwd, dotenv.unwrap_or(true));
     let want_coverage = coverage.unwrap_or(false);
     let target = target.filter(|value| !value.trim().is_empty());
