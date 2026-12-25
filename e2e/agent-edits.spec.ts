@@ -6,7 +6,7 @@ import { test, expect, type Page } from '@playwright/test'
 
 type Call = { name: 'edit_file' | 'write_file'; args: Record<string, string> }
 const edit = (path: string, old_text: string, new_text: string): Call => ({ name: 'edit_file', args: { path, old_text, new_text } })
-const sse = (delta: object) => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n' })
+const sse = (event: object) => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'data: ' + JSON.stringify(event) + '\n\ndata: {"type":"response.completed"}\n\n' })
 
 const A = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const files = { 'a.py': A, 'b.py': A, '.env': 'KEY=fake\nPORT=1\n' }
@@ -22,7 +22,7 @@ async function start(page: Page, calls: Call[], settings: object = {}) {
   await page.route('https://api.openai.com/**', async route => {
     const call = calls[requests.length]
     requests.push(route.request().postData() ?? '')
-    await route.fulfill(sse(call ? { tool_calls: [{ index: 0, id: 'c' + requests.length, function: { name: call.name, arguments: JSON.stringify(call.args) } }] } : { content: 'Done.' }))
+    await route.fulfill(sse(call ? { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c' + requests.length, name: call.name, arguments: JSON.stringify(call.args) } } : { type: 'response.output_text.delta', delta: 'Done.' }))
   })
   await page.goto('/')
   await page.getByText('Orbit Lab').first().click()
@@ -245,8 +245,8 @@ test('typing on the same lines of a protected file refuses the edit without tell
   await apply(page)
   await expectText(page, 'KEY=fake\nPORT=1234\n')
   expect(await disk(page, '.env')).toBe('KEY=fake\nPORT=1\n')
-  const messages = JSON.parse(requests[1]).messages as { role: string; content: string }[]
-  expect(messages.at(-1)!.content).toBe('DECLINED: The change was not applied.')
+  const messages = JSON.parse(requests[1]).input as { output?: string }[]
+  expect(messages.at(-1)!.output).toBe('DECLINED: The change was not applied.')
 })
 
 test('a file changed by discarding a tab’s unsaved text is not overwritten', async ({ page }) => {

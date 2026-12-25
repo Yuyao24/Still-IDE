@@ -51,6 +51,10 @@ const anthropicStream = text => sse([
   ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
   ['message_stop', { type: 'message_stop' }],
 ].map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`))
+const responsesStream = (items, end = { type: 'response.completed' }) => sse([
+  ...items.flatMap(item => [...(item.type === 'message' ? [...item.content[0].text].map(ch => ({ type: 'response.output_text.delta', delta: ch })) : []), { type: 'response.output_item.done', item }]), end,
+].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`))
+const said = text => ({ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] })
 const compatStream = text => sse([...[...text].map(ch => `data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`), 'data: [DONE]\n\n'])
 
 let script = null // (url, init) => Response | Promise<Response>
@@ -95,7 +99,7 @@ script = () => json({ id: 'm', type: 'message', role: 'assistant', model: 'x', c
 
 const hosts = { openai: 'api.openai.com', gemini: 'generativelanguage.googleapis.com', deepseek: 'api.deepseek.com', kimi: 'api.moonshot.ai', github: 'models.github.ai' }
 for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
-  script = () => compatStream('hi from ' + provider)
+  script = () => provider === 'openai' ? responsesStream([said('hi from openai')]) : compatStream('hi from ' + provider)
   const e = events()
   await ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: e, signal: new AbortController().signal, tools: false, redactor: redactor() })
   const sent = log.toProvider.at(-1)
@@ -127,7 +131,60 @@ for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
   check('deepseek: the thinking behind a tool call goes back with it', JSON.stringify(thoughts()) === '["look first"]', JSON.stringify(thoughts()))
   await ask(history)
   check('deepseek: every earlier reply carries its thinking in the next question', JSON.stringify(thoughts()) === '["look first",""]', JSON.stringify(thoughts()))
-  check('deepseek: a saved model name that no longer exists becomes the current one', ai.currentModel('deepseek', 'deepseek-chat') === 'deepseek-flash' && ai.currentModel('deepseek', 'deepseek-v4-pro') === 'deepseek-v4-pro' && ai.currentModel('openai', 'gpt-4.1') === 'gpt-4.1')
+  check('deepseek: a saved model name that no longer exists becomes the current one', ai.currentModel('deepseek', 'deepseek-chat') === 'deepseek-flash' && ai.currentModel('deepseek', 'deepseek-v4-pro') === 'deepseek-v4-pro')
+}
+
+// Kimi's models want their thinking back too, and Gemini its signature with a tool call.
+{
+  const call = { index: 0, id: 'c1', function: { name: 'list_files', arguments: '{}' } }
+  const second = async (provider, first) => {
+    const replies = [first, [{ content: 'done' }]]
+    script = () => sse([...replies.shift().map(delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`), 'data: [DONE]\n\n'])
+    await ai.askCompatible({ provider, model: ai.compatible[provider].models[0], settings, mode: 'agent', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: true, redactor: redactor() })
+    return JSON.parse(log.toProvider.at(-1).body).messages.find(message => message.role === 'assistant')
+  }
+  const kimi = await second('kimi', [{ reasoning_content: 'look first' }, { tool_calls: [call] }])
+  check('kimi: the thinking behind a tool call goes back with it', kimi.reasoning_content === 'look first', JSON.stringify(kimi))
+  const signature = { google: { thought_signature: 'signed' } }
+  const gemini = await second('gemini', [{ tool_calls: [{ ...call, extra_content: signature }] }])
+  check('gemini: the signature of a tool call goes back with it', JSON.stringify(gemini.tool_calls[0].extra_content) === JSON.stringify(signature), JSON.stringify(gemini))
+}
+
+// OpenAI's current models can use tools only through the Responses API.
+{
+  const thinking = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'sealed' }
+  const call = { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'list_files', arguments: '{}', status: 'completed' }
+  const ask = (history, model = 'gpt-6.2-sol', e = events()) => ai.askCompatible({ provider: 'openai', model, settings, mode: 'agent', history, prompt: 'hi', host, events: e, signal: new AbortController().signal, tools: true, redactor: redactor() })
+  const sent = () => { const { url, body } = log.toProvider.at(-1); return { url, ...JSON.parse(body) } }
+  const kinds = () => sent().input.map(item => item.type ?? item.role).join(' ')
+  const replies = [[thinking, call], [said('done')]]
+  script = () => responsesStream(replies.shift())
+  const history = await ask([])
+  check('openai: a tool call runs, and goes back with its thinking and its result', kinds() === 'user reasoning function_call function_call_output' && sent().input[1].encrypted_content === 'sealed' && sent().input[3].call_id === 'c1', kinds())
+  check('openai: it uses the Responses API, keeps nothing at OpenAI, and sends the instructions and tools', sent().url === 'https://api.openai.com/v1/responses' && sent().store === false && sent().instructions.length > 0 && sent().tools.every(tool => tool.name && tool.strict === false))
+  script = () => responsesStream([said('again')])
+  await ask(history)
+  check('openai: the next question carries the whole conversation', kinds() === 'user reasoning function_call function_call_output message user', kinds())
+  await ask(history, 'gpt-6-luna')
+  check('openai: another model gets the conversation without the first one\'s thinking', kinds() === 'user function_call function_call_output assistant user', kinds())
+  const cut = events()
+  script = () => responsesStream([said('half'), { ...call, status: 'incomplete' }], { type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } })
+  const before = log.toProvider.length
+  await ask([], 'gpt-6.2-sol', cut)
+  check('openai: a reply that got too long says so, and its unfinished tool call isn\'t run', Boolean(cut.out.note) && log.toProvider.length === before + 1, cut.out.note)
+  script = () => sse([`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'half' })}\n\n`])
+  const lost = events()
+  await ask([], 'gpt-6.2-sol', lost)
+  check('openai: a reply that was cut off says so', Boolean(lost.out.note), lost.out.note)
+  script = () => sse([`data: ${JSON.stringify({ type: 'response.failed', response: { error: { message: 'model overloaded' } } })}\n\n`])
+  const error = await ask([]).then(() => null, e => e)
+  check('openai: a failed reply shows OpenAI\'s reason', error?.message === 'OpenAI reported a problem: model overloaded', error?.message)
+}
+{
+  const at = (model, day) => ai.currentModel('openai', model, new Date(day))
+  check('openai: gpt-4.1 is replaced only from the day it ends', at('gpt-4.1', '2027-01-13') === 'gpt-4.1' && at('gpt-4.1', '2027-01-14') === 'gpt-6-luna' && at('o4-mini', '2026-12-25') === 'gpt-6.1-terra')
+  check('kimi: names that ended become the current model', ai.currentModel('kimi', 'kimi-k2-turbo-preview') === 'kimi-k3.1-pro' && ai.currentModel('kimi', 'kimi-k3') === 'kimi-k3')
+  check('no list offers a model that has ended', Object.entries(ai.compatible).every(([provider, { models, fast }]) => [...models, fast].every(model => ai.currentModel(provider, model, new Date('2028-01-01')) === model)))
 }
 
 // ---- Error messages ---------------------------------------------------------------

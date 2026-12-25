@@ -17,15 +17,21 @@ export type KeyedProvider = Exclude<Provider, 'ollama'>
 export type CompatibleProvider = 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
 export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string; noTools?: RegExp }> = {
   github: { label: 'GitHub Models', base: 'https://models.github.ai/inference', keyName: 'GitHub token', placeholder: 'github_pat_…', where: 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.', models: ['openai/gpt-4.1', 'openai/gpt-4.1-mini'], fast: 'openai/gpt-4.1-mini', noTools: /deepseek|llama|codestral|phi-|mistral-small/i },
-  openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'], fast: 'gpt-4.1-mini' },
-  gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'], fast: 'gemini-2.5-flash-lite' },
+  openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.3-astra'], fast: 'gpt-6-luna' },
+  gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'], fast: 'gemini-3.5-flash-lite' },
   deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-flash', 'deepseek-v4-pro'], fast: 'deepseek-flash' },
-  kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.moonshot.ai → API keys.', models: ['kimi-k2-turbo-preview', 'kimi-k2-0905-preview', 'moonshot-v1-32k'], fast: 'kimi-k2-turbo-preview' },
+  kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.kimi.ai → API keys.', models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3'], fast: 'kimi-k3.1-pro-highspeed' },
 }
 export const isCompatible = (provider: Provider): provider is CompatibleProvider => provider in compatible
-/** The saved model, unless its provider has retired the name: DeepSeek ended these two in July 2026. */
-export const currentModel = (provider: Provider, saved: string | undefined) =>
-  provider === 'deepseek' && (saved === 'deepseek-chat' || saved === 'deepseek-reasoner') ? 'deepseek-flash' : saved ?? ''
+/** Models Still has offered that their providers ended, what to use instead, and from when if that is still to come. */
+const retired: Partial<Record<Provider, { was: RegExp; now: string; from?: string }[]>> = {
+  openai: [{ was: /^o4-mini$/, now: 'gpt-6.1-terra' }, { was: /^gpt-4(\.1|o)(-mini)?$/, now: 'gpt-6-luna', from: '2027-01-14' }],
+  deepseek: [{ was: /^deepseek-(chat|reasoner)$/, now: 'deepseek-flash' }],
+  kimi: [{ was: /^(kimi-k2-(turbo|0905)-preview|moonshot-v1-32k)$/, now: 'kimi-k3.1-pro' }],
+}
+/** The saved model, or the one that replaced it. */
+export const currentModel = (provider: Provider, saved: string | undefined, today = new Date()) =>
+  retired[provider]?.find(({ was, from }) => was.test(saved ?? '') && (!from || today >= new Date(from)))?.now ?? saved ?? ''
 export type Mode = 'ask' | 'agent'
 export const claudeModels = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
@@ -571,17 +577,20 @@ export function redactClaude(redactor: Redactor, messages: ClaudeHistory, mode: 
   return { messages: out, carried }
 }
 
-/** OpenAI-compatible history, the same way (tool results are found by tool_call_id). */
+/** OpenAI-compatible history, the same way (tool results are found by tool_call_id). Thinking that only the
+ *  provider can read may repeat what a file held, so it is kept only for the tool loop in progress. */
 export function redactCompat(redactor: Redactor, messages: ChatMessage[], mode: 'request' | 'store') {
   const carried: string[] = []
   if (!redactor.active) return { messages, carried }
-  const out = messages.map(message => {
+  const loopStart = mode === 'request' ? messages.map(message => message.role).lastIndexOf('user') : messages.length
+  const out = messages.map((message, index) => {
     const key = message.role === 'tool' ? message.tool_call_id : undefined
     if (key && redactor.has(key)) {
       if (mode === 'request' && redactor.pending(key)) { carried.push(key); return message }
       return { ...message, content: redactor.placeholder(key) }
     }
-    return redactor.scrub(message)
+    if (index > loopStart) return redactor.scrub(message)
+    return redactor.scrub({ ...message, output: undefined, tool_calls: message.tool_calls?.map(call => ({ ...call, extra_content: undefined })) })
   })
   return { messages: out, carried }
 }
@@ -965,7 +974,39 @@ async function compatError(provider: CompatibleProvider, response: Response) {
   return answered(name, response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
-export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; reasoning_content?: string; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  reasoning_content?: string
+  /** `extra_content` holds Gemini's thought signature. */
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string }; extra_content?: unknown }[]
+  tool_call_id?: string
+  /** OpenAI: everything the model put out, its encrypted thinking too, and the model that can read it. */
+  output?: { model: string; items: unknown[] }
+}
+
+/** A request for OpenAI's Responses API: its current models can't use tools through chat completions. */
+function responsesRequest(model: string, messages: ChatMessage[], specs: typeof toolSpecs) {
+  const input = messages.flatMap((message): unknown[] => {
+    if (message.role === 'system') return []
+    if (message.role === 'tool') return [{ type: 'function_call_output', call_id: message.tool_call_id, output: message.content ?? '' }]
+    if (message.output?.model === model) return message.output.items
+    return [...(message.content ? [{ role: message.role, content: message.content }] : []),
+      ...(message.tool_calls ?? []).map(call => ({ type: 'function_call', call_id: call.id, name: call.function.name, arguments: call.function.arguments }))]
+  })
+  return {
+    model, input, instructions: messages.find(message => message.role === 'system')?.content ?? undefined, stream: true, store: false,
+    ...(specs.length ? { tools: specs.map(spec => ({ type: 'function', name: spec.name, description: spec.description, parameters: spec.schema, strict: false })) } : {}),
+  }
+}
+
+interface ResponsesEvent {
+  type?: string
+  delta?: string
+  message?: string
+  item?: { type?: string; status?: string; call_id?: string; name?: string; arguments?: string }
+  response?: { error?: { message?: string } | null; incomplete_details?: { reason?: string } | null }
+}
 
 async function githubError(response: Response) {
   if (response.status === 401) {
@@ -990,38 +1031,58 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
   const messages: ChatMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
   const label = compatible[provider].label
+  const openai = provider === 'openai'
   for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactCompat(redactor, messages, 'request')
-    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
+    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + (openai ? '/responses' : '/chat/completions'), {
       method: 'POST', headers: compatHeaders(provider), signal: options.signal,
-      body: JSON.stringify({ model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
+      body: JSON.stringify(openai ? responsesRequest(model, outgoing.messages, specs) : { model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
     }).catch(error => { throw unreachable(label, error) })
     if (!response.ok || !response.body) throw await compatError(provider, response)
     redactor.markDelivered(outgoing.carried)
     let content = '', reasoning = '', finished = false, tooLong = false
-    const calls: { id: string; name: string; arguments: string }[] = []
+    const calls: { id: string; name: string; arguments: string; extra?: unknown }[] = []
+    const items: unknown[] = []
+    const failed = (message: string | undefined) => new Error(label + ' reported a problem: ' + (safeDetail(message) || 'it gave no details. Try again in a moment.'))
+    const say = (text: string) => { events.text((!content && round > 0 ? '\n\n' : '') + text); content += text }
     for await (const line of streamedLines(response.body, options.signal)) {
       if (!line.startsWith('data:')) continue
       const data = line.slice(5).trim()
       if (data === '[DONE]') { finished = true; break }
-      let chunk: { choices?: { finish_reason?: string | null; delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
+      if (openai) {
+        let event: ResponsesEvent
+        try { event = JSON.parse(data) as ResponsesEvent } catch { continue }
+        const { type, item } = event
+        if (type === 'error' || type === 'response.failed') throw failed(event.message ?? event.response?.error?.message)
+        if ((type === 'response.output_text.delta' || type === 'response.refusal.delta') && event.delta) say(event.delta)
+        if (type === 'response.output_item.done' && item) {
+          items.push(item)
+          if (item.type === 'function_call' && item.status !== 'incomplete') calls.push({ id: item.call_id ?? '', name: item.name ?? '', arguments: item.arguments ?? '' })
+        }
+        if (type === 'response.completed') { finished = true; break }
+        if (type === 'response.incomplete') { finished = true; tooLong = event.response?.incomplete_details?.reason === 'max_output_tokens'; items.length = 0; break }
+        continue
+      }
+      let chunk: { choices?: { finish_reason?: string | null; delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string }; extra_content?: unknown }[] } }[]; error?: { message?: string } }
       try { chunk = JSON.parse(data) } catch { continue }
-      if (chunk.error) throw new Error(label + ' reported a problem: ' + (safeDetail(chunk.error.message) || 'it gave no details. Try again in a moment.'))
+      if (chunk.error) throw failed(chunk.error.message)
       const choice = chunk.choices?.[0]
       if (choice?.finish_reason) { finished = true; tooLong = choice.finish_reason === 'length' }
       const delta = choice?.delta
       if (!delta) continue
       if (delta.reasoning_content) { events.thinking(delta.reasoning_content); reasoning += delta.reasoning_content }
-      if (delta.content) { events.text((!content && round > 0 ? '\n\n' : '') + delta.content); content += delta.content }
+      if (delta.content) say(delta.content)
       for (const call of delta.tool_calls ?? []) {
         const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
         if (call.id) slot.id = call.id
         if (call.function?.name) slot.name += call.function.name
         if (call.function?.arguments) slot.arguments += call.function.arguments
+        if (call.extra_content) slot.extra = call.extra_content
       }
     }
-    // DeepSeek refuses the next request when a reply comes back without the thinking that went with it.
-    const thought = provider === 'deepseek' ? { reasoning_content: reasoning } : {}
+    // DeepSeek refuses the next request when a reply comes back without the thinking that went with it. Kimi
+    // asks for the same. Gemini does so for the signature with a tool call, OpenAI for its encrypted thinking.
+    const thought = provider === 'deepseek' || (provider === 'kimi' && reasoning) ? { reasoning_content: reasoning } : {}
     if (!finished) {
       // Whatever it was about to do is not done.
       events.note(cutOffNote(label))
@@ -1029,7 +1090,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
       return redactCompat(redactor, messages, 'store').messages
     }
     const made = calls.filter(Boolean)
-    messages.push({ role: 'assistant', content: content || null, ...thought, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
+    messages.push({ role: 'assistant', content: content || null, ...thought, ...(items.length ? { output: { model, items } } : {}), tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments }, ...(call.extra ? { extra_content: call.extra } : {}) })) : undefined })
     if (!made.length) {
       if (tooLong) events.note(LENGTH_NOTE)
       return redactCompat(redactor, messages, 'store').messages
@@ -1074,6 +1135,14 @@ function tidySuggestion(raw: string, prefix: string, suffix: string) {
   return text.replace(/\s+$/, '')
 }
 
+/** How long a suggestion may get, and as little thinking as the model allows. Thinking counts towards the limit. */
+function suggestionLimits(provider: CompatibleProvider, model: string) {
+  if (provider === 'openai') return { max_completion_tokens: 4000, ...(/^gpt-6.*-(luna|terra)/.test(model) ? { reasoning_effort: 'none' } : /^(gpt-[5-9]|o\d)/.test(model) ? { reasoning_effort: 'low' } : {}) }
+  if (provider === 'gemini') return { max_tokens: 4000, reasoning_effort: /^gemini-2\.5-flash/.test(model) ? 'none' : 'low' }
+  if (provider === 'kimi') return { max_completion_tokens: 4000, ...(/^kimi-k3/.test(model) ? { reasoning_effort: 'low' } : {}) }
+  return { max_tokens: 400 }
+}
+
 /** Asks the chosen provider what to insert at the cursor. Returns '' when there's nothing to suggest. */
 export async function suggestCode(options: { settings: CompleteSettings; hasKey: boolean; path: string; language: string; prefix: string; suffix: string; signal: AbortSignal }): Promise<string> {
   const { settings, prefix, suffix } = options
@@ -1102,9 +1171,10 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
+    const model = (provider === 'github' ? settings.githubModel : '') || currentModel(provider, settings.model) || compatible[provider].fast
     const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
       method: 'POST', headers: compatHeaders(provider), signal: options.signal,
-      body: JSON.stringify({ model: (provider === 'github' ? settings.githubModel : '') || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
+      body: JSON.stringify({ model, ...suggestionLimits(provider, model), messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
     if (!response.ok) throw await compatError(provider, response)
     const body = await response.json() as { choices?: { message?: { content?: string } }[] }
