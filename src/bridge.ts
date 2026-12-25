@@ -444,6 +444,11 @@ export function fileSystem(workspace: Workspace): FileSystem {
   }
 }
 
+/** What checking out a pull request did. `switched` false: the branch and the pull request have both moved
+ *  on, so nothing was changed yet. `own`: the branch's commits that aren't in the pull request; `kept`:
+ *  the branch they were moved to; `problem`: what a hook complained about after the switch. */
+export interface PrCheckout { branch: string; switched: boolean; own: number; kept: string | null; problem: string | null }
+
 export const api = {
   list: async (rootPath: string, path = '') => desktop
     ? invoke<Entry[]>('list_directory', { rootPath, path }) : demoTree(path),
@@ -469,7 +474,8 @@ export const api = {
   stash: (rootPath: string, action: 'push' | 'pop' | 'apply' | 'drop' | 'list', index?: number, message?: string) => invoke<{ index: number; message: string; when: string }[]>('git_stash', { rootPath, action, index: index ?? null, message: message ?? null }),
   applyPatch: (rootPath: string, patch: string, cached: boolean, reverse = false) => invoke<void>('git_apply_patch', { rootPath, patch, cached, reverse }),
   remoteUrl: (rootPath: string) => invoke<string>('git_remote_url', { rootPath }),
-  checkoutPr: (rootPath: string, number: number) => invoke<string>('git_checkout_pr', { rootPath, number }),
+  /** `keep`: which side to take, once Still has asked (`switched` was false). */
+  checkoutPr: (rootPath: string, number: number, keep?: 'mine' | 'latest') => invoke<PrCheckout>('git_checkout_pr', { rootPath, number, keep: keep ?? null }),
   stageAll: async (rootPath: string, unstage: boolean) => {
     if (desktop) return invoke<void>('git_stage_all', { rootPath, unstage })
     if (unstage) staged.clear()

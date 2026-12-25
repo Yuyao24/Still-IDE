@@ -270,9 +270,13 @@ fn start(
             cmd.args(args);
             cmd
         }
-        None => local_shell(shell),
+        None => {
+            let mut cmd = local_shell(shell);
+            for (key, value) in crate::git_account::terminal_env(&cwd) { cmd.env(key, value); }
+            cmd
+        }
     };
-    cmd.cwd(cwd);
+    cmd.cwd(crate::process::plain_path(&cwd).as_os_str());
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "Still");

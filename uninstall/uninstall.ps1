@@ -4,8 +4,9 @@
 
 .DESCRIPTION
   Removes the Still application and everything Still wrote to this computer:
-  the installed program, Start menu and desktop shortcuts, uninstall registry
-  entries, settings, saved servers, themes, WebView2 storage, caches and logs.
+  the installed program, Start menu and desktop shortcuts, the still command,
+  the File Explorer entries, uninstall registry entries, settings, saved
+  passwords and API keys (in Windows Credential Manager), saved servers, themes, WebView2 storage, caches and logs.
   It never deletes project folders. Code that earlier versions kept inside
   Still's data folder is moved to "Still Rescued Projects" in your user folder.
 
@@ -20,6 +21,10 @@ param(
   [switch]$Gui,
   [int]$WaitPid = 0,
   [string]$AppPath = "",
+  # From Still itself: the folder holding this script and its log, and that Still removes the
+  # saved passwords and keys.
+  [string]$WorkDir = "",
+  [switch]$SecretsHandled,
   [string]$Source = ""
 )
 
@@ -84,7 +89,10 @@ $shortcutDirs = @(
 foreach ($dir in $shortcutDirs) {
   if ($dir) { Add-Target (Join-Path $dir "$Product.lnk"); Add-Target (Join-Path $dir "$Product\$Product.lnk") }
 }
-Get-ChildItem -LiteralPath $env:TEMP -Filter "still-uninstall-*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { if ($_.FullName -ne $PSCommandPath) { Add-Target $_.FullName } }
+# Scripts and logs of earlier uninstalls. This run's own go at the end.
+Get-ChildItem -LiteralPath $env:TEMP -Filter "still-uninstall*" -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_.FullName -ne $PSCommandPath -and -not ($WorkDir -and $_.Name -eq (Split-Path -Leaf $WorkDir))) { Add-Target $_.FullName }
+}
 $registryLeftovers = @("HKCU:\Software\$Product\$Product", "HKCU:\Software\$Identifier") | Where-Object { Test-Path $_ }
 # The still command and the File Explorer entries (Open with Still, Open with).
 Add-Target "$env:LOCALAPPDATA\Microsoft\WindowsApps\still.cmd"
@@ -95,6 +103,16 @@ $explorerKeys = @(
   "HKCU:\Software\Classes\Still.Source",
   "HKCU:\Software\Classes\Applications\still-ide.exe"
 ) | Where-Object { Test-Path -LiteralPath $_ }
+
+# Saved passwords and keys, by name only: Credential Manager calls them <name>.dev.still.editor.
+function Get-StillCredential {
+  foreach ($line in (& "$env:SystemRoot\System32\cmdkey.exe" /list)) {
+    if ($line -match ('target=(.+\.' + [regex]::Escape($Identifier) + ')\s*$')) { $Matches[1] }
+  }
+}
+$credentials = @()
+if (-not $SecretsHandled) { $credentials = @(Get-StillCredential) }
+$credentialText = "Saved API keys, database passwords and run variables in Windows Credential Manager"
 
 # ---- Kept folders -----------------------------------------------------------
 $keep = @()
@@ -128,10 +146,12 @@ Write-Output ""
 foreach ($u in $uninstallers) { Write-Output "PACKAGE windows $($u.Name) ($($u.Command))" }
 foreach ($item in $remove) { Write-Output "REMOVE $item" }
 foreach ($item in $registryLeftovers) { Write-Output "REMOVE $item" }
+if ($explorerKeys) { Write-Output "REMOVE Open with Still, and Still in Open with, in File Explorer" }
+if ($credentials.Count) { Write-Output "REMOVE $credentialText" }
 foreach ($item in $sourceBuild) { Write-Output "REMOVE $item" }
 if (Test-Path -LiteralPath $rescueFrom) { Write-Output "RESCUE $rescueFrom -> $rescueTo\orbit-lab" }
 foreach ($item in ($keep | Select-Object -Unique)) { Write-Output "KEEP $item" }
-if (-not $uninstallers -and -not $remove.Count -and -not $registryLeftovers -and -not $sourceBuild) { Write-Output "NOTHING Still is not installed for this user." }
+if (-not $uninstallers -and -not $remove.Count -and -not $registryLeftovers -and -not $explorerKeys -and -not $credentials.Count -and -not $sourceBuild) { Write-Output "NOTHING Still is not installed for this user." }
 if ($DryRun) { exit 0 }
 
 if (-not $Yes) {
@@ -151,6 +171,10 @@ if (Test-Path -LiteralPath $rescueFrom) {
 }
 
 $failed = @()
+if ($credentials.Count) {
+  foreach ($name in $credentials) { & "$env:SystemRoot\System32\cmdkey.exe" "/delete:$name" | Out-Null }
+  if (@(Get-StillCredential).Count) { $failed += "saved passwords and keys"; Write-Output "Could not remove $credentialText" } else { Write-Output "Removed $credentialText" }
+}
 foreach ($u in $uninstallers) {
   try {
     if ($u.Command -match '(?i)msiexec.*(\{[0-9A-F-]+\})') {
@@ -195,11 +219,20 @@ if ((Test-Path $vendor) -and -not (Get-ChildItem $vendor -ErrorAction SilentlyCo
 }
 
 $message = if ($failed.Count) { "Still was removed, except: $($failed -join ', ')" } else { "Still was removed. Your projects were not touched." }
+if ($failed.Count -and $WorkDir) { $message += ". The list is in $WorkDir\uninstall.log" }
 Write-Output ""
 Write-Output $message
+# This run's own script and log, before the message box, which waits to be closed. The log stays only
+# if something failed. (It's still open here as this script's output, which Windows allows.)
+if ($WorkDir -and (Split-Path -Leaf $WorkDir) -like "still-uninstall-*") {
+  Remove-Item -LiteralPath (Join-Path $WorkDir "uninstall.ps1") -Force -ErrorAction SilentlyContinue
+  if (-not $failed.Count) {
+    Remove-Item -LiteralPath (Join-Path $WorkDir "uninstall.log") -Force -ErrorAction SilentlyContinue
+    if (-not (Get-ChildItem -LiteralPath $WorkDir -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $WorkDir -Force -ErrorAction SilentlyContinue }
+  }
+}
 if ($Gui) {
   Add-Type -AssemblyName System.Windows.Forms
   [System.Windows.Forms.MessageBox]::Show($message, "Still") | Out-Null
 }
-if ($PSCommandPath -like "$env:TEMP\still-uninstall-*") { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }
 exit 0

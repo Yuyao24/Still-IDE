@@ -4,13 +4,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { undoDepth } from '@codemirror/commands'
 import { EditorState, Transaction } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import DOMPurify from 'dompurify'
 import { ChevronDown, ChevronUp, CirclePlay, Code2, Eraser, Play, Plus, RotateCcw, Square, Trash2, Type } from 'lucide-react'
 import { cellExtensions } from './Editor'
 import { renderMarkdown } from './Preview'
-import { desktop } from './bridge'
+import { count, desktop } from './bridge'
 import type { Theirs } from './conflicts'
 import { Icon, IconButton } from './ui'
 
@@ -80,26 +81,64 @@ function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: stri
   return <div className="nb-editor" ref={host} />
 }
 
-function OutputView({ output }: { output: Output }) {
-  if (output.output_type === 'stream') return <pre className={'nb-out nb-stream' + (output.name === 'stderr' ? ' is-err' : '')}>{joined(output.text)}</pre>
-  if (output.output_type === 'error') return <pre className="nb-out nb-error"><b>{output.ename}</b>{output.evalue ? ': ' + output.evalue : ''}{output.traceback.length ? '\n' + output.traceback.map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n') : ''}</pre>
+/** Outputs over `longOutput` lines show their first and last lines; the notebook file keeps all of them. */
+const longOutput = 100, firstLines = 10, lastLines = 5
+
+/** Where the lines after `count` line breaks begin, from the start or (exclusive end) from the end. */
+function cut(text: string, count: number, fromEnd = false) {
+  let at = fromEnd ? text.length : -1
+  for (let found = 0; found < count; found++) at = fromEnd ? text.lastIndexOf('\n', at - 1) : text.indexOf('\n', at + 1)
+  return at
+}
+
+/** Text a cell printed. `lead`: an error's name, shown in bold before the text. */
+function TextOutput({ text: whole, className, lead, onOpen }: { text: string; className: string; lead?: string; onOpen?: (text: string) => void }) {
+  const [all, setAll] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  const text = whole.endsWith('\n') ? whole.slice(0, -1) : whole
+  const lines = useMemo(() => { let found = 1; for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) found++; return found }, [text])
+  const bold = lead && <b>{lead}</b>
+  if (lines <= longOutput) return <pre className={className}>{bold}{whole}</pre>
+  // The button that was pressed goes away: focus moves to the one that takes its place.
+  const show = (next: boolean) => { setAll(next); requestAnimationFrame(() => box.current?.querySelector('button')?.focus()) }
+  const actions = <><button className="more-link" onClick={() => show(!all)}>{all ? 'Show less' : 'Show all'}</button>
+    {onOpen && <button className="more-link" onClick={() => onOpen((lead ?? '') + whole)}>Open in a tab</button>}</>
+  return <div className="nb-long" ref={box}>
+    {all ? <><div className="nb-cut"><span>{count(lines)} lines</span>{actions}</div>
+        <pre className={className} tabIndex={0} role="region" aria-label="The whole output">{bold}{whole}</pre></>
+      : <><pre className={className + ' is-part'}>{bold}{text.slice(0, cut(text, firstLines))}</pre>
+        <div className="nb-cut"><span>{count(lines - firstLines - lastLines)} lines hidden</span>{actions}</div>
+        <pre className={className + ' is-part'}>{text.slice(cut(text, lastLines, true) + 1)}</pre></>}
+  </div>
+}
+
+function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string) => void }) {
+  if (output.output_type === 'stream') return <TextOutput className={'nb-out nb-stream' + (output.name === 'stderr' ? ' is-err' : '')} text={joined(output.text)} onOpen={onOpen} />
+  if (output.output_type === 'error') return <TextOutput className="nb-out nb-error" lead={output.ename} text={(output.evalue ? ': ' + output.evalue : '') + (output.traceback.length ? '\n' + output.traceback.map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n') : '')} onOpen={onOpen} />
   const data = output.data
   if (data['image/png']) return <img className="nb-out nb-image" alt="Output" src={'data:image/png;base64,' + joined(data['image/png']).replace(/\s/g, '')} />
   if (data['image/svg+xml']) return <div className="nb-out nb-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(joined(data['image/svg+xml']), { USE_PROFILES: { svg: true } }) }} />
   if (data['text/html']) return <div className="nb-out nb-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(joined(data['text/html'])) }} />
   if (data['text/markdown']) return <div className="nb-out nb-html doc-markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(joined(data['text/markdown'])) }} />
-  return <pre className="nb-out nb-result">{joined(data['text/plain'])}</pre>
+  return <TextOutput className="nb-out nb-result" text={joined(data['text/plain'])} onOpen={onOpen} />
 }
 
 const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk', agent: 'Assistant\u2019s version', pane: 'Version from another view', restored: 'Version brought back from last time' }
+
+/** A deleted cell, with where it was (after which cell, or at which place) and how many edits each other cell could
+ *  undo at the time: edits made since are undone before the cell comes back. */
+interface Deleted { cell: Cell; after: string | null; index: number; depths: Map<string, number> }
+/** Kept outside the view, so a deleted cell can still be brought back after looking at another tab. */
+const deletedCells = new Map<string, Deleted[]>()
 
 /** `onChange(text, base)`: `base` is the text this view last had from the tab, so an edit made against
  *  older text can't overwrite newer text (see conflicts.ts). `theirs`: other versions waiting for a
  *  choice, shown in a banner; `onResolve` keeps one (null keeps the text on screen). `registerFlush`
  *  lets the editor collect edits still waiting for the debounce before it saves, closes or replaces. */
-export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, tabId, theirs, onResolve, registerFlush }: {
+export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, tabId, theirs, onResolve, registerFlush, onOpenOutput }: {
   text: string; path: string; rootPath: string; canRun: boolean; /** Asked before Python starts. */ allow?: () => Promise<boolean>; why?: string; onChange: (text: string, base: string) => void
   tabId?: string; theirs?: Theirs[]; onResolve?: (keep: string | null) => void; registerFlush?: (tabId: string, flush: () => void) => () => void
+  /** Shows a long output in a tab of its own. */ onOpenOutput?: (text: string) => void
 }) {
   const parsed = useMemo(() => parse(text), [text])
   const [book, setBook] = useState<Book | null>(() => { const first = parse(text); return typeof first === 'string' ? null : first })
@@ -258,6 +297,58 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     setCurrent(index + by)
   }
 
+  const root = useRef<HTMLDivElement>(null)
+  const deletedKey = rootPath + '\n' + (tabId ?? path)
+  /** The cell editor an element is in, and its cell. */
+  const editorOf = (element: Element) => {
+    const dom = element.closest<HTMLElement>('.cm-editor'), cell = element.closest<HTMLElement>('.nb-cell')?.dataset.cell
+    const editor = dom && EditorView.findFromDOM(dom)
+    return editor && cell ? { cell, editor } : null
+  }
+  function remove(index: number) {
+    const cells = bookRef.current?.cells ?? []
+    if (cells.length < 2) return
+    const cell = cells[index]
+    const depths = new Map([...root.current?.querySelectorAll('.cm-editor') ?? []].flatMap(element => {
+      const found = editorOf(element)
+      return found ? [[found.cell, undoDepth(found.editor.state)] as const] : []
+    }))
+    deletedCells.set(deletedKey, [...deletedCells.get(deletedKey) ?? [], { cell, after: cells[index - 1]?.id ?? null, index, depths }].slice(-50))
+    // Waiting to run: it never will. One that is running finishes first.
+    if (queueRef.current.indexOf(cell.id) > 0) setQueueNow(queueRef.current.filter(item => item !== cell.id))
+    update(value => ({ ...value, cells: value.cells.filter(item => item.id !== cell.id) }))
+    setCurrent(Math.min(index, cells.length - 2))
+    // The button that was pressed is gone; undo is heard from the notebook.
+    root.current?.focus({ preventScroll: true })
+  }
+  /** Brings back the cell deleted last. False when there is none. */
+  function restore() {
+    const list = [...deletedCells.get(deletedKey) ?? []]
+    const cells = bookRef.current?.cells ?? []
+    let last = list.pop()
+    // Already back another way (an earlier version of the file, the other pane).
+    while (last && cells.some(cell => cell.id === last!.cell.id)) last = list.pop()
+    deletedCells.set(deletedKey, list)
+    if (!last) return false
+    const { cell, after, index } = last
+    const before = cells.findIndex(item => item.id === after)
+    const at = after === null ? 0 : before >= 0 ? before + 1 : Math.min(index, cells.length)
+    update(value => ({ ...value, cells: [...value.cells.slice(0, at), cell, ...value.cells.slice(at)] }))
+    setCurrent(at)
+    requestAnimationFrame(() => root.current?.querySelectorAll('.nb-cell')[at]?.scrollIntoView({ block: 'nearest' }))
+    return true
+  }
+  /** Ctrl+Z brings a deleted cell back, unless the cell being edited has newer edits of its own to undo. */
+  function undoDelete(event: React.KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'z') return
+    const target = event.target as Element
+    const editing = editorOf(target)
+    if (!editing && target.closest('input, textarea, [contenteditable="true"]')) return
+    const last = deletedCells.get(deletedKey)?.at(-1)
+    if (!last || (editing && undoDepth(editing.editor.state) > (last.depths.get(editing.cell) ?? 0))) return
+    if (restore()) { event.preventDefault(); event.stopPropagation() }
+  }
+
   const versions = theirs ?? []
   const banner = versions.length > 0 && <div className="nb-conflict" role="alert">
     <p>This notebook changed somewhere else while you had unsaved changes. Both are kept: choose which to keep. The others are copied to local history first.</p>
@@ -270,7 +361,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   if (!book) return <div className="nb">{banner}<p className="doc-message">{typeof parsed === 'string' ? parsed : ''} Use the Edit view to see the raw file.</p></div>
   const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
 
-  return <div className="nb">
+  return <div className="nb" ref={root} tabIndex={-1} onKeyDownCapture={undoDelete}>
     <div className="nb-bar">
       <button className="text-btn primary" disabled={!canRun || kernel === 'starting'} onClick={() => { void run(book.cells.map(cell => cell.id)) }}><Icon glyph={CirclePlay} size={13} />Run all</button>
       <IconButton glyph={Square} label="Interrupt" disabled={kernel !== 'busy'} onClick={() => { void interrupt() }} />
@@ -283,7 +374,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
       {book.cells.map((cell, index) => {
         const queued = queue.includes(cell.id)
         const running = queue[0] === cell.id && kernel === 'busy'
-        return <section key={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)}>
+        return <section key={cell.id} data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)}>
           <div className="nb-gutter">
             {cell.cell_type === 'code' && <>
               <button className="nb-run" title="Run this cell (Shift+Enter)" disabled={!canRun} onClick={() => { void run([cell.id]) }}><Icon glyph={running ? Square : Play} size={11} /></button>
@@ -300,13 +391,13 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
                   { key: 'Alt-Enter', run: () => { if (cell.cell_type === 'markdown') setEditing(null); else void run([cell.id]); insert(index + 1, 'code'); return true } },
                   { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { setEditing(null); return true } return false } },
                 ]} />}
-            {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} />)}</div>}
+            {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} onOpen={onOpenOutput} />)}</div>}
           </div>
           <div className="nb-tools">
             <IconButton glyph={cell.cell_type === 'code' ? Type : Code2} label={cell.cell_type === 'code' ? 'Make this a Markdown cell' : 'Make this a code cell'} onClick={() => setCell(cell.id, value => ({ ...value, cell_type: value.cell_type === 'code' ? 'markdown' : 'code', outputs: [] }))} />
             <IconButton glyph={ChevronUp} label="Move up" disabled={index === 0} onClick={() => move(index, -1)} />
             <IconButton glyph={ChevronDown} label="Move down" disabled={index === book.cells.length - 1} onClick={() => move(index, 1)} />
-            <IconButton glyph={Trash2} label="Delete cell" onClick={() => update(value => ({ ...value, cells: value.cells.length > 1 ? value.cells.filter(item => item.id !== cell.id) : value.cells }))} />
+            <IconButton glyph={Trash2} label="Delete cell" onClick={() => remove(index)} />
           </div>
           <div className="nb-add">
             <button onClick={() => insert(index + 1, 'code')}><Icon glyph={Plus} size={11} />Code</button>

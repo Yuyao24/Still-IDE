@@ -89,7 +89,7 @@ type DocView = 'edit' | 'split' | 'preview'
  *  `everSensitive`: Rust judged this tab's file as possibly holding secrets at some point. It never
  *  goes back to false for the tab's lifetime (rename and move included), so the assistant never gets its
  *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
-type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean }
+type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean; /** A notebook output, only to read: `diff` holds the text, so nothing treats it as a file. */ output?: boolean }
 type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
@@ -1786,12 +1786,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const entry: Entry = { path: tab.path, name: fileName(tab.path), directory: false }
     const { history: past, changes, ...shared } = sharedActions(tab.path, false)
     const items = tabMenu({
-      ...shared, ...(!tab.diff && { history: past }), ...(!tab.diff && !tab.gone && { changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
+      ...(!tab.output && shared), ...(!tab.diff && { history: past }), ...(!tab.diff && !tab.gone && { changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
       close: () => closeTab(tab),
       closeOthers: () => closeTabsSafely(() => tabsRef.current.filter(item => item.id !== tab.id), 'Close other tabs?'),
       closeSaved: closeSavedTabs,
       openSide: () => splitRight(tab), openBelow: () => splitRight(tab, 'bottom'),
-      show: () => showInSidebar(tab.path),
+      ...(!tab.output && { show: () => showInSidebar(tab.path) }),
     }, tab.id === selected)
     setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
   }
@@ -2141,14 +2141,52 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   // ---- Git: stashes, and staging or reverting one change from the gutter ----
   async function runStash(action: 'push' | 'pop' | 'apply' | 'drop', index?: number, message?: string) {
-    try {
-      await ownChange(async () => {
+    if ((action === 'pop' || action === 'apply') && !tabsSaved('bringing back a stash')) return
+    await ownChange(async () => {
+      try {
         await api.stash(workspace.root, action, index, message)
         notify.done(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
-        await refreshGit()
-        await refreshOpenTabs(false, undefined, true)
-      })
-    } catch (error) { notify.fail(error) }
+      } catch (error) { notify.fail(error) }
+      // After a failure too: a stash that conflicts has changed files.
+      await refreshGit()
+      void refreshFiles()
+      await refreshOpenTabs(false, undefined, true)
+    })
+  }
+  /** Before Git replaces files in the project: false, after saying so, if an open file has unsaved changes. */
+  function tabsSaved(before: string) {
+    const flush = flushPendingFor(null)
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return false }
+    if (!tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) return true
+    notify('Save or close modified files before ' + before + '.')
+    return false
+  }
+  /** Switches to a pull request's branch. If that has commits of its own and the pull request has new
+   *  ones too, asks which to show (`keep`); neither is lost. */
+  async function checkoutPr(number: number, keep?: 'mine' | 'latest') {
+    if (activeJob.current || gitBusy) { notify('Wait for the current operation to finish.'); return }
+    if (!tabsSaved('switching branches')) return
+    setGitBusy(true)
+    try {
+      await ownChange(async () => {
+        const done = await api.checkoutPr(workspace.root, number, keep)
+        const extra = done.own === 1 ? '1 commit that isn\u2019t' : done.own + ' commits that aren\u2019t'
+        if (!done.switched) {
+          setDialog({
+            title: 'Update ' + done.branch + '?',
+            description: 'Pull request #' + number + ' has changed, and your branch ' + done.branch + ' has ' + extra + ' in it: made here, or replaced by the author. Updating keeps ' + (done.own === 1 ? 'it' : 'them') + ' in a separate branch, so nothing is lost.',
+            label: 'Update', action: () => { void checkoutPr(number, 'latest') },
+            secondary: { label: 'Switch without updating', action: () => { void checkoutPr(number, 'mine') } },
+          })
+          return
+        }
+        notify.done('Switched to ' + done.branch + ' (pull request #' + number + ').'
+          + (done.kept ? ' The ' + extra + ' in it ' + (done.own === 1 ? 'is' : 'are') + ' now in the branch ' + done.kept + '.' : done.own ? ' It has ' + extra + ' in the pull request.' : '')
+          + (done.problem ? ' A Git hook reported a problem: ' + done.problem : ''))
+      }).catch(notify.fail)
+      // After a failure too: Git may have switched before it failed.
+      await ownChange(async () => { await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true) })
+    } finally { setGitBusy(false) }
   }
   // Files changed on disk under the open tabs (another program, a script, Git).
   const looking = useRef(false)
@@ -2576,11 +2614,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // ---- Profiler: run a Python file under the sampler, then show the flame graph ----
   const [profile, setProfile] = useState<{ data: ProfileData | MemoryData; path: string } | null>(null)
   const [profiling, setProfiling] = useState(false)
+  const [profileMemory, setProfileMemory] = useState(false)
   useEffect(() => {
     if (!desktop) return
     let stop: UnlistenFn | null = null, cancelled = false
     void listen<{ id: string; path: string; data: string }>('profile-result', ({ payload }) => {
-      try { setProfile({ data: JSON.parse(payload.data) as ProfileData | MemoryData, path: payload.path }) } catch (error) { notify.fail(error) }
+      try { const data = JSON.parse(payload.data) as ProfileData | MemoryData; setProfile({ data, path: payload.path }); setProfileMemory(data.kind === 'memory') } catch (error) { notify.fail(error) }
       setProfiling(false)
       setDrawer('profile'); setDrawerOpen(true)
     }).then(unlisten => { if (cancelled) unlisten(); else stop = unlisten })
@@ -2592,7 +2631,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!active || profileWhy || activeJob.current) { if (profileWhy) notify(profileWhy); return }
     if (!await allowed('profile ' + fileName(active.path), 'Trust and profile')) return
     if (!await savedFirst(active)) return
-    setProfiling(true)
+    setProfiling(true); setProfileMemory(memory)
     setDrawer('profile'); setDrawerOpen(true)
     const started = await launchWithEnv(active.path, { kind: 'profile', target: 'local', memory }, 'run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, memory }, { path: active.path })
     if (!started) setProfiling(false)
@@ -2718,7 +2757,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const failed = testReport?.results.filter(result => result.status === 'failed' || result.status === 'error') ?? []
     if (!failed.length) return
     // pytest takes several ids; Maven/Gradle take one pattern, so run the first file's failures.
-    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ') : failed[0].group + '#' + failed[0].name
+    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ')
+      : testReport?.tool === 'unittest' && failed[0].file ? [failed[0].file, ...failed[0].group.split('.').filter(part => /^Test|Test$|Tests$/.test(part) && !/^test_/.test(part)), ...(failed[0].name.startsWith('test') ? [failed[0].name] : [])].join('::')
+      : failed[0].group + '#' + failed[0].name
     void runTests(ids)
   }
   function jumpToTest(result: TestResult) {
@@ -2816,6 +2857,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       }
       return errorText(error)
     }
+  }
+
+  /** Shows a notebook cell's whole output as plain text. Nothing is written to disk. */
+  function openOutput(path: string, text: string) {
+    const id = 'output:' + crypto.randomUUID()
+    const name = fileName(path).replace(/\.ipynb$/i, '') + ' output.txt'
+    commitTabs(previous => [...previous, { id, path: name, contents: '', saved: '', output: true, diff: { before: text, after: text } }])
+    activate(id)
   }
 
   /** Asks Rust for a launch ticket for a file. Null means don't start: the reason has been shown,
@@ -2949,7 +2998,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     let url = ''
     if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify.fail(error); return }
     const checkout = (branch: string, create = false) => {
-      if (tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) { notify('Save or close modified files before switching branches.'); return }
+      if (!tabsSaved('switching branches')) return
       setGitBusy(true)
       void ownChange(() => api.checkout(workspace.root, branch, create).then(async () => {
         await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
@@ -3513,7 +3562,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       { id: 'inline-variable', label: 'Inline variable', icon: Wand2, action: () => { editor.current?.refactor('inline-variable') } },
       ...(mode === 'Python' ? [{ id: 'extract-method', label: 'Extract function…', icon: Wand2, action: () => { editor.current?.refactor('extract-method') } }] : []),
     ] : []),
-    ...(!profileWhy ? [{ id: 'profile', label: 'Profile this file (flame graph)', icon: Flame, action: () => { void startProfile() } }, { id: 'profile-memory', label: 'Profile memory of this file', icon: Flame, action: () => { void startProfile(true) } }] : []),
+    ...(!profileWhy ? [{ id: 'profile', label: 'Profile this file (flame graph)', icon: Flame, action: () => { void startProfile() } }, { id: 'profile-memory', label: 'Profile memory of this file', icon: Flame, action: () => { setProfile(previous => previous?.data.kind === 'memory' ? null : previous); setProfileMemory(true); setDrawer('profile'); setDrawerOpen(true) } }] : []),
     ...(!testsWhy ? [
       { id: 'tests-all', label: 'Run all tests', icon: FlaskConical, action: () => runTestsFrom('all') },
       { id: 'tests-file', label: 'Run the tests in this file', icon: FlaskConical, action: () => runTestsFrom('file') },
@@ -3662,10 +3711,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <button type="button" onClick={() => commitTabs(previous => previous.map(item => item.id === tab.id ? { ...item, view: 'preview' } : item))}>Resolve in Notebook view</button></div>
       <div className="conflict-raw-editor"><Editor {...props} /></div>
     </div>
+    if (tab.output) return <Editor {...props} diff={undefined} text={tab.diff!.after} readOnly />
     if (!kind || view === 'edit') return <Editor {...props} />
     if (kind === 'notebook') return <PanelBoundary key={tab.id + pane} name="Notebook"><Notebook text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote} allow={() => allowed('run ' + fileName(tab.path), 'Trust and run')}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
-      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} /></PanelBoundary>
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onOpenOutput={text => openOutput(tab.path, text)} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} /></PanelBoundary>
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
@@ -3693,7 +3743,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const mapped = mappable && mapWanted
     return <div key={pane} data-pane={pane} className={'pane' + (pane === focused ? ' is-current' : '') + (many ? ' has-head' : '')} onMouseDown={() => focusPane(pane)}>
       {many && <div className="pane-head">
-        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="unsaved-mark" aria-label="unsaved" />}</span>
+        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff && !tab.output ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="unsaved-mark" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
       {tab && outsideBar(tab)}
@@ -3731,7 +3781,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // Re-measured when the order changes too (a restored or dragged tab moves the active one).
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const hints = useMemo(() => tabHints(tabs.map(tab => tab.path)), [tabs.map(tab => tab.path).join('|')])
-  const tabNote = (tab: Tab) => tab.diff ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
+  const tabNote = (tab: Tab) => tab.diff && !tab.output ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
   const tabsOver = useTabOverflow(tabSlider.ref, selected, tabs.map(tab => tab.id).join('|'))
   const showOpenTabs = (from: HTMLElement) => setMenu({ x: 0, y: 0, items: [], panel: onClose => <OpenTabs from={from} selected={selected} tabs={tabs.map(tab => ({ id: tab.id, path: tab.path, note: tabNote(tab), unsaved: dirty(tab) }))}
     onPick={id => { activate(id); requestAnimationFrame(() => editor.current?.focus()) }} onCloseSaved={closeSavedTabs} onClose={onClose} /> })
@@ -3761,7 +3811,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const cards: OverviewCard[] = !overview ? [] : [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
-      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
+      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff && !tab.output ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
       wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
@@ -4068,7 +4118,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
                   const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowLeft' ? tabs.length - 1 : 1)) % tabs.length
                   activate(tabs[next].id)
                 }}>
-                {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
+                {tab.diff && !tab.output && <Icon glyph={GitCompareArrows} size={13} />}
                 <span>{fileName(tab.path)}{tabNote(tab)}</span>{hints.has(tab.path) && <small className="tab-hint">{hints.get(tab.path)}</small>}
               </button>
               {dirty(tab)
@@ -4086,18 +4136,18 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {!active.diff && conflictCount(active.contents) > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
             {remote && <span className="crumb-host" title={workspace.hostName + ':' + workspace.root + '/' + active.path}><Icon glyph={Server} size={12} />{workspace.hostName}</span>}
             {currentSymbol && !active.diff && <button className="crumb-symbol" onClick={() => editor.current?.jump(currentSymbol.line)} title="Jump to the start of this symbol">{currentSymbol.name}</button>}
-            {active.diff && !active.compare && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
+            {active.diff && !active.compare && !active.output && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
             {!active.diff && (cursor.selected ?? 0) > 0 && docView !== 'preview' && <IconButton glyph={Camera} label="Create image of selected code" onClick={captureCode} />}
             {doc && <div className="doc-switch" role="radiogroup" aria-label="Document view">
               <IconButton glyph={PenLine} label="Edit" role="radio" aria-checked={docView === 'edit'} className={docView === 'edit' ? 'is-on' : ''} onClick={() => setDocView('edit')} />
               <IconButton glyph={Columns2} label="Edit and preview side by side" role="radio" aria-checked={docView === 'split'} className={docView === 'split' ? 'is-on' : ''} onClick={() => setDocView('split')} />
               <IconButton glyph={Eye} label={'Preview (' + mod + '+Shift+V)'} role="radio" aria-checked={docView === 'preview'} className={docView === 'preview' ? 'is-on' : ''} onClick={() => setDocView('preview')} />
             </div>}
-            {active.diff && <IconButton glyph={settings.diffLayout === 'split' ? Rows2 : Columns2} label={settings.diffLayout === 'split' ? 'Show inline diff' : 'Show side-by-side diff'}
+            {active.diff && !active.output && <IconButton glyph={settings.diffLayout === 'split' ? Rows2 : Columns2} label={settings.diffLayout === 'split' ? 'Show inline diff' : 'Show side-by-side diff'}
               onClick={() => update({ diffLayout: settings.diffLayout === 'split' ? 'inline' : 'split' })} />}
             {runnable && runArgs[active.path] && <span className="run-args" title="Program arguments">{runArgs[active.path]}</span>}
             {runnable && !remote && <IconButton glyph={Hammer} label={(mode === 'Java' ? 'Compile' : 'Check') + ' active file (' + mod + '+Shift+Enter)'} disabled={Boolean(job) || runningRequest || !jobReady} onClick={() => { void run(true) }} />}
-            {active.diff && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
+            {active.diff && !active.output && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
           </div>}
           <MaximizeButton maximized={maximized === 'editor'} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />
         </div>
@@ -4196,7 +4246,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           {drawer === 'output' && <Output entries={output} sample={sampleRun}
             onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify.fail) } : undefined} />}
           {drawer === 'problems' && <Problems items={problems} jump={jumpTo} />}
-          {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
+          {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} file={active?.path ?? null} memory={profileMemory} onMemory={setProfileMemory} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
             onRun={memory => { void startProfile(memory) }} onOpen={(file, line) => { if (/^([A-Za-z]:)?[\\/]/.test(file)) notify('That function is in ' + file + ', outside the project.'); else jumpTo({ path: file, line }) }} />}
           {drawer === 'tests' && <TestsPanel report={testReport} running={testsRunning} canRun={!testsWhy && !job} why={testsWhy} onRun={runTestsFrom} onJump={jumpToTest} coverage={settings.testCoverage} onCoverage={value => update({ testCoverage: value })}
             onRunId={id => { void runTests(id, id.includes('#') || id.endsWith('.java') || !/\.py(::|$)/.test(id) && testLanguage === 'java' ? 'java' : 'python') }}
@@ -4302,10 +4352,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         onRestored={(path, from) => { void restoredFile(path, from) }} />
     </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
-      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkout => ownChange(async () => {
-        await checkout()
-        await refreshGit(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
-      })} />
+      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkoutPr} />
     </FullView>}
     {fullView === 'files' && <FullView title="Files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">

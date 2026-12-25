@@ -1042,7 +1042,7 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
       reallocation and no `serde_json::Value` copy;
     - old shared settings received over IPC (`LegacyIn`) are zeroed on drop;
     - the `.env` text is held as a secret while it is parsed;
-    - the SSH command line and Docker's `-e NAME=value` strings are built at their final size in
+    - the SSH command line and any `-e NAME=value` strings for Docker are built at their final size in
       `Zeroizing` buffers, and the SSH argument list is zeroed after use.
     - Debug assertions, exercised by tests, check that those buffers never reallocate.
   - Tests observe the bytes through a borrowed slice inside `Drop`, before the release, never through a
@@ -1267,7 +1267,8 @@ regression check: Step 5 changed no Rust, and the counts match run #31.
   - the SSH command line (`export NAME='value'` in the local `ssh` process's arguments and on the
     remote shell's command line);
   - `docker exec -e NAME=value` in Docker's arguments (visible to other users through process
-    listings);
+    listings), only for names that would change Docker itself, such as `PATH` or `DOCKER_HOST`; the
+    others go through Docker's environment (`-e NAME`);
   - the child process's memory;
   - keyring, D-Bus and OS credential-store internals;
   - Tauri IPC and serde buffers;
