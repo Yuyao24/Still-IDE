@@ -2202,3 +2202,26 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .panel-error h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--ink); }
 .panel-error p { margin: 0 0 14px; font-size: 12px; color: var(--secondary); }
 .side-body .panel-error, .right-body .panel-error { padding: 18px 16px; }
+
+/* ---- Long notebook outputs, waiting database rows, the profiler's warning ---- */
+.nb-cut { display: flex; align-items: center; gap: 16px; margin: 6px 0; padding: 6px 0; border-top: 1px dashed var(--dash); border-bottom: 1px dashed var(--dash); font: 12px var(--font-sans); color: var(--muted); }
+.nb-cut > span { flex: 1; }
+.nb-long > .nb-cut:first-child { margin-top: 0; }
+.nb-out.is-part { max-height: none; }
+.db-actions .is-stop, .prof-warning .text-btn { display: inline-flex; align-items: center; gap: 6px; }
+.db-rest { display: flex; align-items: center; gap: 14px; padding: 9px 16px; font-size: 12px; color: var(--muted); }
+.prof-warning { display: flex; align-items: flex-start; gap: 10px; padding: 12px 28px; font-size: 12.5px; line-height: 1.55; color: var(--secondary); }
+.prof-warning > svg { flex: none; margin-top: 3px; color: var(--amber); }
+.prof-warning p { margin: 0; max-width: 620px; }
+.prof-warning .text-btn { margin-top: 12px; }
+
+/* ---- Where to keep the GitHub sign-in ---- */
+.modal-backdrop:has(> .keep-dialog) { z-index: 95; }
+.keep-dialog .help { margin: 0 0 12px; font-size: 13px; color: var(--secondary); }
+.keep-dialog .sheet-actions { padding-top: 20px; }
+.pick-row { display: flex; gap: 10px; align-items: flex-start; width: 100%; padding: 11px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); text-align: left; }
+.pick-row > i { flex: none; width: 14px; height: 14px; margin-top: 2px; border: 1px solid var(--muted); border-radius: 50%; }
+.pick-row[aria-checked="true"] > i { border: 4px solid var(--ink); }
+.pick-row b { display: block; font-size: 13px; font-weight: 500; color: var(--ink); }
+.pick-row small { display: block; margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.db-results > .dbg-empty { padding-left: 16px; padding-right: 16px; }
