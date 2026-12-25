@@ -96,7 +96,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <p>Bring your settings, themes, snippets and shortcuts from another computer. Export them there from Settings → Projects → Settings file.</p>
           <div className="intro-options">
             <button className="intro-option" disabled={!desktop} onClick={() => {
-              void importSettingsFile(settings, update).then(count => { if (count !== null) setImported('Imported ' + count + ' settings.') }).catch(notify)
+              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify)
             }}>
               <span><b>Import a Still settings file…</b><small>{desktop ? 'still-settings.json' : 'Available in the Still desktop app'}</small></span>
             </button>

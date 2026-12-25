@@ -157,7 +157,8 @@ function readKeys(storage: Storage): { key: string; value: HighWater; at: number
  *  sequence seen in it, and every lineage it replaced (never accepted again). Older keys of other
  *  windows are kept, at most a few, newest first. Only a hint: Rust decides. */
 export function rememberRevision(storage: Storage, revision: Revision | null | undefined) {
-  if (!revision || !revision.lineage) return
+  // Number 0 is the empty record of a new installation, which was never written.
+  if (!revision || !revision.lineage || !revision.seq) return
   try {
     const key = HW_PREFIX + INSTANCE
     const all = readKeys(storage)
@@ -172,19 +173,25 @@ export function rememberRevision(storage: Storage, revision: Revision | null | u
 }
 
 /** What the page remembers that shows Still kept a record here before (sent to Rust at start-up
- *  and with each choice). */
+ *  and with each choice). Program arguments show nothing: they're written for every opened project,
+ *  whether or not it ever had variables. */
 export function evidence(storage: Storage): { highWater: number | null; priorUse: boolean; keys: HighWater[] } {
   let highWater: number | null = null
   try { const raw = storage.getItem(SEQ_KEY); const value = Number(raw); highWater = raw && Number.isSafeInteger(value) && value > 0 ? value : null } catch { /* unreadable: no hint */ }
-  let priorUse = false
+  let priorUse = false, marks = 0
   try {
     const count = storage.length ?? 0
     for (let index = 0; index < count; index++) {
       const key = storage.key?.(index) ?? ''
-      if (key.startsWith('still.runconfig.v2.') || key.startsWith('still.runenv.forgetPending.') || key.startsWith(HW_PREFIX)) { priorUse = true; break }
+      if (key.startsWith('still.runenv.forgetPending.')) { priorUse = true; break }
+      if (key.startsWith(HW_PREFIX)) marks++
     }
   } catch { /* unreadable */ }
-  return { highWater, priorUse, keys: readKeys(storage).map(item => item.value) }
+  // A key for number 0 (kept by versions up to 0.9.46) is a record that was never written.
+  const read = readKeys(storage)
+  if (marks > read.length) priorUse = true // One can't be read: it may have been about a real record.
+  const keys = read.map(item => item.value).filter(key => key.seq > 0 || key.retired.length)
+  return { highWater, priorUse: priorUse || highWater !== null || keys.length > 0, keys }
 }
 
 // ---- the record's state and the person's choice ----

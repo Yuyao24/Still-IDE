@@ -762,8 +762,8 @@ function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
     if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
-    const count = await importSettingsFile(settings, update)
-    if (count !== null) notify('Imported ' + count + ' settings.')
+    const message = await importSettingsFile(update)
+    if (message) notify(message)
   }
   return <section className="settings-group">
     <h3>Command line and backups</h3>
