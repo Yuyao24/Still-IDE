@@ -98,6 +98,7 @@ fn hash(text: &str) -> u64 {
 #[tauri::command]
 pub fn lsp_available(app: AppHandle, root_path: String, language: String) -> Result<Option<String>> {
     let cwd = root(&root_path)?;
+    if !crate::trust::is_trusted(&cwd) { return Ok(None) }
     Ok(candidates(&app, &language, &cwd).into_iter().find(|(program, _, _)| find(&cwd, program).is_some()).map(|(_, _, name)| name.to_owned()))
 }
 
@@ -106,6 +107,8 @@ pub fn lsp_available(app: AppHandle, root_path: String, language: String) -> Res
 #[tauri::command]
 pub fn lsp_start(app: AppHandle, servers: State<Servers>, root_path: String, language: String) -> Result<Option<Started>> {
     let cwd = root(&root_path)?;
+    // Also for a server that isn't the project's own: they run its build scripts and plugins.
+    crate::trust::require(&cwd)?;
     let id = format!("{language}:{}", cwd.to_string_lossy());
     {
         let mut map = servers.0.lock().map_err(err)?;

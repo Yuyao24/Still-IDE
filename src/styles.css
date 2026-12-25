@@ -587,6 +587,33 @@ select.field { padding-block: 5px; }
 .choice b { font-weight: 600; font-size: 12px; color: var(--ink); }
 .choice small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toggles { display: grid; gap: 2px; }
+
+/* Trusting a folder: the question, the status bar's Restricted and its explanation, and the list in Settings. */
+.trust-text { margin: 0 0 12px; color: var(--secondary); line-height: 1.55; }
+.trust-path { display: block; margin: 0 0 16px; padding: 9px 12px; font: 12px var(--font-mono); color: var(--secondary); background: var(--hover); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trust-label { margin: 0 0 2px; font-size: 12px; font-weight: 600; color: var(--ink); }
+.trust-list { margin: 0 0 16px; padding: 0; list-style: none; }
+.trust-list li { display: flex; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); min-width: 0; font-size: 12px; }
+.trust-list li > div { flex: 1; min-width: 0; }
+.trust-list b { display: block; font-weight: 400; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trust-list small { display: block; font-size: 11px; line-height: 1.45; color: var(--muted); }
+.trust-list code { max-width: 55%; font: 11px var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trust-folders { margin-bottom: 14px; }
+.trust-folders b { font-family: var(--font-mono); }
+.trust-check { display: flex; align-items: center; gap: 8px; margin: 0 0 18px; font-size: 12px; color: var(--secondary); }
+.trust-check input { accent-color: var(--accent); margin: 0; }
+.trust-check span { min-width: 0; overflow-wrap: anywhere; }
+.trust-check code { font: 11.5px var(--font-mono); }
+.trust-actions { display: flex; align-items: center; gap: 8px; }
+.trust-actions .text-btn { min-height: 32px; padding: 4px 14px; }
+.trust-text + .trust-actions { margin-top: 18px; }
+.trust-dot { width: 6px; height: 6px; background: var(--amber); flex: none; }
+.trust-restricted { color: var(--ink); }
+.trust-pop { position: absolute; z-index: 40; left: 22px; bottom: 36px; width: 340px; padding: 16px 18px 18px; background: var(--editor); border: 1px solid var(--line); box-shadow: 0 12px 32px var(--shadow); font-size: 12px; white-space: normal; }
+.trust-pop h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.trust-pop ul { margin: 0 0 12px; padding: 0; list-style: none; color: var(--secondary); }
+.trust-pop li { padding: 7px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.trust-pop p { margin: 0 0 12px; color: var(--muted); line-height: 1.5; }
 .clone-log { font: 11px/1.5 var(--font-mono); color: var(--secondary); background: var(--editor); border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; max-height: 140px; overflow: auto; white-space: pre-wrap; }
 
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); min-width: 0; }

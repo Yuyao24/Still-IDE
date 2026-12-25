@@ -30,7 +30,7 @@ import { MergeEditor, conflictCount } from './MergeEditor'
 import { spellHook } from './spell'
 import { ProfilePanel, type MemoryData, type ProfileData } from './Profile'
 import { importUpdatesForMove, type ImportUpdate } from './imports'
-import { containers, type ContainerInfo } from './bridge'
+import { containers, type ContainerInfo, trust } from './bridge'
 import { sensitiveHint, stillFileHint } from './sensitive'
 import { DatabasePanel } from './Database'
 import { bindings, comboOf } from './keymap'
@@ -62,6 +62,7 @@ import type { TerminalSession } from './Terminal'
 const Terminal = lazy(() => import('./Terminal'))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
+import { RestrictedStatus, type TrustRequest, TrustToRun } from './Trust'
 import { rebaseEdit } from './agentEdits'
 import { applyEdit, applyExternal, ConflictError, discardedBy, FlushError, hasConflict, isDirty, isNotebookPath, keptVersions, markSaved as markSavedIf, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
@@ -119,12 +120,14 @@ interface Props {
   initial?: OpenOptions
   onHome: () => void
   onSwitch: (workspace: Workspace) => void
+  /** False: the folder is restricted, and nothing in it runs (Rust refuses it too). */
+  trusted: boolean
   onSettings: (section?: SettingsSection) => void
   onToggleTheme: () => void
   notify: (message: unknown) => void
 }
 
-export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, onToggleTheme, notify: toast }: Props) {
+export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onSettings, onToggleTheme, notify: toast }: Props) {
   const { settings, theme, update } = useSettings()
   const settingsRef = useRef(settings)
   settingsRef.current = settings
@@ -440,6 +443,19 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const [idle, wake] = useIdle(settings.idleMinutes, Boolean(dialog || palette !== null || shot))
   const record = settings.journal
   const journalEntries = useJournal()
+
+  // ---- Restricted folders: what would run the project's programs asks for trust first ----
+  const trustedRef = useRef(trusted)
+  trustedRef.current = trusted
+  const [trustRequest, setTrustRequest] = useState<(TrustRequest & { done: (trusted: boolean) => void }) | null>(null)
+  /** Whether `what` ("run app.py") may go ahead, asking when the folder is restricted. */
+  function allowed(what: string, button = 'Trust and continue') {
+    if (trustedRef.current) return Promise.resolve(true)
+    return new Promise<boolean>(done => setTrustRequest(previous => { previous?.done(false); return { what, button, done } }))
+  }
+  async function trustFolder() {
+    try { await trust.answer(workspace, true); trustedRef.current = true; return true } catch (error) { notify(error); return false }
+  }
   const latestRecord = useRef(record)
   latestRecord.current = record
   const changedPaths = useMemo(() => new Set(status.changes.map(change => change.path)), [status])
@@ -547,6 +563,14 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     } catch (error) { if (generation.current === id) notify(error) }
   }
 
+  async function refreshRuntimes(id = generation.current) {
+    if (remote) return
+    try {
+      const result = await api.runtimes(workspace.root)
+      if (generation.current === id) setRuntimes(result)
+    } catch (error) { if (generation.current === id) notify(error) }
+  }
+
   async function refreshServers() {
     try { setServers(await ssh.hosts()) } catch (error) { notify(error) }
   }
@@ -620,7 +644,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     void refreshFiles(initialFolders, id)
     void refreshGit(id)
     if (remote) void refreshServers()
-    else void api.runtimes(workspace.root).then(result => { if (generation.current === id) setRuntimes(result) }).catch(error => { if (generation.current === id) notify(error) })
+    else void refreshRuntimes(id)
     if (remote) showDrawer('terminal')
     void (async () => {
       const readme = ['README.md', 'readme.md', 'README.txt']
@@ -705,6 +729,17 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return () => clearTimeout(timer)
   }, [tabs])
 
+  // Trusted, or no longer: what was read with (or without) the project's own tools is read again.
+  const trustShown = useRef(trusted)
+  useEffect(() => {
+    if (trustShown.current === trusted) return
+    trustShown.current = trusted
+    if (remote || !desktop) return
+    void refreshRuntimes(); void refreshGit(); void refreshLog(); void refreshContainer()
+    if (sidebar === 'packages') void refreshPackages()
+    setTexResults(previous => Object.fromEntries(Object.entries(previous).filter(([, result]) => !result.restricted)))
+    editor.current?.command('lint')
+  }, [trusted])
   useEffect(() => {
     if (sidebar === 'git') { void refreshGit(); void refreshLog() }
     if (sidebar === 'packages') void refreshPackages()
@@ -735,10 +770,14 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     return 'Open files have unsaved changes.' + (conflicted.length ? ' Other versions waiting in ' + conflicted.map(tab => fileName(tab.path)).join(', ') + ' are lost too.' : '')
   }
 
+  // Emptied on the way out, not when asked: the person can still cancel (which folder, whether to trust it).
+  const discarding = useRef(false)
+  useEffect(() => () => { if (discarding.current) void backups.write(backupKey, []).catch(() => {}) }, [])
   function leave(action: () => void, title: string) {
     if (busyGuard()) return
+    discarding.current = false
     const warning = unsavedWarning()
-    if (warning) askDiscard(title, warning, () => { void backups.write(backupKey, []).catch(() => {}); action() })
+    if (warning) askDiscard(title, warning, () => { discarding.current = true; action() })
     else action()
   }
 
@@ -1015,6 +1054,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const texWorks = desktop && !remote
   function compileTex(path: string) {
     if (!texWorks) { setTexResults(previous => previous[path] ? previous : { ...previous, [path]: { pdf: null, engine: null, seconds: 0, errors: [], log: '' } }); return }
+    // It compiles by itself, so it doesn't ask.
+    if (!trustedRef.current) { setTexResults(previous => ({ ...previous, [path]: { pdf: null, engine: null, seconds: 0, errors: [], log: '', restricted: true } })); return }
     setTexBusy(previous => previous.includes(path) ? previous : [...previous, path])
     // A failed compile keeps showing the last PDF that worked.
     void tex.compile(workspace.root, path).then(result => setTexResults(previous => ({ ...previous, [path]: { ...result, pdf: result.pdf ?? previous[path]?.pdf ?? null } }))).catch(notify)
@@ -1022,7 +1063,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   // A LaTeX file shown with its preview is compiled when it first appears (and again on each save).
   const texShown = shownTabs.filter(tab => !tab.diff && docKind(tab.path) === 'tex' && (tab.view ?? 'split') !== 'edit').map(tab => tab.path).join('|')
-  useEffect(() => { for (const path of texShown ? texShown.split('|') : []) if (!texResults[path] && !texBusy.includes(path)) compileTex(path) }, [texShown])
+  useEffect(() => { for (const path of texShown ? texShown.split('|') : []) if (!texResults[path] && !texBusy.includes(path)) compileTex(path) }, [texShown, trusted])
 
   function activate(path: string) {
     if (latest.current.selected === path) editor.current?.focus()
@@ -2164,6 +2205,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   async function startContainer(rebuild: boolean) {
     if (!container?.config) return
     if (!container.docker) { notify(container.note ?? 'Docker is not available.'); afterContainer.current = null; return }
+    if (!await allowed('start its dev container', 'Trust and start')) { afterContainer.current = null; return }
     containerStarting.current = true
     try { await launch('run', rebuild ? 'rebuild' : 'container', 'container_up', { rootPath: workspace.root, rebuild }) }
     finally { containerStarting.current = false }
@@ -2181,7 +2223,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       ...(running ? [{ label: 'Stop the container', action: () => { void containers.stop(workspace.root).then(refreshContainer).catch(notify) } }]
         : [{ label: container.state === 'stopped' ? 'Start the container' : 'Build and start the container', disabled: Boolean(job), action: () => { void startContainer(false) } }]),
       { label: 'Rebuild the container', disabled: Boolean(job), action: () => { void startContainer(true) } },
-      { label: 'New terminal in the container', disabled: !running, action: () => { setDrawer('terminal'); setDrawerOpen(true); const session = { id: crypto.randomUUID(), label: 'container', container: true }; sessionsRef.current = [...sessionsRef.current, session]; setSessions(sessionsRef.current); setActiveSession(session.id) } },
+      { label: 'New terminal in the container', disabled: !running, action: async () => { if (!await allowed('open a terminal in its dev container')) return; setDrawer('terminal'); setDrawerOpen(true); const session = { id: crypto.randomUUID(), label: 'container', container: true }; sessionsRef.current = [...sessionsRef.current, session]; setSessions(sessionsRef.current); setActiveSession(session.id) } },
       'separator',
       { label: 'Open ' + container.config, action: () => { void openFile(container.config) } },
     ]
@@ -2205,6 +2247,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const profileWhy = !desktop ? 'Profiling runs in the Still desktop app.' : remote ? 'Profiling works for projects on this computer for now.' : mode !== 'Python' ? 'Open a Python file to profile it.' : undefined
   async function startProfile(memory = false) {
     if (!active || profileWhy || activeJob.current) { if (profileWhy) notify(profileWhy); return }
+    if (!await allowed('profile ' + fileName(active.path), 'Trust and profile')) return
     await store(active)
     setProfiling(true)
     setDrawer('profile'); setDrawerOpen(true)
@@ -2228,7 +2271,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   const editRef = useRef(editInBackground)
   editRef.current = editInBackground
-  const langServersOn = Boolean(settings.languageServers) && desktop
+  const langServersOn = Boolean(settings.languageServers) && desktop && trusted
   const langServersOnRef = useRef(langServersOn)
   langServersOnRef.current = langServersOn
   const serverKey = [...new Set(shownTabs.map(tab => !tab.diff && !tab.binary ? lspLanguage(tab.path)?.server : undefined).filter(Boolean))].sort().join(',')
@@ -2307,6 +2350,8 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   }
   async function runTests(target: string | null, language = testLanguage, quiet = false) {
     if (testsWhy) { notify(testsWhy); return }
+    // Tests that run by themselves after a save don't ask.
+    if (!trustedRef.current && (quiet || !await allowed('run its tests', 'Trust and run'))) return
     lastTests.current = { target, language }
     if (activeJob.current) { notify('Wait for the current process to finish.'); return }
     // Tests run against the files on disk: stop rather than test text you haven't saved.
@@ -2343,6 +2388,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const debugWhy = !desktop ? 'Debugging runs in the Still desktop app.' : mode !== 'Python' && mode !== 'Java' ? 'The debugger works with Python and Java files for now.' : undefined
   async function startDebug() {
     if (!active || debugWhy || activeJob.current) { if (debugWhy) notify(debugWhy); return }
+    if (!await allowed('debug ' + fileName(active.path), 'Trust and debug')) return
     await store(active)
     const items = breakpointItems()
     putDebug({ id: '', state: 'starting', stop: null, evals: [] })
@@ -2488,6 +2534,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       return
     }
     if (remote && buildOnly) { notify('Check and compile run locally only. Use Run to execute the file on the server.'); return }
+    if (!await allowed((buildOnly ? 'check ' : 'run ') + fileName(active.path), buildOnly ? 'Trust and check' : 'Trust and run')) return
     setRunningRequest(true)
     try {
       await store(active)
@@ -2584,11 +2631,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
 
   function packageAction(action: string, name?: string) {
     if (!desktop) { notify('Package changes are available in the Still desktop app.'); return }
-    const start = () => { void launch('packages', action, 'package_action', { rootPath: workspace.root, action, name: name ?? null }) }
+    const start = async () => { if (await allowed('change its packages')) void launch('packages', action, 'package_action', { rootPath: workspace.root, action, name: name ?? null }) }
     if (action === 'remove' && name) setDialog({
-      title: 'Remove ' + name + '?', description: 'This uninstalls the package from the active Python environment.', label: 'Remove package', danger: true, action: start,
+      title: 'Remove ' + name + '?', description: 'This uninstalls the package from the active Python environment.', label: 'Remove package', danger: true, action: () => { void start() },
     })
-    else start()
+    else void start()
   }
 
   /** Ctrl+T: symbols across the project. The language server knows them best; otherwise search for definitions. */
@@ -3173,7 +3220,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
       <div className="conflict-raw-editor"><Editor {...props} /></div>
     </div>
     if (!kind || view === 'edit') return <Editor {...props} />
-    if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote}
+    if (kind === 'notebook') return <Notebook key={tab.id + pane} text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote} allow={() => allowed('run ' + fileName(tab.path), 'Trust and run')}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
       tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveNotebook(tab.id, keep) }} />
     const share = docSplits[tab.path] ?? 0.5
@@ -3241,13 +3288,16 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const drawerSlider = useSlider(drawer + drawerOpen + sidebar)
   const projectEntries = journalEntries.filter(entry => entry.root === workspace.root).slice(-5).reverse()
-  const codeOf = (path: string, text: string) => highlightToHtml(text.split('\n').slice(0, 34).join('\n'), path.split('.').at(-1) ?? '')
+  // The open files in colour, for the overview. Only while it's open: colouring them all takes far too long to
+  // do on each keystroke. Lines are drawn up to 1,000 characters, far past a card's edge.
+  const cardCode = useMemo(() => new Map(!overview ? [] : tabs.map(tab => [tab.id,
+    highlightToHtml((tab.diff ? tab.diff.after : tab.contents).split('\n', 34).join('\n'), tab.path.split('.').at(-1) ?? '', 1000)])), [overview, tabs])
   const excerpt = (text: string, count: number) => <pre>{text.split('\n').slice(0, count).join('\n')}</pre>
-  const cards: OverviewCard[] = [
+  const cards: OverviewCard[] = !overview ? [] : [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
       key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
-      wide: tab.id === selected, current: tab.id === selected, code: codeOf(tab.path, tab.diff ? tab.diff.after : tab.contents), body: null,
+      wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
     { key: 'explorer', kind: 'tool', title: 'Files', note: 'fullscreen', fullLabel: 'Open files', full: false, body: <span className="ov-list">{(directories[''] ?? []).slice(0, 7).map(entry => <span key={entry.path}>{entry.name}{entry.directory ? '/' : ''}</span>)}</span> },
@@ -3420,6 +3470,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     },
     run: async command => {
       if (!desktop) return 'Commands run in the Still desktop app.'
+      if (!await allowed('run this command', 'Trust and run')) throw new Error('This folder is restricted, so the command didn\u2019t run.')
       if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
       const result = await invoke<{ code: number | null; stdout: string; stderr: string; timed_out: boolean }>('ai_run_command', { rootPath: workspace.root, commandLine: command, timeoutSecs: 180 })
       return [result.stdout && 'stdout:\n' + result.stdout, result.stderr && 'stderr:\n' + result.stderr, result.timed_out ? 'Stopped after 3 minutes.' : 'exit code ' + result.code].filter(Boolean).join('\n')
@@ -3699,6 +3750,7 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
         {runButton}
       </span>
     </footer> : <footer className="status" aria-label="Workspace status">
+      {!trusted && <RestrictedStatus onTrust={() => { void trustFolder() }} />}
       {remote ? <button className="status-item" onClick={() => showSide('remote')} title="Connected over SSH">{host ? (host.user ? host.user + '@' : '') + (host.address || host.host) : workspace.hostName}</button>
         : status.branch ? <button className="status-item" onClick={() => showSide('git')} title="Show source control">{status.branch}{status.changes.length > 0 && <span className="status-amber"> · {status.changes.length} changed</span>}</button> : null}
       <button className="status-item" onClick={() => showDrawer('problems')} aria-label={problemCount + ' errors and ' + warningCount + ' warnings'}>
@@ -3807,6 +3859,11 @@ export default function Ide({ workspace, initial, onHome, onSwitch, onSettings, 
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
     {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}
+    {trustRequest && <TrustToRun root={workspace.root} request={trustRequest} onAnswer={answer => {
+      const { done } = trustRequest
+      setTrustRequest(null)
+      if (answer) void trustFolder().then(done); else done(false)
+    }} />}
     {runConfig && <RunConfigDialog file={fileName(runConfig.path)} path={runConfig.path} project={runProject} args={runArgs[runConfig.path] ?? ''} preview={!desktop} previewEnv={previewEnv.current[runConfig.path] ?? ''} onClose={() => setRunConfig(null)}
       onSave={(args, env, andRun) => {
         const path = runConfig.path
