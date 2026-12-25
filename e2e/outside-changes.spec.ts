@@ -392,3 +392,53 @@ test('checking out a pull request without the file closes its tab too', async ({
   await page.evaluate(() => window.release('git_checkout_pr'))
   await expect(page.locator('.tab')).toHaveCount(1)
 })
+
+test('a deleted file’s text waits as a choice if history can’t keep it', async ({ page }) => {
+  await start(page)
+  await outside(page, 'a.py', null)
+  await comeBack(page)
+  await expect(bar(page)).toBeVisible()
+  await page.evaluate(() => window.fail('history_save', 'The disk is full.'))
+  await outside(page, 'a.py', 'theirs = 1\n')
+  await comeBack(page)
+  await expect(bar(page)).toContainText('a.py changed outside Still')
+  await expectText(page, 'alpha = 1\n')
+})
+
+/** The longest time the page didn't answer while `change` was noticed. */
+async function longestBlock(page: Page, change: () => Promise<void>, noticed: () => Promise<void>) {
+  await page.evaluate(() => {
+    let last = performance.now()
+    window.blocked = 0
+    const tick = () => { const now = performance.now(); window.blocked = Math.max(window.blocked, now - last); last = now; setTimeout(tick, 10) }
+    tick()
+  })
+  await change()
+  await noticed()
+  return page.evaluate(() => window.blocked)
+}
+
+test('a large file rewritten from end to end doesn’t freeze Still', async ({ page }) => {
+  // The same numbers every time, with nothing in common between the two versions.
+  const numbers = (seed: number) => { let value = seed; return Array.from({ length: 6000 }, () => (value = value * 48271 % 2147483647) + ',' + (value = value * 48271 % 2147483647)).join('\n') + '\n' }
+  const [before, after] = [numbers(1), numbers(2)]
+  await start(page, {}, { 'data.csv': before }, null)
+  const blocked = await longestBlock(page, async () => { await outside(page, 'data.csv', after); await comeBack(page) },
+    () => expect(page.locator('.pane.is-current .cm-line').first()).toHaveText(after.split('\n')[0]))
+  expect(blocked).toBeLessThan(2500)
+})
+
+test('a line added to a large log keeps the place and the keyboard', async ({ page }) => {
+  const log = Array.from({ length: 5000 }, (_, index) => 'line ' + index + ' of a log that keeps growing while it is open').join('\n') + '\n'
+  await start(page, {}, { 'run.log': log }, null)
+  await content(page).click()
+  await page.keyboard.press('Control+End')
+  const top = () => page.locator('.pane.is-current .cm-scroller').evaluate(node => node.scrollTop)
+  await expect.poll(top).toBeGreaterThan(50_000)
+  const before = await top()
+  await outside(page, 'run.log', log + 'the next line\n')
+  await comeBack(page)
+  await expect(content(page)).toContainText('the next line')
+  expect(await top()).toBeGreaterThan(before - 100)
+  await expect(content(page)).toBeFocused()
+})

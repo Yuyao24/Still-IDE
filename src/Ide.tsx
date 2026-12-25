@@ -662,44 +662,45 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (!again || !now || again.contents !== file.contents) return false
       file = again
     }
-    takeExternal(tab.path, file.contents, 'disk', file.sensitive, stamp.modified ?? undefined)
+    // The unedited text of a deleted file is only in its tab. If the file comes back with other text, that
+    // copy goes to local history first, or waits as a choice where history can't keep it.
+    let copied = false
+    if (onlyGone(now) && file.contents !== now.contents && historyKeeps(now)) {
+      copied = await history.save(workspace.root, now.path, now.contents, false).then(() => true, () => false)
+      if (!current()) return false
+    }
+    takeExternal(tab.path, file.contents, 'disk', file.sensitive, stamp.modified ?? undefined, copied)
     return true
   }
 
   /** The disk now holds `disk` for `path` (read back, or written by the assistant). Pending pane text is
    *  collected first. Tabs follow conflicts.ts: a clean tab takes the text, a tab with unsaved work
    *  keeps it and gets the disk's text as a version to choose from; nothing is replaced if a pane
-   *  couldn't hand over its text. */
-  function takeExternal(path: string, disk: string, source: TheirsSource, sensitive?: boolean, modified?: number) {
+   *  couldn't hand over its text. `copied`: a deleted file's text, only in its tab, is in local history. */
+  function takeExternal(path: string, disk: string, source: TheirsSource, sensitive?: boolean, modified?: number, copied = false) {
     const flush = flushPendingFor([path])
     let conflicts = 0
     for (const tab of tabsRef.current) {
       if (tab.path !== path || tab.diff || tab.binary) continue
-      // The unedited text of a deleted file is only in its tab. If the file comes back with other text,
-      // that copy goes to local history first, or waits as a choice where history can't keep it.
-      const onlyCopy = onlyGone(tab) && tab.contents !== '' && disk !== tab.contents
-      if (onlyCopy && historyKeeps(tab)) void history.save(workspace.root, path, tab.contents, false).catch(() => {})
-      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok || (onlyCopy && !historyKeeps(tab)), undefined, undefined, modified)
+      const onlyCopy = !copied && onlyGone(tab) && tab.contents !== '' && disk !== tab.contents
+      const { tab: next, outcome } = applyExternal(tab, disk, source, !flush.ok || onlyCopy, undefined, undefined, modified)
       if (outcome === 'conflict') conflicts++
       if (outcome === 'replaced') followDisk(tab, disk, { saved: disk, gone: undefined, everSensitive: sensitive })
       else if (next !== tab) commitTabs(previous => previous.map(item => item === tab ? nextTab(next, { everSensitive: sensitive }) : item))
     }
     if (conflicts && isNotebookPath(path)) notify(fileName(path) + (source === 'agent' ? ' was changed by the assistant' : ' changed on disk') + ' while it had unsaved changes. Both versions are kept: choose one in the notebook.')
   }
-  /** Whether the editor can keep its place and history through a change of the whole text: not in a
-   *  notebook, or where working out the difference would take long. */
-  const keepsPlace = (tab: Tab, disk: string) => !isNotebookPath(tab.path) && disk.length + tab.contents.length < 400_000
   /** An unedited tab takes the disk's text. That isn't an undo step: undoing it would put back text
    *  that auto save then writes over the other program's. */
   function followDisk(tab: Tab, disk: string, changes: Partial<Tab>) {
     // The editors at once, so a key pressed right now lands in the new text.
     if (!isNotebookPath(tab.path)) for (const handle of Object.values(handles.current)) if (handle?.file === tab.path) handle.follow(disk)
-    commitTabs(previous => previous.map(item => item.id === tab.id ? nextTab(item, { ...changes, contents: disk, ...(keepsPlace(tab, disk) ? {} : { memory: {} }) }) : item))
+    commitTabs(previous => previous.map(item => item.id === tab.id ? nextTab(item, { ...changes, contents: disk, ...(isNotebookPath(tab.path) ? { memory: {} } : {}) }) : item))
   }
   /** The person chose the disk's text: it replaces the tab's, and can be undone. */
   function showDisk(tab: Tab, disk: string, changes: Partial<Tab>) {
-    if (keepsPlace(tab, disk)) putInTab(tab, disk, changes)
-    else followDisk(tab, disk, changes)
+    if (isNotebookPath(tab.path)) followDisk(tab, disk, changes)
+    else putInTab(tab, disk, changes)
   }
 
   useEffect(() => {
@@ -774,8 +775,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const gone = !file && (await fs.stamps([entry.path]).catch(() => []))[0]?.state === 'missing'
       // A draft equal to the disk has nothing to bring back, unless it carries versions still waiting.
       if (normalize(disk) === normalize(entry.contents) && !gone && !(theirs && isNotebookPath(entry.path))) continue
-      // Kept only because its file was deleted, and the file is back.
-      if (file && !theirs && textHash(normalize(entry.contents)) === entry.base) continue
+      // Kept only because its file was deleted, and the file is back with other text: a copy in local
+      // history is enough, and where that can't be made it's a choice.
+      if (file && !theirs && textHash(normalize(entry.contents)) === entry.base && entry.everSensitive === false && !file.sensitive && !remote
+        && new TextEncoder().encode(entry.contents).length <= historyLimit
+        && await history.save(workspace.root, entry.path, entry.contents, false).then(() => true, () => false)) continue
       const outside = Boolean(file) && textHash(normalize(disk)) !== entry.base
       if (outside) changed++
       // A deleted file can't be checked again, so it keeps the verdict in the backup: called sensitive, its

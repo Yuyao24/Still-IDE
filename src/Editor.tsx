@@ -706,7 +706,9 @@ function breakpointGutter(toggle: (line: number) => void, menu: (line: number, e
 /** Marks a change copied in from the same file open in another pane. */
 const synced = Annotation.define<boolean>()
 
-const minimalChanges = (current: string, next: string) => textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+/** The limits are for a large file rewritten from end to end: finding its smallest difference would freeze
+ *  Still for minutes, and a coarser one does as well. */
+const minimalChanges = (current: string, next: string) => textDiff(current, next, { scanLimit: 500, timeout: 200 }).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
 /** Brings an editor up to `text` without a step in its undo history. */
 const syncTo = (state: EditorState, text: string): TransactionSpec => ({ changes: minimalChanges(state.doc.toString(), normalize(text)), annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
 /** An outside change as transactions: first anything the editor hadn't caught up with, then the change

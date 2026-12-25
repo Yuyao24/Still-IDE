@@ -4,10 +4,11 @@ import { expect, type Page } from '@playwright/test'
 // memory, and a command can be held (window.hold) and let go (window.release), so a test can act while
 // it runs. What the real commands do is tested in src-tauri.
 
-declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
+declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
 
-export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string, restored?: string) {
+export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string | null, restored?: string) {
   const selected = Object.keys(files).at(-1)!
+  // `shown`: the text expected at first, null for a file too long to show whole.
   // `restored`: a file that isn't there any more, whose text the backup brings back.
   await page.addInitScript(([settings, files, selected]) => {
     localStorage.setItem('still.settings', JSON.stringify({ settingsVersion: 4, introSeen: true, autoSave: 'off', openOnStart: 'last', aiProvider: 'openai', aiAutoApprove: true, ...settings }))
@@ -106,7 +107,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
   await page.goto('/')
   await expect(page.locator('.tab')).toHaveCount(Object.keys(files).length + (restored ? 1 : 0))
   await expect(tab(page, selected)).toHaveClass(/is-active/)
-  await expectText(page, shown ?? files[selected])
+  if (shown !== null) await expectText(page, shown ?? files[selected])
 }
 
 export const tab = (page: Page, path: string) => page.locator('.tab').filter({ hasText: path })
