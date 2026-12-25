@@ -10,7 +10,7 @@ import Home, { type OpenOptions } from './Home'
 import Ide from './Ide'
 import type { SettingsSection } from './SettingsView'
 import { TrustQuestion } from './Trust'
-import { LoginPrompt, PasswordDialog } from './Remote'
+import { LoginPrompt, PasswordDialog, ServerKeyDialog, type ServerKey } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
 import type { BadSetting } from './settingsCheck'
@@ -58,10 +58,15 @@ export default function App() {
   }, [])
   const [asking, setAsking] = useState<{ host: string; retry: boolean; answer: (value: string | null) => void } | null>(null)
   // Sign-in questions from SSH (password, key passphrase, verification code), one at a time.
-  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean }[]>([])
+  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }[]>([])
+  const answerLogin = (answer: string | null) => {
+    const request = logins[0].request
+    setLogins(previous => previous.slice(1))
+    void invoke('ssh_prompt_answer', { request, answer }).catch(() => {})
+  }
   useEffect(() => {
     if (!isTauri()) return
-    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
+    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
     return () => { void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
@@ -334,8 +339,9 @@ export default function App() {
         setQuestion(null)
         void trust.answer(workspace, answer.trusted, answer.parent).then(() => setView({ kind: 'workspace', workspace, options, trusted: answer.trusted })).catch(notify)
       }} />}
-    {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry} kept={logins[0].kept}
-      onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}
+    {logins[0] && (logins[0].key
+      ? <ServerKeyDialog key={logins[0].request} {...logins[0].key} onAnswer={connect => answerLogin(connect ? 'yes' : null)} />
+      : <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry} kept={logins[0].kept} onAnswer={answerLogin} />)}
     {asking && <PasswordDialog host={asking.host} retry={asking.retry} onAnswer={value => { asking.answer(value); setAsking(null) }} />}
     {pending && <div className="update-bar" role="status">
       <span>{installing === null ? <>Still {pending.version} is ready.</> : <>Downloading Still {pending.version}… {Math.round(installing * 100)}%</>}</span>

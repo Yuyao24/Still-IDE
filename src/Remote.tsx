@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
-import { ArrowUp, Ellipsis, ExternalLink, File, FileKey, Folder, FolderOpen, Pencil, Plug, Plus, RefreshCw, Server, SquareTerminal, Trash2, X } from 'lucide-react'
+import { ArrowRight, ArrowUp, Check, Copy, Ellipsis, ExternalLink, File, FileKey, Folder, FolderOpen, Pencil, Plug, Plus, RefreshCw, Server, SquareTerminal, Trash2, X } from 'lucide-react'
 import { type ForwardedPort, type ListeningPort, type RemoteListing, type SshHost, type SshOverview, desktop, hostLabel, nameHost, ssh } from './bridge'
 import { Icon, IconButton, Modal, type MenuEntry } from './ui'
 
@@ -369,5 +369,33 @@ export function LoginPrompt({ host, prompt, kind, retry, kept = true, onAnswer }
         <button type="submit" className="text-btn primary" disabled={!value}>Continue</button>
       </div>
     </form>
+  </Modal>
+}
+
+/** A server key Still hasn't seen before. `leadsTo`: it is a jump host's; `behind`: the server's behind one. */
+export interface ServerKey { algorithm: string; fingerprint: string; server: string; leadsTo: string | null; behind: string | null }
+
+/** Asks to compare a new server's key with the one its owner gave. Only Connect accepts it. */
+export function ServerKeyDialog({ server, algorithm, fingerprint, leadsTo, behind, onAnswer }: ServerKey & { onAnswer: (connect: boolean) => void }) {
+  const [copied, setCopied] = useState(false)
+  const [, hash = 'SHA256', print = fingerprint] = /^([^:]+):(.*)$/.exec(fingerprint) ?? []
+  return <Modal title="New server key" wide onClose={() => onAnswer(false)}>
+    <div className="sheet-body server-key">
+      <p className="server-key-host">{behind && <><span>{behind}</span><Icon glyph={ArrowRight} size={13} /></>}{server}{leadsTo && <><Icon glyph={ArrowRight} size={13} /><span>{leadsTo}</span></>}</p>
+      <p className="server-key-text">
+        {leadsTo ? <><b>{server}</b> is the jump host on the way to {leadsTo}. You haven’t connected to it from Still before.</>
+          : behind ? <><b>{server}</b> is the server behind the jump host. You haven’t connected to it from Still before.</>
+            : 'You haven’t connected to this server from Still before.'} Compare the fingerprint below with the one the server’s owner gave you, and connect only if they match.
+      </p>
+      <div className="server-key-head"><span>{algorithm} key, {hash} fingerprint</span>
+        <button type="button" className="text-btn" onClick={() => { void navigator.clipboard.writeText(fingerprint).then(() => setCopied(true)).catch(() => {}) }}><Icon glyph={copied ? Check : Copy} size={13} />{copied ? 'Copied' : 'Copy'}</button>
+      </div>
+      <div className="server-key-print" role="img" aria-label={fingerprint}>{(print.match(/.{1,4}/g) ?? []).map((group, index) => <span key={index}>{group}</span>)}</div>
+      <p className="server-key-help">Still remembers this key once you connect. If it ever changes, Still warns you and doesn’t connect.</p>
+      <div className="server-key-foot">
+        <button type="button" className="text-btn" data-autofocus onClick={() => onAnswer(false)}>Cancel</button>
+        <button type="button" className="text-btn primary" onClick={() => onAnswer(true)}>Connect</button>
+      </div>
+    </div>
   </Modal>
 }

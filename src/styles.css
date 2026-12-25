@@ -586,6 +586,16 @@ select.field { padding-block: 5px; }
 .form-grid > label, .form-grid label:not(.choice):not(.setting-row) { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .form-grid label .help { display: inline; font-size: 10px; }
 .form-error { margin: 0; padding: 8px 10px; border-radius: 6px; color: var(--red); font-size: 12px; background: color-mix(in srgb, var(--red) 9%, transparent); border-left: 3px solid var(--red); }
+.server-key-host { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 16px; padding: 10px 12px; font: 12px var(--font-mono); color: var(--ink); background: var(--hover); overflow-wrap: anywhere; user-select: text; }
+.server-key-host > span, .server-key-host svg { color: var(--muted); }
+.server-key-host svg { flex: none; }
+.server-key-text { margin: 0 0 18px; font-size: 13px; line-height: 1.55; color: var(--secondary); overflow-wrap: anywhere; }
+.server-key-text b { font-weight: 500; color: var(--ink); }
+.server-key-head { display: flex; align-items: center; justify-content: space-between; margin: 0 0 6px; font-size: 12px; color: var(--secondary); }
+.server-key-print { display: grid; grid-template-columns: repeat(6, max-content); justify-content: space-between; row-gap: 8px; margin: 0 0 12px; padding: 14px 16px; border: 1px solid var(--line); font: 500 16px/24px var(--font-mono); color: var(--ink); }
+.server-key-help { margin: 0 0 18px; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.server-key-foot { display: flex; justify-content: flex-end; gap: 8px; }
+.server-key-foot .text-btn { min-height: 32px; padding: 4px 14px; }
 .sheet-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding-top: 6px; min-width: 0; }
 .template-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
 .template { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--editor); text-align: left; }

@@ -197,6 +197,8 @@ struct Attempt {
     /// Prompts already answered, with the ssh that asked; seeing one again means the answer was refused.
     answered: Vec<(u32, String)>,
     cancelled: bool,
+    /// A new server's key was accepted, which may have taken longer than the server waits.
+    accepted_key: bool,
     asked_at: Option<Instant>,
 }
 
@@ -206,6 +208,9 @@ pub struct Prompts {
     /// Prompts on screen, with the host each is for.
     waiting: Mutex<HashMap<u64, (String, std::sync::mpsc::Sender<Option<String>>)>>,
     attempts: Mutex<HashMap<String, Attempt>>,
+    /// Server keys accepted while Still runs. Held while one is on screen, so that several
+    /// connections to a new server ask once.
+    keys: Mutex<Vec<ask::NewKey>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -253,6 +258,9 @@ struct PromptEvent {
     retry: bool,
     /// Whether Still will remember the answer until it quits.
     kept: bool,
+    /// For kind "key": the new server key to compare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<ask::KeyQuestion>,
 }
 
 /// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
@@ -618,11 +626,9 @@ fn answer_prompt(app: &AppHandle, request: PromptRequest, mut writer: std::net::
 
 fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, route: Option<ask::Route>, names_askers: bool, show: &dyn Fn(PromptEvent)) -> Option<String> {
     let text = request.prompt.trim().to_owned();
-    // A server Still has no key for yet. The server itself is accepted with accept-new
-    // (`connect_args`), but ssh asks here about a jump host, which doesn't get those options. A
-    // *changed* key never gets this far, and with StrictHostKeyChecking=yes ssh doesn't ask.
-    if ask::is_new_host_key(&text) {
-        return Some("yes".into());
+    // A *changed* key never gets here (ssh refuses it), nor any new one with StrictHostKeyChecking=yes.
+    if let Some(key) = ask::new_key(&text) {
+        return accept_key(prompts, passwords, request, key, route.as_ref(), show).then(|| "yes".into());
     }
     let lower = text.to_lowercase();
     if lower.contains("yes/no") || lower.contains("fingerprint") {
@@ -658,17 +664,7 @@ fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
         (Some(asker), Some(route)) if route.proxied && *asker != route.target => asker.clone(),
         _ => request.label.clone(),
     };
-    // Ask the person and wait for their answer.
-    let id = prompts.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    if let Ok(mut waiting) = prompts.waiting.lock() {
-        waiting.insert(id, (request.host.clone(), sender));
-    }
-    show(PromptEvent { request: id, host: label, prompt: text, kind: kind.name(), retry, kept: key.is_some() });
-    let answer = receiver.recv_timeout(Duration::from_secs(300)).ok().flatten();
-    if let Ok(mut waiting) = prompts.waiting.lock() {
-        waiting.remove(&id);
-    }
+    let answer = ask_person(prompts, &request.host, show, |request| PromptEvent { request, host: label, prompt: text, kind: kind.name(), retry, kept: key.is_some(), key: None });
     if let Ok(mut attempts) = prompts.attempts.lock() {
         let attempt = attempts.entry(request.attempt.clone()).or_default();
         attempt.asked_at = Some(Instant::now());
@@ -683,6 +679,52 @@ fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
         }
     }
     answer
+}
+
+/// Shows a question and waits for the answer. None if it was cancelled.
+fn ask_person(prompts: &Prompts, host: &str, show: &dyn Fn(PromptEvent), event: impl FnOnce(u64) -> PromptEvent) -> Option<String> {
+    let id = prompts.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Ok(mut waiting) = prompts.waiting.lock() {
+        waiting.insert(id, (host.to_owned(), sender));
+    }
+    show(event(id));
+    let answer = receiver.recv_timeout(Duration::from_secs(300)).ok().flatten();
+    if let Ok(mut waiting) = prompts.waiting.lock() {
+        waiting.remove(&id);
+    }
+    answer
+}
+
+/// Asks the person to compare a new server's key. ssh writes an accepted one to known_hosts.
+fn accept_key(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, key: ask::NewKey, route: Option<&ask::Route>, show: &dyn Fn(PromptEvent)) -> bool {
+    let since = passwords.times_forgotten(&request.host);
+    // Also marks the time, so that the connection isn't given up meanwhile.
+    let note = |change: &dyn Fn(&mut Attempt)| {
+        let Ok(mut attempts) = prompts.attempts.lock() else { return false };
+        let attempt = attempts.entry(request.attempt.clone()).or_default();
+        attempt.asked_at = Some(Instant::now());
+        change(attempt);
+        !attempt.cancelled
+    };
+    if !note(&|_| {}) {
+        return false;
+    }
+    let Ok(mut accepted) = prompts.keys.lock() else { return false };
+    // While this waited its turn, the server may have been removed.
+    if !note(&|_| {}) || passwords.times_forgotten(&request.host) != since {
+        return false;
+    }
+    if !accepted.contains(&key) {
+        let question = ask::key_question(&key, route);
+        let answer = ask_person(prompts, &request.host, show, |id| PromptEvent { request: id, host: request.label.clone(), prompt: String::new(), kind: "key", retry: false, kept: false, key: Some(question) });
+        if answer.as_deref() != Some("yes") {
+            note(&|attempt| attempt.cancelled = true);
+            return false;
+        }
+        accepted.push(key);
+    }
+    note(&|attempt| attempt.accepted_key = true)
 }
 
 /// The person answered (or cancelled) a login prompt.
@@ -771,6 +813,11 @@ fn prompting(app: &AppHandle, attempt: &Option<String>) -> bool {
 fn cancelled(app: &AppHandle, attempt: &Option<String>) -> bool {
     let Some(attempt) = attempt else { return false };
     app.try_state::<Prompts>().and_then(|prompts| prompts.attempts.lock().ok().map(|attempts| attempts.get(attempt).is_some_and(|item| item.cancelled))).unwrap_or(false)
+}
+
+fn accepted_key(app: &AppHandle, attempt: &Option<String>) -> bool {
+    let Some(attempt) = attempt else { return false };
+    app.try_state::<Prompts>().and_then(|prompts| prompts.attempts.lock().ok().map(|attempts| attempts.get(attempt).is_some_and(|item| item.accepted_key))).unwrap_or(false)
 }
 
 #[tauri::command]
@@ -927,8 +974,8 @@ pub fn effective_destination(
 /// What ssh would do for a destination, from `ssh -G`.
 struct Resolved {
     destination: Option<crate::run_env::dest::Destination>,
-    /// StrictHostKeyChecking=yes: only servers whose key is already known.
-    strict: bool,
+    /// StrictHostKeyChecking=no: ssh would also go on with a changed key.
+    unchecked: bool,
 }
 
 impl Resolved {
@@ -949,8 +996,8 @@ fn ssh_g(args: &[String]) -> Option<Resolved> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let strict = text.lines().any(|line| matches!(line.trim(), "stricthostkeychecking true" | "stricthostkeychecking yes"));
-    Some(Resolved { destination: crate::run_env::dest::parse_ssh_g(&text), strict })
+    let unchecked = text.lines().any(|line| matches!(line.trim(), "stricthostkeychecking false" | "stricthostkeychecking no" | "stricthostkeychecking off"));
+    Some(Resolved { destination: crate::run_env::dest::parse_ssh_g(&text), unchecked })
 }
 
 #[cfg(test)]
@@ -1049,9 +1096,9 @@ fn connect_args(host: &SshHost, resolved: Option<&Resolved>) -> Vec<String> {
     }
     // Behind a jump host this time also covers signing in there, which can mean typing a password.
     option(format!("ConnectTimeout={}", if resolved.is_some_and(Resolved::proxied) { 120 } else { 12 }));
-    // Login prompts go through Still (see above). A new server's key is accepted on first use and a
-    // changed one refused, unless the person's own settings only allow servers that are known.
-    if resolved.is_some_and(|found| !found.strict) {
+    // ssh asks about a new server's key, which Still shows (`accept_key`), and refuses a changed one.
+    // Someone who turned the check off isn't asked, but a changed key is refused for them too.
+    if resolved.is_some_and(|found| found.unchecked) {
         option("StrictHostKeyChecking=accept-new".into());
     }
     args.extend(host_args(host));
@@ -1408,6 +1455,8 @@ enum NotStarted {
     Failed(Failed),
     /// The connection works, but not for this: use one-off commands.
     Unavailable,
+    /// The server gave up while the person compared its key, which is known now.
+    KeyTookLong,
 }
 
 /// `before`: `Workers::closings` when the request came. If the connection is closed on purpose while
@@ -1416,7 +1465,11 @@ fn start_worker(app: &AppHandle, host: &SshHost, before: u64) -> std::result::Re
     // With a terminal, OpenSSH sends each keystroke and each echo at once (TCP_NODELAY and
     // low-delay QoS); without one it may hold small packets back, which makes terminals riding
     // on this connection feel slow. The remote end switches the terminal to raw bytes first.
-    match start_worker_mode(app, host, true, before) {
+    let first = match start_worker_mode(app, host, true, before) {
+        Err(NotStarted::KeyTookLong) => start_worker_mode(app, host, true, before),
+        other => other,
+    };
+    match first {
         Err(NotStarted::Unavailable) => start_worker_mode(app, host, false, before),
         other => other,
     }
@@ -1521,13 +1574,16 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
         return Ok(Worker { child, stdin, replies, next: 1, _seat: link.seat });
     }
     let was_cancelled = cancelled(app, &attempt);
+    let accepted_key = accepted_key(app, &attempt);
     end_attempt(app, &attempt);
     child.end(Some(&workers));
     if workers.closings(&host.id) != before {
         return Err(failed(CLOSED.into()));
     }
     let stderr = errors.lock().map(|text| text.clone()).unwrap_or_default();
-    if was_cancelled {
+    if accepted_key && !was_cancelled && !workers.is_stopping() && cause_is_waiting(&stderr, started.elapsed()) {
+        Err(NotStarted::KeyTookLong)
+    } else if was_cancelled {
         Err(failed("Login cancelled.".into()))
     } else if workers.is_stopping() {
         Err(NotStarted::Unavailable)
@@ -1540,6 +1596,12 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
     } else {
         Err(NotStarted::Failed(explain(&stderr)))
     }
+}
+
+/// A server ends a sign-in that takes too long, usually after two minutes. ssh says no more than that
+/// the connection closed.
+fn cause_is_waiting(stderr: &str, took: Duration) -> bool {
+    took > Duration::from_secs(30) && !explain(stderr).message.contains("didn't accept") && ["closed", "reset", "Broken pipe", "timed out", "disconnect"].iter().any(|word| stderr.contains(word))
 }
 
 fn not_spawned(error: std::io::Error) -> String {
@@ -1601,6 +1663,7 @@ fn exec_or(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>
                     Ok(worker) => *guard = Some(worker),
                     Err(NotStarted::Failed(failed)) => return Err(failed),
                     Err(NotStarted::Unavailable) => break,
+                    Err(NotStarted::KeyTookLong) => return Err(Failed::connection("The server stopped waiting. Try again.")),
                 }
             }
             let worker = guard.as_mut().unwrap();
@@ -3346,13 +3409,32 @@ mod prompt_tests {
     }
 
     #[test]
-    fn codes_are_never_kept_and_only_new_keys_are_accepted() {
+    fn codes_are_never_kept() {
         let world = World::new(None);
         world.ask("1", 5, "(ann@db) Verification code: ", Some("123456"));
         world.ask("2", 5, "(ann@db) Verification code: ", Some("654321"));
         assert_eq!(world.shown().iter().map(|event| (event.1, event.3)).collect::<Vec<_>>(), [("code", false), ("code", false)]);
-        assert_eq!(world.ask("3", 5, "The authenticity of host 'gate (1.2.3.4)' can't be established.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ", None).as_deref(), Some("yes"));
         assert_eq!(world.ask("3", 5, "Accept updated hostkeys? (yes/no): ", None), None);
         assert!(world.shown().is_empty());
+    }
+
+    fn new_key(host: &str, print: &str) -> String {
+        format!("The authenticity of host '{host} (1.2.3.4)' can't be established.\nED25519 key fingerprint is SHA256:{print}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ")
+    }
+
+    #[test]
+    fn a_new_key_is_only_accepted_by_the_person() {
+        let world = World::new(Some("gate"));
+        assert_eq!(world.ask("1", 7, &new_key("gate", "aaaa"), Some("yes")).as_deref(), Some("yes"));
+        assert_eq!(world.ask("1", 6, &new_key("db", "bbbb"), None), None);
+        let shown: Vec<_> = world.shown.borrow_mut().drain(..).map(|event| (event.kind, event.key.unwrap())).collect();
+        assert_eq!(shown.iter().map(|(kind, key)| (*kind, key.server.as_str(), key.fingerprint.as_str())).collect::<Vec<_>>(), [("key", "gate", "SHA256:aaaa"), ("key", "db", "SHA256:bbbb")]);
+        assert_eq!(world.ask("1", 6, "ann@db's password: ", Some("x")), None, "cancelling ends the sign-in");
+        // Another connection asks again only about what wasn't accepted, or has another key.
+        assert_eq!(world.ask("2", 7, &new_key("gate", "aaaa"), None).as_deref(), Some("yes"));
+        assert!(world.shown().is_empty());
+        assert_eq!(world.ask("3", 7, &new_key("gate", "cccc"), None), None);
+        assert_eq!(world.ask("4", 6, &new_key("db", "bbbb"), None), None);
+        assert_eq!(world.shown().len(), 2);
     }
 }

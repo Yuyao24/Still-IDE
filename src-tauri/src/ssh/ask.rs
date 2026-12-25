@@ -38,9 +38,58 @@ pub struct Question {
 }
 
 /// ssh asking whether to go on with a server it has no key for yet.
-pub fn is_new_host_key(prompt: &str) -> bool {
-    let prompt = prompt.trim_start();
-    prompt.starts_with("The authenticity of host ") && prompt.contains("continue connecting (yes/no")
+#[derive(Clone, PartialEq, Debug)]
+pub struct NewKey {
+    /// The server as ssh's known_hosts file names it: "db" or "[db]:2222".
+    pub name: String,
+    /// "ED25519"
+    pub algorithm: String,
+    /// "SHA256:…"
+    pub fingerprint: String,
+}
+
+pub fn new_key(prompt: &str) -> Option<NewKey> {
+    let rest = prompt.trim_start().strip_prefix("The authenticity of host '")?;
+    if !rest.contains("continue connecting (yes/no") {
+        return None;
+    }
+    let name = rest[..rest.find('\'')?].split(" (").next()?.trim();
+    let line = rest.lines().find(|line| line.contains(" key fingerprint is"))?;
+    let (algorithm, print) = line.split_once(" key fingerprint is")?;
+    let print = print.trim_start_matches(':').trim().trim_end_matches('.');
+    let clean = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic());
+    (clean(name) && clean(algorithm.trim()) && clean(print) && print.contains(':')).then(|| NewKey { name: name.into(), algorithm: algorithm.trim().into(), fingerprint: print.into() })
+}
+
+/// What the "New server key" window shows.
+#[derive(serde::Serialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyQuestion {
+    pub algorithm: String,
+    pub fingerprint: String,
+    /// The server asked about. With the account to sign in with when nothing is in between.
+    pub server: String,
+    /// `server` is a jump host on the way to this one.
+    pub leads_to: Option<String>,
+    /// `server` is behind this jump host.
+    pub behind: Option<String>,
+}
+
+pub fn key_question(key: &NewKey, route: Option<&Route>) -> KeyQuestion {
+    let question = |server: String, leads_to, behind| KeyQuestion { algorithm: key.algorithm.clone(), fingerprint: key.fingerprint.clone(), server, leads_to, behind };
+    let Some(route) = route else { return question(key.name.clone(), None, None) };
+    let target = &route.machines[0];
+    let mut found = route.machines.iter().enumerate().filter(|(_, machine)| machine.known_as.eq_ignore_ascii_case(&key.name));
+    match (found.next(), found.next()) {
+        (Some((0, _)), None) => match &route.gate {
+            Some(gate) => question(target.address.clone(), None, Some(gate.clone())),
+            None if route.proxied => question(target.address.clone(), None, None),
+            None => question(format!("{}@{}", target.user, target.address), None, None),
+        },
+        (Some((_, hop)), None) => question(hop.address.clone(), Some(target.address.clone()), None),
+        // Not one Still can place on the way: only what ssh says.
+        _ => question(key.name.clone(), None, None),
+    }
 }
 
 pub fn read(prompt: &str) -> Question {
@@ -112,12 +161,43 @@ pub struct Route {
     pub proxied: bool,
     /// Accounts that can't be told apart by name, such as two servers behind one address.
     unclear: Vec<String>,
-    /// Each account's machine, so that a password isn't used for another behind the same name.
-    machines: Vec<(String, String)>,
+    /// The server itself and then those on the way.
+    machines: Vec<Machine>,
+    /// The last jump host before the server.
+    gate: Option<String>,
     /// The whole route, for an account it doesn't list.
     whole: String,
     /// Not every server on the way is known.
     unknown: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Machine {
+    account: String,
+    /// So that a password isn't used for another machine behind the same name.
+    digest: String,
+    user: String,
+    /// "db" or "db:2222"
+    address: String,
+    /// The name in the known_hosts file.
+    known_as: String,
+}
+
+impl Machine {
+    fn new(destination: &Destination) -> Machine {
+        let Destination { hostname, port, .. } = destination;
+        Machine {
+            account: name_of(destination),
+            digest: destination.digest(),
+            user: destination.user.clone(),
+            address: if *port == 22 { hostname.clone() } else if hostname.contains(':') { format!("[{hostname}]:{port}") } else { format!("{hostname}:{port}") },
+            known_as: match &destination.hostkeyalias {
+                Some(alias) => alias.clone(),
+                None if *port == 22 => hostname.clone(),
+                None => format!("[{hostname}]:{port}"),
+            },
+        }
+    }
 }
 
 impl Route {
@@ -126,14 +206,15 @@ impl Route {
         let target = name_of(destination);
         let mut route = Route {
             proxied: destination.proxyjump.is_some() || destination.proxycommand.is_some(),
-            machines: vec![(target.clone(), destination.digest())],
+            machines: vec![Machine::new(destination)],
+            gate: None,
             whole: destination.digest(),
             target,
             unclear: Vec::new(),
             unknown: false,
         };
         route.follow(destination, resolve, 0);
-        let mut names: Vec<_> = route.machines.iter().map(|(name, _)| name.clone()).collect();
+        let mut names: Vec<_> = route.machines.iter().map(|machine| machine.account.clone()).collect();
         names.sort();
         route.unclear = names.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0].clone()).collect();
         route
@@ -152,7 +233,11 @@ impl Route {
         for hop in hops {
             match resolve(&hop) {
                 Some(hop) => {
-                    self.machines.push((name_of(&hop), hop.digest()));
+                    let machine = Machine::new(&hop);
+                    if depth == 0 {
+                        self.gate = Some(machine.address.clone());
+                    }
+                    self.machines.push(machine);
                     self.follow(&hop, resolve, depth + 1);
                 }
                 None => self.unknown = true,
@@ -164,7 +249,7 @@ impl Route {
         if self.unknown || self.unclear.iter().any(|name| name == account) {
             return None;
         }
-        let machine = self.machines.iter().find(|(name, _)| name == account).map_or(&self.whole, |(_, machine)| machine);
+        let machine = self.machines.iter().find(|machine| machine.account == account).map_or(&self.whole, |machine| &machine.digest);
         Some(format!("login {account} {machine}"))
     }
 }
@@ -303,11 +388,39 @@ mod tests {
         }
     }
 
+    fn asks(name: &str) -> String {
+        format!("The authenticity of host '{name}' can't be established.\nED25519 key fingerprint is SHA256:c+FI/x4.\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ")
+    }
+
     #[test]
-    fn only_a_new_host_key_question_is_one() {
-        assert!(is_new_host_key("The authenticity of host 'db (10.0.0.2)' can't be established.\nED25519 key fingerprint is SHA256:x.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "));
-        assert!(!is_new_host_key("(ann@db) The authenticity of host x: continue connecting (yes/no)?"));
-        assert!(!is_new_host_key("Accept updated hostkeys? (yes/no): "));
+    fn a_new_key_is_read_from_what_ssh_asks() {
+        let key = new_key(&asks("[db]:2222 ([10.0.0.2]:2222)")).unwrap();
+        assert_eq!(key, NewKey { name: "[db]:2222".into(), algorithm: "ED25519".into(), fingerprint: "SHA256:c+FI/x4".into() });
+        assert_eq!(new_key(&asks("db (<no hostip for proxy command>)")).unwrap().name, "db");
+        assert_eq!(new_key(&asks("db (10.0.0.2)").replace(" is SHA256", " is: SHA256")).unwrap().fingerprint, "SHA256:c+FI/x4", "newer versions");
+        assert_eq!(new_key("(ann@db) The authenticity of host 'x' ... key fingerprint is SHA256:a.\ncontinue connecting (yes/no)?"), None);
+        assert_eq!(new_key("Accept updated hostkeys? (yes/no): "), None);
+        assert_eq!(new_key("The authenticity of host 'db' can't be established.\nAre you sure you want to continue connecting (yes/no)?"), None, "no fingerprint to compare");
+    }
+
+    #[test]
+    fn the_window_says_which_server_on_the_way_it_is() {
+        let ask = |name: &str, route: Option<&Route>| {
+            let question = key_question(&new_key(&asks(name)).unwrap(), route);
+            (question.server, question.leads_to, question.behind)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(ask("db (10.0.0.2)", Some(&direct())), ("ann@db".into(), None, None));
+        let route = via("bastion");
+        assert_eq!(ask("gate.example (1.1.1.1)", Some(&route)), ("gate.example".into(), some("db"), None));
+        assert_eq!(ask("db (<no hostip for proxy command>)", Some(&route)), ("db".into(), None, some("gate.example")));
+        assert_eq!(ask("db", Some(&via("bastion,far"))).2, some("far"), "the last one before it");
+        assert_eq!(ask("elsewhere (2.2.2.2)", Some(&route)), ("elsewhere".into(), None, None));
+        assert_eq!(ask("db", Some(&via("bob@same"))), ("db".into(), None, None), "could be either");
+        assert_eq!(ask("db", None), ("db".into(), None, None));
+        let odd = Route::new(&Destination { port: 2222, hostkeyalias: Some("prod".into()), ..to("ann", "db") }, &resolve);
+        assert_eq!(ask("prod (10.0.0.2)", Some(&odd)).0, "ann@db:2222");
+        assert_eq!(ask("[db]:2222", Some(&Route::new(&Destination { port: 2222, ..to("ann", "db") }, &resolve))).0, "ann@db:2222");
     }
 
     fn to(user: &str, host: &str) -> Destination {
