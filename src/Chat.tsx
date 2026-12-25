@@ -149,7 +149,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     ], [
       asked && { label: 'Ask again', icon: RotateCcw, disabled: busy, action: () => { void send(asked.text) } },
       !mine && { label: 'Open as a new file', icon: FilePlus2, disabled: busy && turn === turns.at(-1), action: () => onNewFile(turn.text.trimEnd() + '\n') },
-    ]), () => box.current?.focus())
+    ]), () => { if (!part) box.current?.focus() })
   }
 
   const update = (id: string, change: (turn: Turn) => Turn) => setTurns(previous => previous.map(turn => turn.id === id ? change(turn) : turn))

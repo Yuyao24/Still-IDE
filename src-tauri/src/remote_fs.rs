@@ -192,7 +192,11 @@ case $2 in
     # The new name is claimed first, in one step that fails if it is taken, so nothing that appeared
     # meanwhile is written over, and only what was made here is removed when the copy fails.
     if [ -L "$from" ]; then
-      cp -P "$from" "$to" 2>/dev/null || finish FAILED
+      # Made anew: some BSD cp follow a link given on its own. (The x keeps line breaks at its end.)
+      l=$(readlink "$from" 2>/dev/null && echo x) || finish FAILED
+      l=${l%??}
+      ln -s -- "$l" "$to" 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      [ -L "$to" ] || finish EXISTS
     elif [ -d "$from" ]; then
       mkdir "$to" 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
       cp -RPp "$from/." "$to/" 2>/dev/null || { chmod -R u+rwx "$to" 2>/dev/null; rm -rf "$to" 2>/dev/null; finish FAILED; }

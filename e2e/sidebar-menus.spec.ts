@@ -212,7 +212,7 @@ test.describe('desktop', () => {
         save_file: ({ path, contents }) => { window.disk[path] = contents },
         create_file: ({ path }) => { window.disk[path] = '' },
         copy_path: async ({ from, to }) => { await new Promise(resolve => setTimeout(resolve, 200)); if (to in window.disk) throw new Error('exists'); window.disk[to] = window.disk[from] },
-        rename_path: ({ to }) => { if (to in window.disk) throw new Error('exists') },
+        rename_path: async ({ from, to }) => { await new Promise(resolve => setTimeout(resolve, 200)); if (to in window.disk) throw new Error('exists'); window.disk[to] = window.disk[from]; delete window.disk[from] },
         git_status: () => ({ branch: 'main', changes: [{ path: 'src/a.py', index: ' ', worktree: 'M' }, { path: 'new.txt', index: '?', worktree: '?' }] }),
         git_head_text: () => 'alpha = 1\n',
         git_branches: () => ({ current: 'main', local: ['main', ...Array.from({ length: 30 }, (_, index) => 'topic-' + index)], remote: ['origin/main', 'origin/topic-3', 'origin/orbit-3d'] }),
@@ -311,6 +311,26 @@ test.describe('desktop', () => {
     await expect.poll(() => called(page, 'rename_path')).toHaveLength(1)
     await row(page, 'src').click({ button: 'right' })
     await expect(page.getByRole('menuitem', { name: 'Paste' })).toBeEnabled()
+    await page.keyboard.press('Escape')
+    // Pasting a cut file twice in a hurry moves it once.
+    await row(page, 'new.txt').focus()
+    await page.keyboard.press('Control+x')
+    await row(page, 'src').focus()
+    await page.keyboard.press('Control+v')
+    await page.keyboard.press('Control+v')
+    await expect(row(page, 'src/new.txt')).toBeVisible()
+    expect(await called(page, 'rename_path')).toHaveLength(2)
+  })
+
+  test('what a maximised sidebar opens comes to the front', async ({ page }) => {
+    await start(page)
+    await row(page, 'new.txt').focus()
+    await page.keyboard.press('Control+Shift+m')
+    await expect(page.locator('.bench')).toHaveClass(/max-side/)
+    await row(page, 'new.txt').click({ button: 'right' })
+    await pick(page, 'Open')
+    await expect(page.locator('.bench')).not.toHaveClass(/max-side/)
+    await expect(page.locator('.tab.is-active')).toContainText('new.txt')
   })
 
   test('a copy of a file with unsaved changes says so', async ({ page }) => {

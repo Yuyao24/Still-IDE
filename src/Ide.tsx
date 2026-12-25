@@ -254,6 +254,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // The file or folder that Cut or Copy picked up in the sidebar, for Paste.
   const [clip, setClip] = useState<{ entry: Entry; cut: boolean } | null>(null)
   const copies = useRef(Promise.resolve())
+  const moving = useRef(new Set<string>())
   const [chatQuote, setChatQuote] = useState<string | null>(null)
   const [editingHost, setEditingHost] = useState<SshHost | null>(null)
   const [remoteHost, setRemoteHost] = useState<SshHost | null>(null)
@@ -1280,6 +1281,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return () => removeEventListener('blur', blur)
   }, [settings.autoSave])
 
+  /** Closes what fills the window (a full view, the maximized sidebar), so what opens next is seen. */
+  function uncover() { setFullView(null); setMaximized(previous => previous === 'side' ? null : previous) }
+
   /** `text`: what the file will hold, when that is already known (an assistant's message). */
   function newFile(folder = '', text?: string) { setNewFileIn({ folder, text }) }
   async function createFile(path: string, text: string) {
@@ -1296,7 +1300,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (generation.current !== id) return
     if (text) await fs.save(path, text, '').catch(notify)
     // The window has done its part and closes; the file opens behind it.
-    setFullView(null)
+    uncover()
     void openFile(path).then(() => {
       const folders: string[] = []
       for (let folder = parentPath(path); folder; folder = parentPath(folder)) folders.push(folder)
@@ -1327,9 +1331,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   /** Moves or renames a file or folder; if code imports it, offers to update those imports too. */
   async function moveEntry(entry: Entry, to: string) {
-    if (!to || to === entry.path) return
+    // The same move asked for twice, before the first is done.
+    if (!to || to === entry.path || moving.current.has(entry.path)) return
     if (to.startsWith(entry.path + '/')) { notify('A folder can’t move inside itself.'); return }
     let updates: ImportUpdate[] = []
+    moving.current.add(entry.path)
     if (settings.updateImports && (entry.directory || /\.(py|java|m?[jt]sx?|c[jt]s)$/.test(entry.path))) {
       try {
         const files = (await fs.files()).filter(item => !item.directory).map(item => item.path)
@@ -1337,6 +1343,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         updates = await importUpdatesForMove(files, read, entry.path, to, entry.directory)
       } catch (error) { console.warn('Working out import changes failed', error) }
     }
+    moving.current.delete(entry.path)
     const verb = parentPath(to) === parentPath(entry.path) ? 'Rename' : 'Move'
     if (!updates.length) { finishMove(entry, to, []); return }
     const others = updates.filter(update => update.path !== to && !update.path.startsWith(to + '/'))
@@ -1354,7 +1361,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         // Pending pane text lands in its tab before the tab follows the file to its new path.
         const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/')).map(tab => tab.path))
         if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
-        void fs.rename(entry.path, to).then(async () => {
+        moving.current.add(entry.path)
+        void fs.rename(entry.path, to).finally(() => moving.current.delete(entry.path)).then(async () => {
           const moved = (path: string) => path === entry.path ? to : path.startsWith(entry.path + '/') ? to + path.slice(entry.path.length) : null
           commitTabs(previous => previous.map(tab => {
             const next = moved(tab.path)
@@ -1364,7 +1372,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           for (const tab of tabsRef.current) { const next = moved(tab.path); if (next && !tab.diff) void markIfSensitive(next) }
           setSelected(previous => moved(previous) ?? previous)
           // What was cut has been moved, so it can't be pasted again.
-          setClip(previous => { const next = previous && moved(previous.entry.path); return previous?.cut && previous.entry.path === entry.path ? null : previous && next ? { ...previous, entry: { ...previous.entry, path: next, name: fileName(next) } } : previous })
+          setClip(previous => { const next = previous && moved(previous.entry.path); return previous?.cut && previous.entry.path === entry.path && parentPath(to) !== parentPath(entry.path) ? null : previous && next ? { ...previous, entry: { ...previous.entry, path: next, name: fileName(next) } } : previous })
           setSearchSeed(previous => { const next = previous?.folder && moved(previous.folder); return previous && next ? { ...previous, folder: next } : previous })
           setExpanded(previous => new Set([...previous].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           void refreshFiles(new Set([...latest.current.expanded].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
@@ -1453,6 +1461,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   /** The file as it was in the last commit beside the file as it is now, unsaved edits included. */
   async function openSinceCommit(change: Change) {
     const id = generation.current
+    const flush = flushPendingFor([change.path])
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
     try {
       const open = tabsRef.current.find(tab => tab.path === change.path && !tab.diff)
       const [before, after] = await Promise.all([
@@ -1460,7 +1470,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         open ? open.contents : fs.read(change.path),
       ])
       if (generation.current !== id) return
-      setFullView(null)
+      uncover()
       const key = 'commit:' + change.path
       const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff: { before: normalize(before ?? ''), after }, staged: false }
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
@@ -1487,15 +1497,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const inFolder = !entry || entry.directory
     // A single file on its own is the only one shown, so a copy beside it would never be seen.
     const canCopy = Boolean(entry) && !workspace.file
-    const openAt = (zone: 'right' | 'bottom') => () => { setFullView(null); void openFileAt(entry!.path, focusedRef.current, zone) }
+    const openAt = (zone: 'right' | 'bottom') => () => { uncover(); void openFileAt(entry!.path, focusedRef.current, zone) }
     const items = fileMenu({
       ...sharedActions(entry?.path ?? '', inFolder),
-      ...(!inFolder && { open: () => { setFullView(null); void openFile(entry.path) }, ...(!isDatabase(entry.path) && { openSide: openAt('right'), openBelow: openAt('bottom') }) }),
+      ...(!inFolder && { open: () => { uncover(); void openFile(entry.path) }, ...(!isDatabase(entry.path) && { openSide: openAt('right'), openBelow: openAt('bottom') }) }),
       newFile: () => newFile(folder),
       newFolder: (desktop || remote) && !workspace.file && (() => newFolder(folder)),
-      search: inFolder && (() => { setFullView(null); searchFor('', folder) }),
+      search: inFolder && (() => { uncover(); searchFor('', folder) }),
       // (The dev container's shell starts in the project's folder, wherever it is asked from.)
-      terminal: inFolder && desktop && !containerOn && (() => { setFullView(null); if (remote) remoteSession(folder); else newSession(undefined, undefined, folder); showDrawer('terminal', true) }),
+      terminal: inFolder && desktop && !containerOn && (() => { uncover(); if (remote) remoteSession(folder); else newSession(undefined, undefined, folder); showDrawer('terminal', true) }),
       ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => copyInto(entry!, parentPath(entry!.path)) }),
       ...(entry && { rename: () => renameEntry(entry), trash: () => deleteEntry(entry) }),
       paste: !workspace.file && (() => paste(folder)),
@@ -1547,7 +1557,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const gone = (staged && change.worktree.trim() ? change.worktree : staged ? change.index : change.worktree) === 'D'
     const items = changeMenu({
       ...sharedActions(change.path, false), changes: openChanges,
-      open: !gone && (() => { setFullView(null); void openFile(change.path) }),
+      open: !gone && (() => { uncover(); void openFile(change.path) }),
       stage: () => { void updateStage(change, staged) },
       ignore: untracked && (() => { void ignorePath(change.path) }),
       discard: !staged && (() => discard(change)),

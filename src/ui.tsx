@@ -68,6 +68,7 @@ export function useExitAnimation(ref: RefObject<HTMLElement | null>, ms = 170) {
       copy.removeAttribute('id')
       copy.style.pointerEvents = 'none'
       parent.insertBefore(copy, node)
+      copy.scrollTop = node.scrollTop
       setTimeout(() => copy.remove(), ms)
     }
   }, [])
