@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import { WindowBoundary } from './ErrorScreen'
 import './styles.css'
 
 // The window itself never scrolls: if focus or scrollIntoView nudges the page sideways (or
@@ -62,4 +63,4 @@ document.addEventListener('pointermove', event => {
   })
 }, { passive: true })
 
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(<WindowBoundary><App /></WindowBoundary>)
