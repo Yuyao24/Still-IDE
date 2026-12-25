@@ -17,7 +17,7 @@ async function openDatabase(page: Page) {
     localStorage.setItem('still.db./test', JSON.stringify([{ id: 'one', label: 'sky.db', kind: 'sqlite', path: 'sky.db', source: 'saved' }, { id: 'two', label: 'sea.db', kind: 'sqlite', path: 'sea.db', source: 'saved' }]))
   })
   await start(page)
-  await page.evaluate(() => { window.answers.db_connections = () => []; window.answers.db_tables = () => [] })
+  await page.evaluate(() => { window.replies.db_connections = () => []; window.replies.db_tables = () => [] })
   // The panel below opens with any of its tabs.
   await command(page, 'Profile memory of this file')
   await page.getByRole('tab', { name: 'Database', exact: true }).click()
@@ -34,8 +34,8 @@ test('a query shows its first 2,000 rows and more on request', async ({ page }) 
   await openDatabase(page)
   await page.evaluate(([first, second]) => {
     const page = { columns: ['id', 'name'], changed: null, unsaved: false, statements: 1, millis: 38 }
-    window.answers.db_query = () => ({ ...page, rows: first, truncated: true, more: true })
-    window.answers.db_more = ({ skip }) => { if (Number(skip) !== 2000) throw new Error('skip ' + skip); return { ...page, rows: second, truncated: false, more: false } }
+    window.replies.db_query = () => ({ ...page, rows: first, truncated: true, more: true })
+    window.replies.db_more = ({ skip }) => { if (Number(skip) !== 2000) throw new Error('skip ' + skip); return { ...page, rows: second, truncated: false, more: false } }
   }, [rows(1, 2000), rows(2001, 5)])
   await run(page).click()
   await expect(status(page)).toHaveText('First 2,000 rows · 38 ms')
@@ -49,8 +49,8 @@ test('a running query can be stopped, and says how long it has run', async ({ pa
   await openDatabase(page)
   await page.evaluate(() => {
     let stop = (_: Error) => {}
-    window.answers.db_query = () => new Promise((_, reject) => { stop = reject })
-    window.answers.db_stop = () => { stop(Object.assign(new Error(), { toString: () => 'STOPPED' })) }
+    window.replies.db_query = () => new Promise((_, reject) => { stop = reject })
+    window.replies.db_stop = () => { stop(Object.assign(new Error(), { toString: () => 'STOPPED' })) }
   })
   await run(page).click()
   await expect(run(page)).toHaveCount(0)
@@ -66,7 +66,7 @@ test('a running query can be stopped, and says how long it has run', async ({ pa
 
 test('a result that comes after another database was picked isn’t shown there', async ({ page }) => {
   await openDatabase(page)
-  await page.evaluate(() => { window.answers.db_query = () => ({ columns: ['id'], rows: [['1']], changed: null, truncated: false, more: false, unsaved: false, statements: 1, millis: 1 }); window.hold('db_query') })
+  await page.evaluate(() => { window.replies.db_query = () => ({ columns: ['id'], rows: [['1']], changed: null, truncated: false, more: false, unsaved: false, statements: 1, millis: 1 }); window.hold('db_query') })
   await run(page).click()
   await held(page, 'db_query')
   await page.locator('.db-label', { hasText: 'sea.db' }).click()
@@ -105,14 +105,14 @@ test('recording memory starts from its own button, after the warning', async ({ 
   await command(page, 'Profile memory of this file')
   await expect(page.getByText('Recording memory makes a program much slower, often 10 to 20 times')).toBeVisible()
   expect(await page.evaluate(() => window.calls.profile_start)).toBeUndefined()
-  await page.evaluate(() => { window.answers.run_env_resolve = () => ({ state: 'none', token: 'ticket' }); window.hold('profile_start') })
+  await page.evaluate(() => { window.replies.run_env_resolve = () => ({ state: 'none', token: 'ticket' }); window.hold('profile_start') })
   await page.getByRole('button', { name: 'Record memory' }).click()
   await held(page, 'profile_start')
 })
 
 async function openGit(page: Page) {
   await start(page)
-  await page.evaluate(() => { const git = { everywhere: false }; window.answers.git_identity = () => ({ name: 'Sam Reed', email: 'sam@example.com', ...git }); window.answers.git_identity_everywhere = ({ everywhere }) => { git.everywhere = Boolean(everywhere) } })
+  await page.evaluate(() => { const git = { everywhere: false }; window.replies.git_identity = () => ({ name: 'Sam Reed', email: 'sam@example.com', ...git }); window.replies.git_identity_everywhere = ({ everywhere }) => { git.everywhere = Boolean(everywhere) } })
   await page.keyboard.press('Control+,')
   await page.locator('.settings-nav button', { hasText: 'Git and GitHub' }).click()
 }
@@ -122,8 +122,8 @@ for (const [choice, keep] of [['Until I close Still', 'session'], ['In a plain t
   test('signing in without a password store asks where to keep it: ' + choice, async ({ page }) => {
     await openGit(page)
     await page.evaluate(() => {
-      window.answers.github_sign_in_asks = () => true
-      window.answers.github_sign_in_token = ({ keep }) => { window.kept.push(keep); return { login: 'samreed', name: 'Sam Reed', email: 'sam@example.com' } }
+      window.replies.github_sign_in_asks = () => true
+      window.replies.github_sign_in_token = ({ keep }) => { window.kept.push(keep); return { login: 'samreed', name: 'Sam Reed', email: 'sam@example.com' } }
     })
     await page.getByPlaceholder('github_pat_… or ghp_…').fill('not-a-real-token')
     await page.getByRole('button', { name: 'Sign in with token' }).click()
