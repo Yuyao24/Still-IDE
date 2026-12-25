@@ -378,6 +378,9 @@ export interface ServerKey { algorithm: string; fingerprint: string; server: str
 /** Asks to compare a new server's key with the one its owner gave. Only Connect accepts it. */
 export function ServerKeyDialog({ server, algorithm, fingerprint, leadsTo, behind, onAnswer }: ServerKey & { onAnswer: (connect: boolean) => void }) {
   const [copied, setCopied] = useState(false)
+  // Not at once: the second click of a double-click on the window before this one mustn't accept this key.
+  const [ready, setReady] = useState(false)
+  useEffect(() => { const timer = setTimeout(() => setReady(true), 600); return () => clearTimeout(timer) }, [])
   const [, hash = 'SHA256', print = fingerprint] = /^([^:]+):(.*)$/.exec(fingerprint) ?? []
   return <Modal title="New server key" wide onClose={() => onAnswer(false)}>
     <div className="sheet-body server-key">
@@ -394,7 +397,7 @@ export function ServerKeyDialog({ server, algorithm, fingerprint, leadsTo, behin
       <p className="server-key-help">Still remembers this key once you connect. If it ever changes, Still warns you and doesn’t connect.</p>
       <div className="server-key-foot">
         <button type="button" className="text-btn" data-autofocus onClick={() => onAnswer(false)}>Cancel</button>
-        <button type="button" className="text-btn primary" onClick={() => onAnswer(true)}>Connect</button>
+        <button type="button" className="text-btn primary" aria-disabled={!ready} onClick={() => { if (ready) onAnswer(true) }}>Connect</button>
       </div>
     </div>
   </Modal>

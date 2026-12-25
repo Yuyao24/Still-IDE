@@ -54,3 +54,15 @@ test('says which server on the way it is, one window after another', async ({ pa
   await expect(sheet(page)).toContainText('<b>build</b> is the server behind the jump host.')
   await expect(sheet(page).getByRole('button', { name: 'Cancel' })).toBeFocused()
 })
+
+test('a double-click on Connect answers one window, and a question that ended goes away', async ({ page }) => {
+  await start(page)
+  await ask(page, 1)
+  await ask(page, 2)
+  await sheet(page).getByRole('button', { name: 'Connect' }).dblclick()
+  await expect(sheet(page)).toHaveCount(1)
+  expect(await answers(page)).toEqual([{ request: 1, answer: 'yes' }])
+  await page.evaluate(() => window.emit('ssh-prompt', { request: 2, kind: 'closed' }))
+  await expect(sheet(page)).toHaveCount(0)
+  expect(await answers(page)).toHaveLength(1)
+})

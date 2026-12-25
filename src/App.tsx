@@ -61,12 +61,12 @@ export default function App() {
   const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }[]>([])
   const answerLogin = (answer: string | null) => {
     const request = logins[0].request
-    setLogins(previous => previous.slice(1))
+    setLogins(previous => previous.filter(login => login.request !== request))
     void invoke('ssh_prompt_answer', { request, answer }).catch(() => {})
   }
   useEffect(() => {
     if (!isTauri()) return
-    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
+    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }>('ssh-prompt', ({ payload }) => setLogins(previous => payload.kind === 'closed' ? previous.filter(login => login.request !== payload.request) : [...previous, payload]))
     return () => { void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {

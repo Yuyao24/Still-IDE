@@ -334,12 +334,20 @@ pub fn target_key(route: &Route) -> Option<String> {
 
 /// OpenSSH puts "(user@host)" in front of what a server asks since 8.5.
 pub fn names_askers() -> bool {
-    static KNOWN: OnceLock<bool> = OnceLock::new();
+    installed().is_some_and(|version| version >= (8, 5))
+}
+
+/// Before 8.4, ssh asks on a terminal if it finds one, where nobody sees it.
+pub fn can_ask() -> bool {
+    installed().is_none_or(|version| version >= (8, 4))
+}
+
+fn installed() -> Option<(u32, u32)> {
+    static KNOWN: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *KNOWN.get_or_init(|| {
-        command(program(), &std::env::temp_dir()).arg("-V").output().is_ok_and(|out| {
-            let text = if out.stderr.is_empty() { out.stdout } else { out.stderr };
-            version(&String::from_utf8_lossy(&text)).is_some_and(|version| version >= (8, 5))
-        })
+        let out = command(program(), &std::env::temp_dir()).arg("-V").output().ok()?;
+        let text = if out.stderr.is_empty() { out.stdout } else { out.stderr };
+        version(&String::from_utf8_lossy(&text))
     })
 }
 

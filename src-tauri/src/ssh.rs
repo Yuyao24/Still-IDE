@@ -628,7 +628,7 @@ fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
     let text = request.prompt.trim().to_owned();
     // A *changed* key never gets here (ssh refuses it), nor any new one with StrictHostKeyChecking=yes.
     if let Some(key) = ask::new_key(&text) {
-        return accept_key(prompts, passwords, request, key, route.as_ref(), show).then(|| "yes".into());
+        return accept_key(prompts, passwords, request, key, route.as_ref(), names_askers, show).then(|| "yes".into());
     }
     let lower = text.to_lowercase();
     if lower.contains("yes/no") || lower.contains("fingerprint") {
@@ -664,7 +664,7 @@ fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
         (Some(asker), Some(route)) if route.proxied && *asker != route.target => asker.clone(),
         _ => request.label.clone(),
     };
-    let answer = ask_person(prompts, &request.host, show, |request| PromptEvent { request, host: label, prompt: text, kind: kind.name(), retry, kept: key.is_some(), key: None });
+    let answer = ask_person(prompts, request, show, |request| PromptEvent { request, host: label, prompt: text, kind: kind.name(), retry, kept: key.is_some(), key: None });
     if let Ok(mut attempts) = prompts.attempts.lock() {
         let attempt = attempts.entry(request.attempt.clone()).or_default();
         attempt.asked_at = Some(Instant::now());
@@ -681,23 +681,37 @@ fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
     answer
 }
 
-/// Shows a question and waits for the answer. None if it was cancelled.
-fn ask_person(prompts: &Prompts, host: &str, show: &dyn Fn(PromptEvent), event: impl FnOnce(u64) -> PromptEvent) -> Option<String> {
+/// Shows a question and waits for the answer. None if it was cancelled, or nobody waits for it any more.
+fn ask_person(prompts: &Prompts, asked: &PromptRequest, show: &dyn Fn(PromptEvent), event: impl FnOnce(u64) -> PromptEvent) -> Option<String> {
     let id = prompts.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let (sender, receiver) = std::sync::mpsc::channel();
     if let Ok(mut waiting) = prompts.waiting.lock() {
-        waiting.insert(id, (host.to_owned(), sender));
+        waiting.insert(id, (asked.host.clone(), sender));
     }
     show(event(id));
-    let answer = receiver.recv_timeout(Duration::from_secs(300)).ok().flatten();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let answer = loop {
+        match receiver.recv_timeout(Duration::from_millis(500)) {
+            Ok(answer) => break answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let ended = prompts.attempts.lock().map_or(true, |attempts| attempts.get(&asked.attempt).is_some_and(|attempt| attempt.cancelled));
+                if ended || Instant::now() > deadline { break None }
+            }
+        }
+    };
     if let Ok(mut waiting) = prompts.waiting.lock() {
         waiting.remove(&id);
+    }
+    if answer.is_none() {
+        // Takes it off the screen if it is still there.
+        show(PromptEvent { request: id, host: String::new(), prompt: String::new(), kind: "closed", retry: false, kept: false, key: None });
     }
     answer
 }
 
 /// Asks the person to compare a new server's key. ssh writes an accepted one to known_hosts.
-fn accept_key(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, key: ask::NewKey, route: Option<&ask::Route>, show: &dyn Fn(PromptEvent)) -> bool {
+fn accept_key(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, key: ask::NewKey, route: Option<&ask::Route>, names_askers: bool, show: &dyn Fn(PromptEvent)) -> bool {
     let since = passwords.times_forgotten(&request.host);
     // Also marks the time, so that the connection isn't given up meanwhile.
     let note = |change: &dyn Fn(&mut Attempt)| {
@@ -717,12 +731,15 @@ fn accept_key(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest,
     }
     if !accepted.contains(&key) {
         let question = ask::key_question(&key, route);
-        let answer = ask_person(prompts, &request.host, show, |id| PromptEvent { request: id, host: request.label.clone(), prompt: String::new(), kind: "key", retry: false, kept: false, key: Some(question) });
+        let answer = ask_person(prompts, request, show, |id| PromptEvent { request: id, host: request.label.clone(), prompt: String::new(), kind: "key", retry: false, kept: false, key: Some(question) });
         if answer.as_deref() != Some("yes") {
             note(&|attempt| attempt.cancelled = true);
             return false;
         }
-        accepted.push(key);
+        // With an older ssh the question could be a server's own words, so it isn't taken as known.
+        if names_askers {
+            accepted.push(key);
+        }
     }
     note(&|attempt| attempt.accepted_key = true)
 }
@@ -1094,8 +1111,8 @@ fn connect_args(host: &SshHost, resolved: Option<&Resolved>) -> Vec<String> {
     for text in ["ServerAliveInterval=15", "ServerAliveCountMax=4", "TCPKeepAlive=yes", "NumberOfPasswordPrompts=3"] {
         option(text.into());
     }
-    // Behind a jump host this time also covers signing in there, which can mean typing a password.
-    option(format!("ConnectTimeout={}", if resolved.is_some_and(Resolved::proxied) { 120 } else { 12 }));
+    // Behind a jump host this time also covers signing in there, which can mean comparing a key or typing a password.
+    option(format!("ConnectTimeout={}", if resolved.is_some_and(Resolved::proxied) { 310 } else { 12 }));
     // ssh asks about a new server's key, which Still shows (`accept_key`), and refuses a changed one.
     // Someone who turned the check off isn't asked, but a changed key is refused for them too.
     if resolved.is_some_and(|found| found.unchecked) {
@@ -1589,6 +1606,8 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
         Err(NotStarted::Unavailable)
     } else if attempt.is_none() && stderr.contains("Permission denied") {
         Err(failed(NO_RELAY.into()))
+    } else if !ask::can_ask() && (timed_out || stderr.trim() == "Host key verification failed.") {
+        Err(failed("The server didn't let Still in. If it is new to this computer or needs a password, Still can only ask you about that with OpenSSH 8.4 or newer. Update OpenSSH and try again.".into()))
     } else if timed_out && link.proxied {
         Err(failed("The server took too long to answer through the jump host.".into()))
     } else if stderr.trim().is_empty() {
@@ -1750,11 +1769,13 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
         thread::sleep(Duration::from_millis(15));
     };
     child.end(Some(&workers));
+    let was_cancelled = cancelled(app, &attempt);
+    end_attempt(app, &attempt);
     let bytes = out.join().unwrap_or_default();
     let stderr = errors.join().unwrap_or_default();
     match status.code() {
         Some(0) => Ok(bytes),
-        Some(255) if cancelled(app, &attempt) => Err(Failed::connection("Login cancelled.")),
+        Some(255) if was_cancelled => Err(Failed::connection("Login cancelled.")),
         Some(255) if attempt.is_none() && stderr.contains("Permission denied") => Err(Failed::connection(NO_RELAY)),
         Some(255) => Err(explain(&stderr)),
         _ => Err(Failed::command(stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The remote command failed.").trim())),
@@ -2668,6 +2689,7 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
         let started = std::time::Instant::now();
         loop {
             if let Ok(Some(_)) = child.try_wait() {
+                end_attempt(&app, &attempt);
                 let mut text = String::new();
                 if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut text); }
                 return Err(format!("Could not forward port {remote_port}: {}", explain(&text).message));
@@ -2679,7 +2701,7 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
                 return Err(CLOSED.into());
             }
             if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], local)), Duration::from_millis(200)).is_ok() { break }
-            if started.elapsed() > Duration::from_secs(90) { let _ = child.kill(); let _ = child.wait(); return Err("The server took too long to answer.".into()) }
+            if started.elapsed() > Duration::from_secs(90) && !prompting(&app, &attempt) { end_attempt(&app, &attempt); let _ = child.kill(); let _ = child.wait(); return Err("The server took too long to answer.".into()) }
             thread::sleep(Duration::from_millis(150));
         }
         let id = format!("{}:{remote_port}", host.id);
@@ -3351,6 +3373,7 @@ mod prompt_tests {
         fn ask(&self, attempt: &str, process: u32, prompt: &str, typed: Option<&str>) -> Option<String> {
             let request = PromptRequest { token: String::new(), attempt: attempt.into(), host: "host-1".into(), label: "Database".into(), prompt: prompt.into(), process };
             answer_for(&self.prompts, &self.passwords, &request, Some(self.route.clone()), true, &|event| {
+                if event.kind == "closed" { return }
                 let (_, sender) = self.prompts.waiting.lock().unwrap().remove(&event.request).unwrap();
                 sender.send(typed.map(str::to_owned)).unwrap();
                 self.shown.borrow_mut().push(event);
@@ -3385,6 +3408,7 @@ mod prompt_tests {
         let world = World::new(None);
         let request = PromptRequest { token: String::new(), attempt: "1".into(), host: "host-1".into(), label: "Database".into(), prompt: "ann@db's password:".into(), process: 1 };
         let answer = |typed: bool| answer_for(&world.prompts, &world.passwords, &request, Some(world.route.clone()), true, &|event| {
+            if event.kind == "closed" { return }
             world.passwords.forget_host("host-1");
             if typed {
                 let (_, sender) = world.prompts.waiting.lock().unwrap().remove(&event.request).unwrap();
@@ -3449,5 +3473,27 @@ mod prompt_tests {
         assert_eq!(world.ask("3", 7, &new_key("gate", "cccc"), None), None);
         assert_eq!(world.ask("4", 6, &new_key("db", "bbbb"), None), None);
         assert_eq!(world.shown().len(), 2);
+    }
+
+    #[test]
+    fn a_question_goes_when_its_sign_in_ends_and_an_old_ssh_is_asked_every_time() {
+        let world = World::new(None);
+        let ask = |attempt: &str, names_askers: bool, typed: Option<&str>| {
+            let request = PromptRequest { token: String::new(), attempt: attempt.into(), host: "host-1".into(), label: "Database".into(), prompt: new_key("db", "aaaa"), process: 1 };
+            let kinds = RefCell::new(Vec::new());
+            let answer = answer_for(&world.prompts, &world.passwords, &request, Some(world.route.clone()), names_askers, &|event| {
+                kinds.borrow_mut().push(event.kind);
+                match typed {
+                    Some(typed) => world.prompts.waiting.lock().unwrap().remove(&event.request).unwrap().1.send(Some(typed.into())).unwrap(),
+                    None => world.prompts.attempts.lock().unwrap().get_mut(attempt).unwrap().cancelled = true,
+                }
+            });
+            (answer, kinds.into_inner())
+        };
+        assert_eq!(ask("1", true, None), (None, vec!["key", "closed"]));
+        assert_eq!(ask("2", false, Some("yes")), (Some("yes".into()), vec!["key"]));
+        assert_eq!(ask("3", false, Some("yes")).1, ["key"]);
+        assert_eq!(ask("4", true, Some("yes")).1, ["key"]);
+        assert!(ask("5", true, None).1.is_empty());
     }
 }
