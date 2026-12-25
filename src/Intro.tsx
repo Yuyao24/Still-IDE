@@ -1,7 +1,9 @@
-// The first-run introduction: Still's icon on the left (IntroMark.tsx), its squares moving on with each setup
-// step (a full circle when you're done). On the right, five short steps joined by a line that fills as you go:
-// profile, import, appearance, editor and Git. Everything is optional and can be changed in Settings.
-import { useEffect, useState } from 'react'
+// The first-run introduction. It opens with a small [still] and then the welcome page (the whole window: Still's
+// icon, the greeting and Get started). From there the setup slides in from the right while the icon and the
+// greeting move to their places on the left: five short steps joined by a line that fills as you go (profile,
+// import, appearance, editor and Git), with the icon's squares moving on at each one (IntroMark.tsx).
+// Everything is optional and can be changed in Settings.
+import { useEffect, useRef, useState } from 'react'
 import { useSettings } from './settings'
 import { presets, resolve } from './themes'
 import { desktop } from './bridge'
@@ -14,6 +16,11 @@ const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dar
 
 export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
   const { settings, update } = useSettings()
+  const [welcome, setWelcome] = useState(true)
+  const page = useRef<HTMLDivElement>(null)
+  const main = useRef<HTMLDivElement>(null)
+  // The keyboard belongs to the introduction, and to the first step's field once the setup comes.
+  useEffect(() => { (welcome ? page.current : main.current?.querySelector('input'))?.focus({ preventScroll: true }) }, [welcome])
   const [step, setStep] = useState(0)
   const [reached, setReached] = useState(0)
   const [leaving, setLeaving] = useState(false)
@@ -25,7 +32,10 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   }
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish() }
+      if (welcome && event.key === 'Enter' && !event.repeat) { event.preventDefault(); event.stopPropagation(); setWelcome(false); return }
+      if (event.key !== 'Escape') return
+      event.preventDefault(); event.stopPropagation()
+      if (!welcome) finish() // the setup is what can be skipped
     }
     addEventListener('keydown', key, true)
     return () => removeEventListener('keydown', key, true)
@@ -46,17 +56,20 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   const isPicked = (id: string) => settings.followSystem ? id === settings.lightTheme || id === settings.darkTheme : settings.theme === id
   const shownThemes = mode === 'system' ? [...THEMES.light, ...THEMES.dark] : THEMES[mode]
 
-  return <div className={'intro' + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
+  return <div ref={page} tabIndex={-1} className={'intro' + (welcome ? ' is-welcome' : '') + (preview ? ' is-preview' : '') + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
     <aside className="intro-side">
       <IntroMark step={step} />
       {preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}
-      <div className="intro-hello">
-        <b>{name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
-        <span>{left === 0 ? 'Full circle. Ready when you are.' : left + (left === 1 ? ' corner' : ' corners') + ' to go'}</span>
+      <b className="intro-title">{!welcome && name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
+      <span className="intro-left" aria-hidden={welcome}>{left === 0 ? 'Full circle. Ready when you are.' : left + (left === 1 ? ' corner' : ' corners') + ' to go'}</span>
+      <div className="intro-start" inert={!welcome}>
+        <p>Quiet on the surface.</p>
+        <button className="paper-btn primary" onClick={() => setWelcome(false)}>Get started</button>
       </div>
+      <span className="intro-word" aria-hidden="true"><span className="brand-word"><i>[</i>still<i>]</i></span></span>
     </aside>
 
-    <div className="intro-main">
+    <div className="intro-main" ref={main} inert={welcome}>
       <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1) } as React.CSSProperties}>
         {STEPS.map((label, index) => <button key={label} className={(index === step ? 'is-current' : '') + (index <= reached ? ' is-reached' : '')} aria-current={index === step ? 'step' : undefined} onClick={() => go(index)}>
           <i />{label}
@@ -70,7 +83,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <h1>Profile</h1>
           <p>Everything here is optional and stays on this computer.</p>
           <label className="intro-field">Your name
-            <input className="field field-lg" value={settings.userName} onChange={event => update({ userName: event.target.value })} placeholder="Optional: Home greets you by it" autoFocus spellCheck={false}
+            <input className="field field-lg" value={settings.userName} onChange={event => update({ userName: event.target.value })} placeholder="Optional: Home greets you by it" autoFocus={!welcome} spellCheck={false}
               onKeyDown={event => { if (event.key === 'Enter') go(1) }} />
           </label>
         </>}

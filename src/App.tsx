@@ -41,6 +41,8 @@ export default function App() {
   const [configNotice, setConfigNotice] = useState<string | null>(null)
   const [question, setQuestion] = useState<{ workspace: Workspace; options?: OpenOptions; check: TrustCheck } | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
+  // Nothing kept from an earlier start: the introduction is probably next, so Home isn't shown before it.
+  const [covered, setCovered] = useState(() => { try { return !localStorage.length } catch { return false } })
   const [pending, setPending] = useState<Update | null>(null)
   const [installing, setInstalling] = useState<number | null>(null)
   // Look for a newer build a few seconds after starting, and then every six hours.
@@ -131,7 +133,7 @@ export default function App() {
     return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
-    void loadSettings().then(async ({ settings: loaded, bad, lost }) => {
+    void loadSettings().finally(() => setCovered(false)).then(async ({ settings: loaded, bad, lost }) => {
       setSettings(loaded)
       // A value Still can't work with: ask first, and save or open nothing until then.
       if (bad.length) { setBadSettings({ bad, lost }); return }
@@ -323,7 +325,8 @@ export default function App() {
     </div>)}
     {configNotice && <div className="update-bar config-notice" role="status"><span>{configNotice}</span><button className="text-btn" onClick={() => setConfigNotice(null)}>OK</button></div>}
     {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
-    {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => {
+    {covered && <div className="intro-cover" />}
+    {intro && <Suspense fallback={intro === 'first' ? <div className="intro-cover" /> : null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => {
       setIntro(null); if (!settings.introSeen) update({ introSeen: true })
       const next = afterIntro.current; afterIntro.current = null; next?.()
     }} /></Suspense>}
