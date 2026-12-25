@@ -56,10 +56,10 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       git_checkout: ({ branch }) => { window.branch = branch; delete window.disk['a.py'] },
       // The pull request doesn't have a.py. `window.diverged`: its branch here and the pull request both moved on.
       git_checkout_pr: ({ keep }) => {
-        if (window.diverged && !keep) return { branch: 'pr-7', switched: false, own: 2, kept: null }
+        if (window.diverged && !keep) return { branch: 'pr-7', switched: false, own: 2, kept: null, problem: null }
         window.branch = 'pr-7'
         delete window.disk['a.py']
-        return { branch: 'pr-7', switched: true, own: window.diverged ? 2 : 0, kept: keep === 'latest' ? 'pr-7-mine' : null }
+        return { branch: 'pr-7', switched: true, own: window.diverged ? 2 : 0, kept: keep === 'latest' ? 'pr-7-earlier' : null, problem: null }
       },
       git_branches: () => ({ current: window.branch, local: ['main', 'other'], remote: [] }),
       agent_write: write,

@@ -774,14 +774,22 @@ fn conflicted(cwd: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn stash_conflict(files: &[String]) -> String {
+/// `also`: what else went wrong, in Git's words. A new file in the stash may then not have come back, so
+/// the stash can hold the only copy.
+fn stash_conflict(files: &[String], also: &str) -> String {
     let named = match files {
         [one] => one.clone(),
         [first, second] => format!("{first} and {second}"),
         [first, second, rest @ ..] => format!("{first}, {second} and {} more", rest.len()),
         [] => String::new(),
     };
-    format!("The stash conflicts with your files in {named}. Open {} to choose what to keep. The stash itself is kept, so nothing is lost: drop it under Stashes when you're done.", if files.len() == 1 { "it" } else { "them" })
+    let open = if files.len() == 1 { "it" } else { "them" };
+    let conflict = format!("The stash conflicts with your files in {named}. Open {open} to choose what to keep. The stash itself is kept");
+    if also.is_empty() {
+        format!("{conflict}, so nothing is lost: drop it under Stashes when you're done.")
+    } else {
+        format!("{conflict}. Not all of it may have come back, so don't drop it yet. Git also said: {also}")
+    }
 }
 
 /// Stashes: put changes aside (`push`, untracked files too), bring the latest back (`pop`),
@@ -810,7 +818,7 @@ pub async fn git_stash(root_path: String, action: String, index: Option<u32>, me
                 if !output.status.success() {
                     // Git names the files only among its ordinary output.
                     let files = conflicted(&cwd)?;
-                    if !files.is_empty() { return Err(stash_conflict(&files)) }
+                    if !files.is_empty() { return Err(stash_conflict(&files, String::from_utf8_lossy(&output.stderr).trim())) }
                     check(output)?;
                 }
             }
@@ -871,6 +879,8 @@ pub struct PrCheckout {
     own: u32,
     /// The branch that now holds those commits.
     kept: Option<String>,
+    /// What Git complained about although it did switch: a hook of the project's that failed.
+    problem: Option<String>,
 }
 
 /// Which side to take when both have moved on.
@@ -902,10 +912,15 @@ pub async fn git_checkout_pr(root_path: String, number: u32, keep: Option<PrKeep
             Some(here) => (only_in(here, &latest)?, only_in(&latest, here)?),
             None => (0, 1),
         };
-        if own > 0 && new > 0 && keep.is_none() { return Ok(PrCheckout { branch, switched: false, own, kept: None }) }
+        if own > 0 && new > 0 && keep.is_none() { return Ok(PrCheckout { branch, switched: false, own, kept: None, problem: None }) }
         if own > 0 && (new == 0 || keep == Some(PrKeep::Mine)) {
             check(acting_git(&cwd, false, &[&full, &branch])?.args(["checkout", "--no-guess", &branch]).output().map_err(err)?)?;
-            return Ok(PrCheckout { branch, switched: true, own, kept: None });
+            return Ok(PrCheckout { branch, switched: true, own, kept: None, problem: None });
+        }
+        if here.is_some() && text(background_git(&cwd).args(["symbolic-ref", "--quiet", "HEAD"])).map_or(true, |head| head.trim() != full) {
+            // Before 2.44, Git would move the branch under the other folder's files.
+            let elsewhere = text(background_git(&cwd).args(["for-each-ref", "--format=%(worktreepath)", &full]))?;
+            if !elsewhere.trim().is_empty() { return Err(format!("{branch} is already checked out in another folder: {}", elsewhere.trim())) }
         }
         let kept = match &here {
             Some(here) if own > 0 => Some(keep_commits(&cwd, &branch, here)?),
@@ -914,13 +929,16 @@ pub async fn git_checkout_pr(root_path: String, number: u32, keep: Option<PrKeep
         // Moves the branch only if the switch itself works.
         let switched = acting_git(&cwd, false, &[&latest])
             .and_then(|mut command| check(command.args(["checkout", "--no-track", "-B", &branch, &latest]).output().map_err(err)?));
-        if let Err(message) = switched {
+        // A hook that fails after the switch makes Git report failure too, but the branch has moved.
+        let moved = commit_at(&cwd, &full).as_ref() == Some(&latest) && here.as_ref() != Some(&latest);
+        let problem = switched.err();
+        if let (Some(message), false) = (&problem, moved) {
             if let (Some((name, true)), Some(here)) = (&kept, &here) {
                 let _ = background_git(&cwd).args(["update-ref", "-d", &format!("refs/heads/{name}"), here]).output();
             }
-            return Err(message);
+            return Err(message.clone());
         }
-        Ok(PrCheckout { branch, switched: true, own, kept: kept.map(|(name, _)| name) })
+        Ok(PrCheckout { branch, switched: true, own, kept: kept.map(|(name, _)| name), problem })
     })
     .await
     .map_err(err)?
@@ -929,7 +947,7 @@ pub async fn git_checkout_pr(root_path: String, number: u32, keep: Option<PrKeep
 /// Gives `commit` a branch beside `branch`. Returns its name, and whether it's new.
 fn keep_commits(cwd: &Path, branch: &str, commit: &str) -> Result<(String, bool)> {
     for count in 1..1000 {
-        let name = if count == 1 { format!("{branch}-mine") } else { format!("{branch}-mine-{count}") };
+        let name = if count == 1 { format!("{branch}-earlier") } else { format!("{branch}-earlier-{count}") };
         match commit_at(cwd, &format!("refs/heads/{name}")) {
             Some(there) if there == commit => return Ok((name, false)),
             Some(_) => continue,
@@ -3222,15 +3240,15 @@ mod kept_work_tests {
         assert!(clone.dir.join("mine.txt").exists());
 
         let done = clone.check_out(Some(PrKeep::Latest)).unwrap();
-        assert_eq!(done.kept.as_deref(), Some("pr-7-mine"));
-        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7"), clone.at("refs/heads/pr-7-mine")), (latest.clone(), latest, mine));
+        assert_eq!(done.kept.as_deref(), Some("pr-7-earlier"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7"), clone.at("refs/heads/pr-7-earlier")), (latest.clone(), latest, mine));
 
         // The author replaces their commits: the ones from before are kept as well, under another name.
         let before = commit(&clone.dir, "again.txt", "again\n");
         let latest = clone.push("replaced.txt", true);
         assert!(!clone.check_out(None).unwrap().switched);
-        assert_eq!(clone.check_out(Some(PrKeep::Latest)).unwrap().kept.as_deref(), Some("pr-7-mine-2"));
-        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7-mine-2")), (latest, before));
+        assert_eq!(clone.check_out(Some(PrKeep::Latest)).unwrap().kept.as_deref(), Some("pr-7-earlier-2"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7-earlier-2")), (latest, before));
     }
 
     #[test]
@@ -3246,6 +3264,52 @@ mod kept_work_tests {
         assert_eq!(std::fs::read_to_string(clone.dir.join("second.txt")).unwrap(), "precious\n");
         assert_eq!(clone.at("HEAD"), mine);
         assert_eq!(run(&clone.dir, &["branch", "--format=%(refname:short)"]), "main\npr-7", "no copy is left behind");
+    }
+
+    #[test]
+    fn a_failing_hook_after_the_switch_loses_nothing() {
+        let clone = Clone::new("hook");
+        clone.check_out(None).unwrap();
+        let mine = commit(&clone.dir, "mine.txt", "mine\n");
+        let latest = clone.push("second.txt", false);
+        let hook = clone.dir.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho broken hook >&2\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let done = clone.check_out(Some(PrKeep::Latest)).unwrap();
+        assert!(done.switched && done.problem.unwrap().contains("broken hook"));
+        assert_eq!(done.kept.as_deref(), Some("pr-7-earlier"));
+        assert_eq!((clone.at("HEAD"), clone.at("refs/heads/pr-7-earlier")), (latest, mine));
+    }
+
+    #[test]
+    fn a_branch_open_in_another_folder_is_left_alone() {
+        let clone = Clone::new("worktree");
+        clone.check_out(None).unwrap();
+        run(&clone.dir, &["checkout", "-q", "main"]);
+        run(&clone.dir, &["worktree", "add", "-q", "../other", "pr-7"]);
+        let before = clone.at("refs/heads/pr-7");
+        clone.push("second.txt", false);
+        let message = clone.check_out(None).err().unwrap();
+        assert!(message.contains("another folder"), "{message}");
+        assert_eq!(clone.at("refs/heads/pr-7"), before);
+    }
+
+    #[test]
+    fn a_stash_that_only_partly_came_back_isnt_called_safe_to_drop() {
+        let clone = Clone::new("partly");
+        std::fs::write(clone.dir.join("a.txt"), "stashed\n").unwrap();
+        std::fs::write(clone.dir.join("new.txt"), "only in the stash\n").unwrap();
+        stash(&clone, "push").unwrap();
+        commit(&clone.dir, "a.txt", "committed\n");
+        std::fs::write(clone.dir.join("new.txt"), "another\n").unwrap();
+        let message = stash(&clone, "pop").err().unwrap();
+        assert!(message.contains("a.txt") && message.contains("don't drop it yet") && message.contains("new.txt"), "{message}");
+        assert_eq!(stash(&clone, "list").unwrap().len(), 1);
     }
 
     fn stash(clone: &Clone, action: &str) -> Result<Vec<Stash>> {

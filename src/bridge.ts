@@ -419,8 +419,8 @@ export function fileSystem(workspace: Workspace): FileSystem {
 
 /** What checking out a pull request did. `switched` false: the branch and the pull request have both moved
  *  on, so nothing was changed yet. `own`: the branch's commits that aren't in the pull request; `kept`:
- *  the branch they were moved to. */
-export interface PrCheckout { branch: string; switched: boolean; own: number; kept: string | null }
+ *  the branch they were moved to; `problem`: what a hook complained about after the switch. */
+export interface PrCheckout { branch: string; switched: boolean; own: number; kept: string | null; problem: string | null }
 
 export const api = {
   list: async (rootPath: string, path = '') => desktop

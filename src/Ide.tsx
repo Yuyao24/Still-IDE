@@ -2062,21 +2062,23 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       await ownChange(async () => {
         const done = await api.checkoutPr(workspace.root, number, keep)
-        const commits = done.own === 1 ? '1 commit' : done.own + ' commits'
+        const extra = done.own === 1 ? '1 commit that isn\u2019t' : done.own + ' commits that aren\u2019t'
         if (!done.switched) {
           setDialog({
             title: 'Update ' + done.branch + '?',
-            description: 'Pull request #' + number + ' has new commits, and your branch ' + done.branch + ' has ' + commits + ' that ' + (done.own === 1 ? 'isn\u2019t' : 'aren\u2019t') + ' in it. Updating moves yours to a separate branch, so nothing is lost.',
-            label: 'Update and keep mine', action: () => { void checkoutPr(number, 'latest') },
+            description: 'Pull request #' + number + ' has changed, and your branch ' + done.branch + ' has ' + extra + ' in it: made here, or replaced by the author. Updating keeps ' + (done.own === 1 ? 'it' : 'them') + ' in a separate branch, so nothing is lost.',
+            label: 'Update', action: () => { void checkoutPr(number, 'latest') },
             secondary: { label: 'Switch without updating', action: () => { void checkoutPr(number, 'mine') } },
           })
           return
         }
         notify('Switched to ' + done.branch + ' (pull request #' + number + ').'
-          + (done.kept ? ' Your ' + commits + ' ' + (done.own === 1 ? 'is' : 'are') + ' in the branch ' + done.kept + '.' : done.own ? ' It has ' + commits + ' that ' + (done.own === 1 ? 'isn\u2019t' : 'aren\u2019t') + ' in the pull request.' : ''))
-        await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
-      })
-    } catch (error) { notify(error) } finally { setGitBusy(false) }
+          + (done.kept ? ' The ' + extra + ' in it ' + (done.own === 1 ? 'is' : 'are') + ' now in the branch ' + done.kept + '.' : done.own ? ' It has ' + extra + ' in the pull request.' : '')
+          + (done.problem ? ' A Git hook reported a problem: ' + done.problem : ''))
+      }).catch(notify)
+      // After a failure too: Git may have switched before it failed.
+      await ownChange(async () => { await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true) })
+    } finally { setGitBusy(false) }
   }
   // Files changed on disk under the open tabs (another program, a script, Git).
   const looking = useRef(false)

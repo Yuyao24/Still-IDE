@@ -30,14 +30,14 @@ test('a pull request isn’t checked out over unsaved changes', async ({ page })
   expect(await calls(page, 'git_checkout_pr')).toBe(0)
 })
 
-for (const [button, message] of [['Update and keep mine', 'Your 2 commits are in the branch pr-7-mine.'], ['Switch without updating', 'It has 2 commits that aren’t in the pull request.']]) {
+for (const [button, message] of [['Update', 'The 2 commits that aren’t in it are now in the branch pr-7-earlier.'], ['Switch without updating', 'It has 2 commits that aren’t in the pull request.']]) {
   test('commits of one’s own on a pull request that moved on: ' + button, async ({ page }) => {
     await page.evaluate(() => { window.diverged = true })
     await checkOut(page)
     const dialog = page.getByRole('dialog', { name: 'Update pr-7?' })
     await expect(dialog).toContainText('your branch pr-7 has 2 commits that aren’t in it')
     expect('a.py' in await disk(page)).toBe(true)
-    await dialog.getByRole('button', { name: button }).click()
+    await dialog.getByRole('button', { name: button, exact: true }).click()
     await expect(page.getByText(message)).toBeVisible()
     await expect(page.locator('.tab')).toHaveCount(1)
   })
