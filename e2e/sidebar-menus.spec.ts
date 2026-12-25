@@ -322,6 +322,29 @@ test.describe('desktop', () => {
     expect(await called(page, 'rename_path')).toHaveLength(2)
   })
 
+  test('moving a file with the keys keeps what is typed meanwhile in a file that imports it', async ({ page }) => {
+    await start(page, { 'src/a.py': 'import helper\n', 'helper.py': 'x = 1\n', 'new.txt': 'n\n', 'lib/b.py': 'import helper\n' })
+    // Reading the project takes a while, as it does in a big one.
+    await page.evaluate(() => {
+      const tauri = (window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, args: object) => Promise<unknown> } }).__TAURI_INTERNALS__
+      const invoke = tauri.invoke
+      tauri.invoke = async (command, args) => { if (command === 'read_file') await new Promise(resolve => setTimeout(resolve, 1200)); return invoke(command, args) }
+    })
+    await row(page, 'helper.py').focus()
+    await page.keyboard.press('Control+x')
+    await row(page, 'src').focus()
+    await page.keyboard.press('Control+v')
+    await page.locator('.pane.is-current .cm-content').click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('typed = 1')
+    const dialog = page.getByRole('dialog', { name: 'Move helper.py' })
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused()
+    await dialog.getByRole('button', { name: 'Move and update imports' }).click()
+    await expect(page.getByText('couldn’t be changed')).toBeVisible()
+    await expect(page.locator('.pane.is-current .cm-content')).toContainText('typed = 1')
+    expect(await page.evaluate(() => window.disk['lib/b.py'])).not.toBe('import helper\n')
+  })
+
   test('what a maximised sidebar opens comes to the front', async ({ page }) => {
     await start(page)
     await row(page, 'new.txt').focus()

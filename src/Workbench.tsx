@@ -106,7 +106,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
             if (dot > slash + 1) event.target.setSelectionRange(slash + 1, dot)
           }} />}
         <div className="mt-3 flex justify-end gap-2">
-          <button type="button" className="text-btn" onClick={close} autoFocus={dialog.input === undefined && !dialog.secondary}>Cancel</button>
+          <button type="button" className="text-btn" onClick={close} autoFocus={dialog.input === undefined}>Cancel</button>
           {dialog.secondary && <button type="button" className="text-btn" onClick={() => { close(); dialog.secondary!.action() }}>{dialog.secondary.label}</button>}
           <button type="submit" className={'text-btn primary' + (dialog.danger ? ' danger' : '')} disabled={dialog.input !== undefined && !value.trim()}>
             {dialog.danger && <Icon glyph={Trash2} size={13} />}{dialog.label}

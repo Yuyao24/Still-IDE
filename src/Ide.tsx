@@ -1140,6 +1140,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const key = (indexed ? 'staged:' : 'working:') + change.path
       const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff, staged: indexed }
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
+      uncover()
       activate(key)
     } catch (error) { notify(error) }
   }
@@ -1358,8 +1359,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   function finishMove(entry: Entry, to: string, updates: ImportUpdate[]) {
+        if (moving.current.has(entry.path)) return
         // Pending pane text lands in its tab before the tab follows the file to its new path.
-        const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/')).map(tab => tab.path))
+        const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/') || updates.some(update => update.path === tab.path)).map(tab => tab.path))
         if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
         moving.current.add(entry.path)
         void fs.rename(entry.path, to).finally(() => moving.current.delete(entry.path)).then(async () => {
@@ -1382,9 +1384,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           let failed = 0
           for (const update of updates) {
             const open = tabsRef.current.find(tab => !tab.diff && (tab.path === update.path || moved(tab.path) === update.path))
+            // Typed in since its new imports were worked out: what was typed stays, and the imports are left.
+            if (open && open.contents !== update.before) { failed++; continue }
             const dirty = open && open.contents !== open.saved
             try { if (!dirty) await fs.save(update.path, update.after, open?.saved ?? update.before) } catch { failed++; continue }
-            if (open) commitTabs(previous => previous.map(tab => tab.id === open.id || tab.id === update.path ? { ...tab, contents: update.after, saved: dirty ? tab.saved : update.after } : tab))
+            if (open) commitTabs(previous => previous.map(tab => (tab.id === open.id || tab.id === update.path) && tab.contents === update.before ? { ...tab, contents: update.after, saved: dirty ? tab.saved : update.after } : tab))
           }
           if (updates.length) { tellServers(updates.map(update => ({ path: update.path, type: 'changed' as const }))); notify(`Updated imports in ${updates.length - failed} file${updates.length - failed === 1 ? '' : 's'}${failed ? `; ${failed} couldn’t be changed` : ''}.`) }
           void refreshGit()
