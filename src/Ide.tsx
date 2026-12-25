@@ -6,12 +6,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { Terminal as Xterm } from '@xterm/xterm'
 import {
   Check, ChevronLeft, ChevronRight, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
-  FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, House, Moon, Package,  Pencil, Play, Plus,
-  RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, Sun, TerminalSquare, Trash2, WrapText, X,
+  FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, History, House, Moon, Package,  Pencil, Play, Plus,
+  RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, ClipboardPaste, Eraser, MessageSquareText, TextSelect, Sun, TerminalSquare, Trash2, WrapText, X,
   Camera, Eye, PenLine, LayoutGrid, Maximize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
 } from 'lucide-react'
 import {
-  agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
+  agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
   type Branches, type Change, type Commit, type Diagnostic, type Diff, type Entry, type FileStamp, type GitStatus, type JobEvent, type Packages, type Runtimes,
   type SshHost, type SshOverview, type Workspace,
   tex, type TexResult,
@@ -27,6 +27,7 @@ import { PanelBoundary } from './ErrorScreen'
 import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
 import { Notebook } from './Notebook'
 import { PullRequests } from './PullRequests'
+import { DeletedFiles } from './DeletedFiles'
 import { GitGraph } from './GitGraph'
 import { MergeEditor, conflictCount } from './MergeEditor'
 import { spellHook } from './spell'
@@ -43,6 +44,10 @@ import type { OpenOptions } from './Home'
 import { Explorer, PackagesPanel, Palette, SourceControl, isVirtual, symbolsFor, type PaletteItem } from './Panels'
 import { HostDialog, OpenRemoteDialog, RemotePanel, blankHost } from './Remote'
 import { SearchPanel } from './Search'
+import { BranchMenu } from './BranchMenu'
+import { NewFileWindow } from './NewFileWindow'
+import { copyName, ignoreLine } from './newFile'
+import { changeMenu, fileMenu, grouped, tabMenu, type FileActions } from './menus'
 import type { SettingsSection } from './SettingsView'
 import { useSettings } from './settings'
 import { StillMark } from './Mark'
@@ -242,7 +247,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // Errors found while typing in the active file (syntax errors, undefined names, compiler results).
   const [live, setLive] = useState<{ path: string; issues: LiveIssue[] } | null>(null)
   const [heads, setHeads] = useState<Record<string, string | null>>({})
-  const [searchSeed, setSearchSeed] = useState<{ query: string; key: number } | null>(null)
+  const [searchSeed, setSearchSeed] = useState<{ query: string; key: number; folder?: string } | null>(null)
   const [job, setJob] = useState<Job | null>(null)
   const [runningRequest, setRunningRequest] = useState(false)
   const [jobReady, setJobReady] = useState(!desktop)
@@ -260,6 +265,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [palette, setPalette] = useState<string | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
+  const [newFileIn, setNewFileIn] = useState<{ folder: string; text?: string } | null>(null)
+  // The file or folder that Cut or Copy picked up in the sidebar, for Paste.
+  const [clip, setClip] = useState<{ entry: Entry; cut: boolean } | null>(null)
+  const copies = useRef(Promise.resolve())
+  const moving = useRef(new Set<string>())
+  const [chatQuote, setChatQuote] = useState<string | null>(null)
   const [editingHost, setEditingHost] = useState<SshHost | null>(null)
   const [remoteHost, setRemoteHost] = useState<SshHost | null>(null)
   const [searchFocus, setSearchFocus] = useState(0)
@@ -319,7 +330,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [resizing, setResizing] = useState(false)
   const [overview, setOverview] = useState(false)
   // Fullscreen Files and Git (opened from the overview, like the journal and the canvas).
-  const [fullView, setFullView] = useState<'files' | 'git' | 'history' | 'pulls' | 'graph' | 'merge' | null>(null)
+  const [fullView, setFullView] = useState<'files' | 'git' | 'history' | 'deleted' | 'pulls' | 'graph' | 'merge' | null>(null)
   const [mergeFor, setMergeFor] = useState<string | null>(null)
   // History of one file: versions kept on each save (local) and the commits that changed it.
   const [historyFor, setHistoryFor] = useState<{ path: string; tab: 'local' | 'commits' } | null>(null)
@@ -1169,6 +1180,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else setSelected(path)
   }
 
+  /** These open in the Database tab, never beside other files. */
+  const isDatabase = (path: string) => /\.(db|sqlite|sqlite3|db3)$/i.test(path) && desktop && !remote
   function expandParents(path: string) {
     const ancestors: string[] = []
     for (let parent = parentPath(path); parent; parent = parentPath(parent)) ancestors.push(parent)
@@ -1180,7 +1193,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   async function openFile(path: string) {
     const id = generation.current
     // A SQLite file opens in the Database tab.
-    if (/\.(db|sqlite|sqlite3|db3)$/i.test(path) && desktop && !remote) { setDbFocus(previous => ({ path, nonce: (previous?.nonce ?? 0) + 1 })); showDrawer('database'); return }
+    if (isDatabase(path)) { setDbFocus(previous => ({ path, nonce: (previous?.nonce ?? 0) + 1 })); showDrawer('database'); return }
     if (tabsRef.current.some(tab => tab.id === path)) {
       activate(path)
       const jump = pendingJump.current
@@ -1235,6 +1248,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const key = (indexed ? 'staged:' : 'working:') + change.path
       const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff, staged: indexed }
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
+      uncover()
       activate(key)
     } catch (error) { notify(error) }
   }
@@ -1330,7 +1344,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: target.path, text: 'Edited ' + fileName(target.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      if (!remote && !workspace.sample) void history.save(workspace.root, target.path, target.contents, target.everSensitive !== false).catch(() => {})
+      if (!remote && !workspace.sample) void history.save(workspace.root, target.path, target.contents, target.everSensitive !== false, base).catch(() => {})
       tellServers([{ path: target.path, type: 'changed' }])
       if (docKind(target.path) === 'tex') compileTex(target.path)
       testsAfterSave(target.path)
@@ -1418,19 +1432,23 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return () => removeEventListener('blur', blur)
   }, [settings.autoSave])
 
-  function newFile(folder = '') {
+  /** Closes what fills the window (a full view, the maximized sidebar), so what opens next is seen. */
+  function uncover() { setFullView(null); setMaximized(previous => previous === 'side' ? null : previous) }
+
+  /** `text`: what the file will hold, when that is already known (an assistant's message). */
+  function newFile(folder = '', text?: string) { setNewFileIn({ folder, text }) }
+  async function makeFile(path: string, text: string) {
     const id = generation.current
-    setDialog({
-      title: 'New file', description: 'Enter a path relative to the ' + (remote ? 'remote folder.' : 'workspace.'), input: folder ? folder + '/' : '', label: 'Create file',
-      action: path => { void fs.create(path).then(async () => {
-        if (generation.current !== id) return
-        // New files start from a template that fits their name (a Java class with its package, a test…).
-        const template = fileTemplate(path)
-        if (template) await fs.save(path, template, '').catch(() => {})
-        await openFile(path)
-        void refreshFiles(new Set([...latest.current.expanded, parentPath(path)].filter(Boolean)), id)
-        void refreshGit(id)
-      }).catch(notify) },
+    await createFile(path)
+    if (generation.current !== id) return
+    if (text) await fs.save(path, text, '').catch(notify)
+    // The window has done its part and closes; the file opens behind it.
+    uncover()
+    void openFile(path).then(() => {
+      const folders: string[] = []
+      for (let folder = parentPath(path); folder; folder = parentPath(folder)) folders.push(folder)
+      void refreshFiles(new Set([...latest.current.expanded, ...folders]), id)
+      void refreshGit(id)
     })
   }
 
@@ -1456,9 +1474,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   /** Moves or renames a file or folder; if code imports it, offers to update those imports too. */
   async function moveEntry(entry: Entry, to: string) {
-    if (!to || to === entry.path) return
+    // The same move asked for twice, before the first is done.
+    if (!to || to === entry.path || moving.current.has(entry.path)) return
     if (to.startsWith(entry.path + '/')) { notify('A folder can’t move inside itself.'); return }
     let updates: ImportUpdate[] = []
+    moving.current.add(entry.path)
     if (settings.updateImports && (entry.directory || /\.(py|java|m?[jt]sx?|c[jt]s)$/.test(entry.path))) {
       try {
         const files = (await fs.files()).filter(item => !item.directory).map(item => item.path)
@@ -1466,6 +1486,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         updates = await importUpdatesForMove(files, read, entry.path, to, entry.directory)
       } catch (error) { console.warn('Working out import changes failed', error) }
     }
+    moving.current.delete(entry.path)
     const verb = parentPath(to) === parentPath(entry.path) ? 'Rename' : 'Move'
     if (!updates.length) { finishMove(entry, to, []); return }
     const others = updates.filter(update => update.path !== to && !update.path.startsWith(to + '/'))
@@ -1480,10 +1501,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   function finishMove(entry: Entry, to: string, updates: ImportUpdate[]) {
+        if (moving.current.has(entry.path)) return
         // Pending pane text lands in its tab before the tab follows the file to its new path.
-        const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/')).map(tab => tab.path))
+        const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/') || updates.some(update => update.path === tab.path)).map(tab => tab.path))
         if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
-        void ownChange(() => fs.rename(entry.path, to).then(async () => {
+        moving.current.add(entry.path)
+        void ownChange(() => fs.rename(entry.path, to).finally(() => moving.current.delete(entry.path)).then(async () => {
           const moved = (path: string) => path === entry.path ? to : path.startsWith(entry.path + '/') ? to + path.slice(entry.path.length) : null
           commitTabs(previous => previous.map(tab => {
             const next = moved(tab.path)
@@ -1492,6 +1515,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           // The new path is judged too; the flag can only stay or become true.
           for (const tab of tabsRef.current) { const next = moved(tab.path); if (next && !tab.diff) void markIfSensitive(next) }
           setSelected(previous => moved(previous) ?? previous)
+          // What was cut has been moved, so it can't be pasted again.
+          setClip(previous => { const next = previous && moved(previous.entry.path); return previous?.cut && previous.entry.path === entry.path && parentPath(to) !== parentPath(entry.path) ? null : previous && next ? { ...previous, entry: { ...previous.entry, path: next, name: fileName(next) } } : previous })
+          setSearchSeed(previous => { const next = previous?.folder && moved(previous.folder); return previous && next ? { ...previous, folder: next } : previous })
           setExpanded(previous => new Set([...previous].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           void refreshFiles(new Set([...latest.current.expanded].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           tellServers([{ path: entry.path, type: 'deleted' }, { path: to, type: 'created' }])
@@ -1500,9 +1526,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           let failed = 0
           for (const update of updates) {
             const open = tabsRef.current.find(tab => !tab.diff && (tab.path === update.path || moved(tab.path) === update.path))
+            // Typed in since its new imports were worked out: what was typed stays, and the imports are left.
+            if (open && open.contents !== update.before) { failed++; continue }
             const dirty = open && open.contents !== open.saved
             try { if (!dirty) await fs.save(update.path, update.after, open?.saved ?? update.before) } catch { failed++; continue }
-            if (open) commitTabs(previous => previous.map(tab => tab.id === open.id || tab.id === update.path ? { ...tab, contents: update.after, saved: dirty ? tab.saved : update.after } : tab))
+            if (open) commitTabs(previous => previous.map(tab => (tab.id === open.id || tab.id === update.path) && tab.contents === update.before ? { ...tab, contents: update.after, saved: dirty ? tab.saved : update.after } : tab))
           }
           if (updates.length) { tellServers(updates.map(update => ({ path: update.path, type: 'changed' as const }))); notify(`Updated imports in ${updates.length - failed} file${updates.length - failed === 1 ? '' : 's'}${failed ? `; ${failed} couldn’t be changed` : ''}.`) }
           void refreshGit()
@@ -1517,6 +1545,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const unsaved = affected().filter(dirty)
     const run = () => {
       void ownChange(() => fs.remove(entry.path).then(() => {
+        forgetPath(entry.path)
         closeTabs(tabsRef.current.filter(tab => !tab.diff && (tab.path === entry.path || tab.path.startsWith(entry.path + '/'))))
         void refreshFiles()
         void refreshGit()
@@ -1531,34 +1560,189 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else run()
   }
 
+  /** A file or folder is gone: it can't be pasted, or searched in, any more. */
+  function forgetPath(path: string) {
+    const gone = (item: string) => item === path || item.startsWith(path + '/')
+    setClip(previous => previous && gone(previous.entry.path) ? null : previous)
+    setSearchSeed(previous => previous?.folder && gone(previous.folder) ? { ...previous, folder: '' } : previous)
+  }
+
+  const closeMenu = useCallback(() => setMenu(null), [])
   function copyText(text: string) { void clipboard.write(text).then(() => notify('Copied ' + text)).catch(notify) }
   const absolute = (path: string) => {
     const separator = workspace.root.includes('\\') ? '\\' : '/'
     return path ? workspace.root.replace(/[\\/]$/, '') + separator + path.split('/').join(separator) : workspace.root
   }
 
+  /** Copies a file or folder into `folder`, under a free name if its own is taken there. */
+  function copyInto(entry: Entry, folder: string) {
+    const id = generation.current
+    // One at a time: each has to see the names the ones before it took.
+    copies.current = copies.current.then(() => copyOne(entry, folder, id))
+  }
+  async function copyOne(entry: Entry, folder: string, id: number) {
+    if (generation.current !== id) return
+    const flush = flushPendingFor(tabsRef.current.map(tab => tab.path).filter(path => path === entry.path || path.startsWith(entry.path + '/')))
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    try {
+      if (entry.directory && (folder === entry.path || folder.startsWith(entry.path + '/'))) throw new Error('A folder can’t be copied into itself.')
+      const name = copyName(entry.name, entry.directory, (await fs.list(folder)).map(item => item.name))
+      const unsaved = tabsRef.current.some(tab => !tab.diff && dirty(tab) && (tab.path === entry.path || tab.path.startsWith(entry.path + '/')))
+      await fs.copy(entry.path, (folder ? folder + '/' : '') + name)
+      if (generation.current !== id) return
+      if (unsaved) notify('Copied as last saved. Your unsaved changes aren’t in the copy.')
+      if (folder) setExpanded(previous => new Set([...previous, folder]))
+      void refreshFiles(new Set([...latest.current.expanded, folder].filter(Boolean)), id)
+      void refreshGit(id)
+    } catch (error) { if (generation.current === id) notify(error) }
+  }
+  function paste(folder: string) {
+    if (!clip) return
+    const { entry, cut } = clip
+    if (!cut) { copyInto(entry, folder); return }
+    // Cut and pasted: moved, as dragging it there does. (Its imports are looked after too.)
+    void moveEntry(entry, (folder ? folder + '/' : '') + entry.name)
+  }
+
+  /** The file as it was in the last commit beside the file as it is now, unsaved edits included. */
+  async function openSinceCommit(change: Change) {
+    const id = generation.current
+    const flush = flushPendingFor([change.path])
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    try {
+      const open = tabsRef.current.find(tab => tab.path === change.path && !tab.diff)
+      const [before, after] = await Promise.all([
+        desktop ? editorSupport.head(workspace.root, change.original ?? change.path) : api.diff(workspace.root, change, false).then(diff => diff.before),
+        open ? open.contents : fs.read(change.path),
+      ])
+      if (generation.current !== id) return
+      uncover()
+      const key = 'commit:' + change.path
+      const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff: { before: normalize(before ?? ''), after }, staged: false }
+      commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
+      activate(key)
+    } catch (error) { if (generation.current === id) notify(error) }
+  }
+
+  /** What the menus of the sidebar, the tabs and source control all offer for a file or folder. What
+   *  doesn't apply is left out. */
+  function sharedActions(path: string, directory: boolean): FileActions {
+    const change = directory || remote ? undefined : status.changes.find(item => item.path === path)
+    return {
+      history: !directory && desktop && !remote && (() => openHistory(path)),
+      // A file that isn't in the last commit has nothing to compare with.
+      changes: change && change.worktree !== '?' && change.index !== 'A' && !binaryKind(path) && (() => { void openSinceCommit(change) }),
+      copyPath: () => copyText(remote ? (workspace.root + '/' + path).replace(/\/$/, '') : absolute(path)),
+      copyRelative: path !== '' && (() => copyText(path)),
+      reveal: desktop && !remote && (() => { void home.reveal(absolute(directory ? path : parentPath(path))).catch(notify) }),
+    }
+  }
+
+  const keepsDeleted = desktop && !remote && !workspace.file && !workspace.sample
   function explorerMenu(event: ReactMouseEvent, entry: Entry | null) {
     const folder = entry ? (entry.directory ? entry.path : parentPath(entry.path)) : ''
-    const items: MenuEntry[] = []
-    if (entry && !entry.directory) items.push({ label: 'Open', icon: Files, action: () => { void openFile(entry.path) } })
-    items.push({ label: 'New file…', icon: FilePlus2, action: () => newFile(folder) })
-    if (desktop || remote) items.push({ label: 'New folder…', icon: FolderPlus, action: () => newFolder(folder) })
-    if (entry) {
-      items.push('separator',
-        { label: 'Rename…', icon: Pencil, shortcut: 'F2', action: () => renameEntry(entry) },
-        { label: remote ? 'Delete' : 'Move to trash', icon: Trash2, shortcut: 'Del', danger: true, action: () => deleteEntry(entry) })
-    }
-    items.push('separator',
-      { label: 'Copy path', icon: Copy, action: () => copyText(remote ? (workspace.root + '/' + (entry?.path ?? '')).replace(/\/$/, '') : absolute(entry?.path ?? '')) },
-      ...(entry ? [{ label: 'Copy relative path', icon: Copy, action: () => copyText(entry.path) }] : []))
-    if (desktop && !remote) items.push({ label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(absolute(entry?.directory ? entry.path : entry ? parentPath(entry.path) : '')).catch(notify) } })
-    if (!entry) items.push({ label: 'Refresh', icon: RefreshCw, action: () => { void refreshFiles() } })
-    setMenu({ x: event.clientX, y: event.clientY, items })
+    const inFolder = !entry || entry.directory
+    // A single file on its own is the only one shown, so a copy beside it would never be seen.
+    const canCopy = Boolean(entry) && !workspace.file
+    const openAt = (zone: 'right' | 'bottom') => () => { uncover(); void openFileAt(entry!.path, focusedRef.current, zone) }
+    const items = fileMenu({
+      ...sharedActions(entry?.path ?? '', inFolder),
+      ...(!inFolder && { open: () => { uncover(); void openFile(entry.path) }, ...(!isDatabase(entry.path) && { openSide: openAt('right'), openBelow: openAt('bottom') }) }),
+      newFile: () => newFile(folder),
+      newFolder: (desktop || remote) && !workspace.file && (() => newFolder(folder)),
+      search: inFolder && (() => { uncover(); searchFor('', folder) }),
+      // (The dev container's shell starts in the project's folder, wherever it is asked from.)
+      terminal: inFolder && desktop && !containerOn && (() => { uncover(); if (remote) remoteSession(folder); else newSession(undefined, undefined, folder); showDrawer('terminal', true) }),
+      deleted: !entry && keepsDeleted && (() => { uncover(); setFullView('deleted') }),
+      ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => copyInto(entry!, parentPath(entry!.path)) }),
+      ...(entry && { rename: () => renameEntry(entry), trash: () => deleteEntry(entry) }),
+      paste: !workspace.file && (() => paste(folder)),
+      refresh: !entry && (() => { void refreshFiles() }),
+    }, { canPaste: Boolean(clip), permanent: remote, root: !entry })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: entry ? event.currentTarget as HTMLElement : undefined })
   }
 
   function explorerKey(event: ReactKeyboardEvent, entry: Entry) {
+    const key = event.key.toLowerCase()
     if (event.key === 'F2') { event.preventDefault(); renameEntry(entry) }
     else if (event.key === 'Delete' || (event.key === 'Backspace' && event.metaKey)) { event.preventDefault(); deleteEntry(entry) }
+    else if (!workspace.file && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && ['x', 'c', 'v'].includes(key)) {
+      event.preventDefault()
+      if (key === 'v') paste(entry.directory ? entry.path : parentPath(entry.path))
+      else setClip({ entry, cut: key === 'x' })
+    }
+  }
+
+  /** The menu of an open file's tab. A comparison's tab only offers what fits a comparison. */
+  function openTabMenu(event: ReactMouseEvent, tab: Tab) {
+    const entry: Entry = { path: tab.path, name: fileName(tab.path), directory: false }
+    const { history: past, changes, ...shared } = sharedActions(tab.path, false)
+    const items = tabMenu({
+      ...shared, ...(!tab.diff && { history: past }), ...(!tab.diff && !tab.gone && { changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
+      close: () => closeTab(tab),
+      closeOthers: () => closeTabsSafely(() => tabsRef.current.filter(item => item.id !== tab.id), 'Close other tabs?'),
+      closeSaved: closeSavedTabs,
+      openSide: () => splitRight(tab), openBelow: () => splitRight(tab, 'bottom'),
+      show: () => showInSidebar(tab.path),
+    }, tab.id === selected)
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
+  }
+  function showInSidebar(path: string) {
+    showSide('explorer')
+    expandParents(path)
+    // The folders above it may still have to be read.
+    let tries = 0
+    const reveal = () => {
+      const row = [...document.querySelectorAll<HTMLElement>('.slot-side .tree-row')].find(item => item.title === path)
+      if (row) row.scrollIntoView({ block: 'nearest' }); else if (++tries < 20) setTimeout(reveal, 100)
+    }
+    setTimeout(reveal)
+  }
+
+  const previewChange = (change: Change, staged: boolean) => { void api.diff(workspace.root, change, staged).then(diff => setGitPreview({ path: change.path, diff, staged })).catch(notify) }
+  function gitRowMenu(event: ReactMouseEvent, change: Change, staged: boolean, openChanges: () => void) {
+    const untracked = change.worktree === '?'
+    const gone = (staged && change.worktree.trim() ? change.worktree : staged ? change.index : change.worktree) === 'D'
+    const items = changeMenu({
+      ...sharedActions(change.path, false), changes: openChanges,
+      open: !gone && (() => { uncover(); void openFile(change.path) }),
+      stage: () => { void updateStage(change, staged) },
+      ignore: untracked && (() => { void ignorePath(change.path) }),
+      discard: !staged && (() => discard(change)),
+    }, { staged, untracked, busy: Boolean(job) || gitBusy })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
+  }
+  async function ignorePath(path: string) {
+    const file = '.gitignore', line = ignoreLine(path)
+    try {
+      if (tabsRef.current.some(tab => tab.path === file && !tab.diff && dirty(tab))) throw new Error('Save .gitignore first: it has unsaved changes.')
+      const exists = (await fs.list('')).some(entry => entry.name === file)
+      const text = exists ? await fs.read(file) : ''
+      await ownChange(async () => {
+        if (!exists) await fs.create(file)
+        if (!text.split('\n').includes(line)) await fs.save(file, text + (text && !text.endsWith('\n') ? '\n' : '') + line + '\n', text)
+        await refreshOpenTabs(false, undefined, true)
+      })
+      if (!exists) void refreshFiles()
+      await refreshGit()
+    } catch (error) { notify(error) }
+  }
+
+  function terminalMenu(event: ReactMouseEvent, session: TerminalSession, term: Xterm) {
+    const text = term.getSelection()
+    const keys = (key: string) => mod === '⌘' ? mod + '+' + key : mod + '+Shift+' + key
+    const items = grouped([
+      text !== '' && { label: 'Copy', icon: Copy, shortcut: keys('C'), action: () => { void clipboard.write(text).catch(notify); term.focus() } },
+      !session.exited && { label: 'Paste', icon: ClipboardPaste, shortcut: keys('V'), action: () => { void clipboard.read().then(pasted => { if (pasted) term.paste(pasted); term.focus() }).catch(notify) } },
+      { label: 'Select all', icon: TextSelect, action: () => { term.selectAll(); term.focus() } },
+    ], [
+      text.trim() !== '' && { label: 'Ask the assistant about this', icon: MessageSquareText, action: () => { setChatQuote(text); setRightOpen(true); if (focusMode) setFocusMode(false); if (maximized) setMaximized(null) } },
+    ], [
+      { label: 'Clear', icon: Eraser, action: () => { term.clear(); term.focus() } },
+      { label: 'New terminal', icon: Plus, shortcut: mod + '+Shift+`', action: () => { if (remote) remoteSession(); else newSession() } },
+      { label: 'Close this terminal', icon: X, action: () => closeSession(session.id) },
+    ])
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 270, onLeave: () => term.focus() })
   }
 
   function toggleFolder(path: string) {
@@ -1683,9 +1867,22 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     notify(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
   }
 
-  function searchFor(query: string) {
-    setSearchSeed(previous => ({ query, key: (previous?.key ?? 0) + 1 }))
+  /** A deleted file is back: shown in the tree and opened. */
+  async function restoredFile(path: string, from: string) {
+    uncover()
+    const folders: string[] = []
+    for (let parent = parentPath(path); parent; parent = parentPath(parent)) folders.push(parent)
+    setExpanded(previous => new Set([...previous, ...folders]))
+    void refreshFiles(new Set([...latest.current.expanded, ...folders]))
+    void refreshGit()
+    reloadFromDisk()
+    await openFile(path)
+    notify(path === from ? fileName(path) + ' is back in ' + (parentPath(path) || workspace.name) + '.' : fileName(from) + ' was restored as ' + path + '.')
+  }
+
+  function searchFor(query: string, folder = '') {
     showSide('search')
+    setSearchSeed(previous => ({ query, folder, key: (previous?.key ?? 0) + 1 }))
   }
 
   /** F12 / Ctrl+click: jump to where the word under the caret is defined, in this file or elsewhere in the project. */
@@ -2040,11 +2237,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   function showSide(side: Side, toggle = false) {
     setLastSide(side)
-    setSidebar(previous => toggle && previous === side ? null : side)
-    if (side === 'search') setSearchFocus(value => value + 1)
+    // Nothing of the sidebar shows beside a maximized editor or terminal, so asking for it brings the window back.
+    const hidden = Boolean(maximized) && maximized !== 'side'
+    if (hidden) setMaximized(null)
+    setSidebar(previous => toggle && previous === side && !hidden ? null : side)
+    // Only "Search in this folder" keeps to one folder; asked for any other way, it is the whole project again.
+    if (side === 'search') { setSearchFocus(value => value + 1); setSearchSeed(previous => previous?.folder ? { ...previous, folder: '' } : previous) }
   }
 
-  function newSession(sshHost?: SshHost, remotePath?: string) {
+  /** `folder`: where a shell on this computer starts, relative to the project. */
+  function newSession(sshHost?: SshHost, remotePath?: string, folder = '') {
     const id = crypto.randomUUID()
     const shellName = (settings.terminalShell || runtimes?.shell || 'shell').split(/[\\/]/).at(-1)!.replace(/\.exe$/i, '')
     const inContainer = !sshHost && containerOn
@@ -2052,17 +2254,17 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const base = sshHost ? sshHost.name : inContainer ? 'container' : shellName
     const taken = sessionsRef.current.filter(item => item.label === base || item.label.startsWith(base + ' ')).length
     const label = taken ? base + ' ' + (taken + 1) : base
-    const session: TerminalSession = sshHost ? { id, label, ssh: sshHost.id, remotePath } : inContainer ? { id, label, container: true } : { id, label }
+    const session: TerminalSession = sshHost ? { id, label, ssh: sshHost.id, remotePath } : inContainer ? { id, label, container: true } : { id, label, cwd: folder ? absolute(folder) : undefined }
     sessionsRef.current = [...sessionsRef.current, session]
     setSessions(sessionsRef.current)
     setActiveSession(id)
     return session
   }
 
-  function remoteSession() {
+  function remoteSession(folder = '') {
     const hostId = workspace.remote!
     const id = crypto.randomUUID()
-    const session: TerminalSession = { id, label: workspace.hostName ?? 'ssh', ssh: hostId, remotePath: workspace.root }
+    const session: TerminalSession = { id, label: workspace.hostName ?? 'ssh', ssh: hostId, remotePath: workspace.root + (folder ? '/' + folder : '') }
     sessionsRef.current = [...sessionsRef.current, session]
     setSessions(sessionsRef.current)
     setActiveSession(id)
@@ -2588,7 +2790,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         void ownChange(() => api.discard(workspace.root, change).then(async () => {
           await refreshGit()
           void refreshFiles()
-          if (untracked) closeTabs(openTabs())
+          if (untracked) { forgetPath(change.path); closeTabs(openTabs()) }
           commitTabs(previous => previous.filter(tab => !(tab.diff && !tab.compare && tab.path === change.path && !tab.staged)))
           await refreshOpenTabs(false, undefined, true)
         })).catch(notify).finally(() => setGitBusy(false))
@@ -2597,9 +2799,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   async function branchMenu(event: ReactMouseEvent) {
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const from = event.currentTarget as HTMLElement
+    const box = from.getBoundingClientRect()
     let branches: Branches = { current: status.branch, local: status.branch ? [status.branch] : [], remote: [] }
-    if (desktop) try { branches = await api.branches(workspace.root) } catch (error) { notify(error); return }
+    let url = ''
+    if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify(error); return }
     const checkout = (branch: string, create = false) => {
       if (tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) { notify('Save or close modified files before switching branches.'); return }
       setGitBusy(true)
@@ -2607,14 +2811,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
       })).catch(notify).finally(() => setGitBusy(false))
     }
-    const items: MenuEntry[] = [
-      { label: 'Create branch…', icon: Plus, action: () => setDialog({ title: 'Create branch', description: 'Creates a branch from the current commit and switches to it.', input: '', placeholder: 'feature/new-idea', inputLabel: 'Branch name', label: 'Create and switch', action: name => checkout(name, true) }) },
-      'separator',
-      ...branches.local.slice(0, 20).map(name => ({ label: name, icon: name === branches.current ? Check : GitBranch, disabled: name === branches.current, action: () => checkout(name) })),
-    ]
-    const remotes = branches.remote.filter(name => !branches.local.includes(name.split('/').slice(1).join('/'))).slice(0, 12)
-    if (remotes.length) items.push('separator', ...remotes.map(name => ({ label: name, icon: GitPullRequestArrow, action: () => checkout(name) })))
-    setMenu({ x: box.left, y: box.bottom + 4, items })
+    const create = (name: string) => setDialog({ title: 'Create branch', description: 'Creates a branch from the current commit and switches to it.', input: name.replace(/\s+/g, '-'), placeholder: 'feature/new-idea', inputLabel: 'Branch name', label: 'Create and switch', action: name => checkout(name, true) })
+    const at = { x: box.left, y: box.bottom + 4 }
+    setMenu({ ...at, items: [], panel: onClose => <BranchMenu {...at} from={from} branches={branches} remoteLabel={/github\.com[:/]/i.test(url) ? 'On GitHub' : 'On the remote'} onCheckout={checkout} onCreate={create} onClose={onClose} /> })
   }
 
   function gitAction(action: 'commit' | 'pull' | 'push' | 'fetch') {
@@ -2905,6 +3104,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || dialog || menu) return
+      // Ctrl+Shift+V pastes in a terminal.
+      if (event.shiftKey && event.key.toLowerCase() === 'v' && (event.target as Element | null)?.closest?.('.xterm')) return
       if (overlayOpen('.settings-backdrop, .sheet')) return
       const key = event.key.toLowerCase()
       const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y'].includes(key)
@@ -2949,7 +3150,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (key === 's') void (event.shiftKey ? saveAllCommand() : saveNow(active)).catch(notify)
       if (key === 'o') { if (event.shiftKey) chooseFile(); else chooseFolder() }
       if (key === 'enter') void run(event.shiftKey)
-      if (key === 'b') { if (focusMode) setFocusMode(false); setSidebar(value => value ? null : lastSide) }
+      if (key === 'b') { if (focusMode) setFocusMode(false); if (maximized && maximized !== 'side') showSide(lastSide); else setSidebar(value => value ? null : lastSide) }
       if (key === 'j') {
         if (focusMode) { setFocusMode(false); showDrawer('terminal', true) }
         else if (drawerOpen) setDrawerOpen(false)
@@ -3140,6 +3341,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     { id: 'folder', label: 'Open folder', shortcut: mod + '+O', icon: FolderOpen, action: chooseFolder },
     { id: 'open-file', label: 'Open a single file', shortcut: mod + '+Shift+O', icon: FileText, action: chooseFile },
     ...(workspace.file ? [{ id: 'whole-folder', label: 'Open this file’s folder as a project', icon: FolderOpen, action: openFolderAsProject }] : []),
+    ...(keepsDeleted ? [{ id: 'deleted-files', label: 'Deleted files…', icon: History, action: () => setFullView('deleted') }] : []),
     { id: 'symbols', label: 'Go to symbol in project', shortcut: mod + '+T', icon: Search, action: () => openPalette('#') },
     ...(!remote ? [
       { id: 'stash', label: 'Git: stash changes', icon: GitBranch, action: stashChanges },
@@ -3362,7 +3564,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // is 0px. Keeping the track count fixed lets the browser animate the widths, so islands slide in and out.
   const gap = frame.width <= 720 ? 12 : 20
   const rightTrack = Math.min(rightWidth, Math.max(260, frame.width * 0.4))
-  const sideTrack = sidebar && (!maximized || maximized === 'side') ? workspaceWidth + gap : 0
+  const sideShown = Boolean(sidebar) && (!maximized || maximized === 'side')
+  const sideTrack = sideShown ? workspaceWidth + gap : 0
   const columns = maximized === 'side' ? 'minmax(0, 1fr) 0px 0px 0px'
     : [sideTrack + 'px', 'minmax(0, 1fr)', (showRight && !maximized ? rightTrack + gap : 0) + 'px', '0px'].join(' ')
   const rows = maximized === 'terminal' ? '0px minmax(0, 1fr)' : 'minmax(0, 1fr) ' + (drawerOpen && !maximized ? actualDrawerHeight + gap : 0) + 'px'
@@ -3637,14 +3840,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <Icon glyph={edge.side === 'left' ? ChevronRight : ChevronLeft} size={14} />
     </button>}
     <div className={'bench' + (resizing ? ' is-resizing' : '') + (unfocusing ? ' is-unfocusing' : '') + (maximized ? ' max-' + maximized : '') + (focusMode && focusOutput ? ' with-output' : '') + (maximized === 'editor' || (!sidebar && !showGraph && !drawerOpen && !showChat) ? ' solo' : '')} style={{ gridTemplateColumns: focusMode ? undefined : columns, gridTemplateRows: focusMode ? undefined : rows }}>
-      <div className={'slot slot-side' + (sidebar ? ' is-open' : '')} aria-hidden={!sidebar || undefined}>
-      {sideMounted && <aside className="island side tall" style={{ width: maximized === 'side' ? undefined : workspaceWidth }} aria-label={sideItems.find(item => item.key === shownSide)?.label + ' island'} inert={!sidebar || undefined}>
-        <nav className="side-views" role="tablist" aria-label="Sidebar views">
-          {sideItems.map(item => <button key={item.key} type="button" role="tab" aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
+      <div className={'slot slot-side' + (sideShown ? ' is-open' : '')} aria-hidden={!sideShown || undefined}>
+      {sideMounted && <aside className="island side tall" style={{ width: maximized === 'side' ? undefined : workspaceWidth }} aria-label={sideItems.find(item => item.key === shownSide)?.label + ' island'} inert={!sideShown || undefined}>
+        <nav className="side-views">
+          <div className="side-tabs" role="tablist" aria-label="Sidebar views">{sideItems.map(item => <button key={item.key} type="button" role="tab" aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
             onClick={() => showSide(item.key)} data-tip={item.label + ' · ' + mod + '+' + item.keys} aria-label={item.label}>
-            <Icon glyph={item.glyph} size={14} /><span>{item.label}</span>{item.key === 'git' && status.changes.length > 0 && <span className="nav-count">{Math.min(status.changes.length, 99)}</span>}
-          </button>)}
-          <span className="flex-1" />
+            <Icon glyph={item.glyph} size={14} />{item.key === 'git' && status.changes.length > 0 && <span className="nav-count">{Math.min(status.changes.length, 99)}</span>}
+          </button>)}</div>
           <IconButton glyph={X} label={'Hide the sidebar (' + mod + '+B)'} onClick={() => setSidebar(null)} className="side-close" />
         </nav>
         <div className="side-body" key={'side-' + shownSide}>
@@ -3653,9 +3855,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           onOpen={path => { void openFile(path) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
           onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />}
-        {shownSide === 'search' && <SearchPanel search={fs.search} remote={remote} focusKey={searchFocus} seed={searchSeed} onOpen={(path, line, column, length) => jumpTo({ path, line, column, length })} />}
+        {shownSide === 'search' && <SearchPanel search={fs.search} remote={remote} focusKey={searchFocus} seed={searchSeed} onClear={() => setSearchSeed(null)} onOpen={(path, line, column, length) => jumpTo({ path, line, column, length })} />}
         {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
-          onDiff={(change, index) => { void openDiff(change, index) }} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
+          onDiff={(change, index) => { void openDiff(change, index) }} onContext={(event, change, index) => gitRowMenu(event, change, index, () => { void openDiff(change, index) })} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
           onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
         {shownSide === 'packages' && <PackagesPanel key={workspace.root} state={packageState} busy={Boolean(job)} onOpen={path => { void openFile(path) }}
@@ -3675,20 +3877,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
-              onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, items: [
-                { label: 'Close', icon: X, shortcut: mod + '+W', action: () => closeTab(tab) },
-                { label: 'Close others', action: () => closeTabsSafely(() => tabsRef.current.filter(item => item.id !== tab.id), 'Close other tabs?') },
-                { label: 'Close saved tabs', action: closeSavedTabs },
-                'separator',
-                { label: 'Open to the side', icon: Columns2, shortcut: tab.id === selected ? mod + '+\\' : undefined, action: () => splitRight(tab) },
-                { label: 'Open below', icon: Rows2, action: () => splitRight(tab, 'bottom') },
-                ...(!remote && desktop && !tab.diff ? [{ label: 'History of this file…', action: () => openHistory(tab.path) }] : []),
-                { label: 'Copy relative path', icon: Copy, action: () => copyText(tab.path) },
-                ...(desktop && !remote ? [{ label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(absolute(parentPath(tab.path))).catch(notify) } }] : []),
-              ] }) }}>
+              onContextMenu={event => { event.preventDefault(); openTabMenu(event, tab) }}>
               <button role="tab" type="button" id={'file-tab-' + index} aria-controls="editor-panel" aria-selected={tab.id === selected} className="tab-select"
                 title={tab.path} onClick={() => { if (!suppressTabClick.current) activate(tab.id) }}
                 onKeyDown={event => {
+                  if (event.key === 'F2' && !tab.diff && !tab.gone) { event.preventDefault(); renameEntry({ path: tab.path, name: fileName(tab.path), directory: false }); return }
                   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
                   event.preventDefault()
                   const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowLeft' ? tabs.length - 1 : 1)) % tabs.length
@@ -3769,7 +3962,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
             <PanelBoundary name="Assistant"><Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
-              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} /></PanelBoundary>
+              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} quote={chatQuote} onQuoted={() => setChatQuote(null)} onNewFile={text => newFile('', text)} notify={notify} onMenu={(event, items, onLeave) => setMenu({ x: event.clientX, y: event.clientY, items, width: 210, onLeave })} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} /></PanelBoundary>
           </div>}
         </div>
       </aside>}
@@ -3808,7 +4001,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           </div>
         </div>
         <div className="drawer-body">
-          <PanelBoundary name="Terminal" hidden={drawer !== 'terminal'}><Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : workspace.root} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
+          <PanelBoundary name="Terminal" hidden={drawer !== 'terminal'}><Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : session.cwd ?? workspace.root} onMenu={(event, term) => terminalMenu(event, session, term)} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
             theme={theme} fontSize={settings.terminalFontSize} fontFamily={settings.editorFont} cursor={settings.terminalCursor} shell={settings.terminalShell} scrollback={settings.terminalScrollback} copyOnSelect={settings.terminalCopyOnSelect}
             onReady={value => { if (session.id === activeSession || !terminal.current) terminal.current = value }}
             onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense></PanelBoundary>
@@ -3917,6 +4110,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         </> : <p className="full-empty">Choose a version to compare it with the file as it is now.</p>}
       </div>
     </FullView>}
+    {fullView === 'deleted' && <FullView title="Deleted files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
+      <DeletedFiles rootPath={workspace.root} project={workspace.name} options={editorOptions} notify={notify} ask={setDialog}
+        tab={path => { const tab = tabsRef.current.find(tab => tab.path === path && !tab.diff); return { unsaved: Boolean(tab && dirty(tab)), sensitive: Boolean(tab?.everSensitive) } }}
+        onRestored={(path, from) => { void restoredFile(path, from) }} />
+    </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkout => ownChange(async () => {
         await checkout()
@@ -3957,7 +4155,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     {fullView === 'git' && <FullView title="Git" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
         <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
-          onDiff={(change, index) => { void api.diff(workspace.root, change, index).then(diff => setGitPreview({ path: change.path, diff, staged: index })).catch(notify) }}
+          onDiff={previewChange} onContext={(event, change, index) => gitRowMenu(event, change, index, () => previewChange(change, index))}
           onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
           onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
@@ -3999,7 +4197,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         setRunConfig(null)
         if (andRun && active?.path === path) void run(false, { args })
       }} />}
-    {menu && <Menu {...menu} onClose={() => setMenu(null)} />}
+    {menu && (menu.panel ? menu.panel(closeMenu) : <Menu {...menu} onClose={closeMenu} />)}
+    {newFileIn && <NewFileWindow {...newFileIn} project={workspace.file ? fileName(workspace.root.replaceAll('\\', '/')) : workspace.name} remote={remote} list={fs.list} onCreate={makeFile} onClose={() => setNewFileIn(null)} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}
       onOpen={entry => { if (entry.root === workspace.root && entry.path) { setJournalOpen(false); void openFile(entry.path) } }} />}
     {shot && <CodeShot capture={shot} onClose={() => { setShot(null); editor.current?.focus() }} notify={notify} />}
@@ -4035,6 +4234,8 @@ function FollowingPreview({ viewports, pane, ...props }: { viewports: Viewports;
 function FullView({ title, project, onClose, children }: { title: string; project: string; onClose: () => void; children: React.ReactNode }) {
   const root = useRef<HTMLDivElement>(null)
   useExitAnimation(root)
+  // Keys go to this screen, not to the editor behind it.
+  useEffect(() => { if (!root.current?.contains(document.activeElement)) root.current?.focus() }, [])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || overlayOpen('.modal-backdrop, .menu, .cm-panels')) return
@@ -4043,7 +4244,7 @@ function FullView({ title, project, onClose, children }: { title: string; projec
     addEventListener('keydown', key)
     return () => removeEventListener('keydown', key)
   }, [onClose])
-  return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title}>
+  return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title} tabIndex={-1}>
     <header className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>{title}</span>
       <button className="quiet-link" onClick={onClose}>Esc to return</button>

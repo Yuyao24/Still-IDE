@@ -954,7 +954,53 @@ fn kill_9_mid_copy_can_leave_a_partial_file_but_keeps_the_backup() {
     }
 }
 
+// ---- Copying -----------------------------------------------------------------------------------
+
+#[test]
+fn copying_never_overwrites_and_stays_inside_the_project() {
+    for v in variants() {
+        let c = Case::new("copy", &v);
+        let r = c.runner();
+        let root = c.root();
+        c.file("src/app.py", "x = 1\n");
+        c.file("src/deep/more.py", "x = 2\n");
+        c.file("top.py", "x = 3\n");
+        file_op(&r, &root, "copy", "src/app.py", Some("src/app copy.py")).unwrap();
+        assert_eq!(fs::read_to_string(c.root.join("src/app copy.py")).unwrap(), "x = 1\n", "{}", v.name);
+        file_op(&r, &root, "copy", "src", Some("other")).unwrap();
+        assert_eq!(fs::read_to_string(c.root.join("other/deep/more.py")).unwrap(), "x = 2\n", "{}", v.name);
+        assert_eq!(file_op(&r, &root, "copy", "src/app.py", Some("top.py")).unwrap_err(), message("EXISTS"), "{}", v.name);
+        assert_eq!(file_op(&r, &root, "copy", "src", Some("src/deep/src")).unwrap_err(), message("INTOSELF"), "{}", v.name);
+        assert_eq!(file_op(&r, &root, "copy", "gone.py", Some("new.py")).unwrap_err(), message("MISSING"), "{}", v.name);
+        assert_eq!(fs::read_to_string(c.root.join("top.py")).unwrap(), "x = 3\n");
+        // A script stays one, and a link is copied as a link, never what it points to.
+        fs::set_permissions(c.root.join("top.py"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        file_op(&r, &root, "copy", "top.py", Some("run.py")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(c.root.join("run.py")).unwrap().permissions()) & 0o777, 0o755, "{}", v.name);
+        std::os::unix::fs::symlink("top.py", c.root.join("link.py")).unwrap();
+        file_op(&r, &root, "copy", "link.py", Some("link2.py")).unwrap();
+        assert_eq!(fs::read_link(c.root.join("link2.py")).unwrap().to_str(), Some("top.py"), "{}", v.name);
+        std::os::unix::fs::symlink(&c.outside, c.root.join("out")).unwrap();
+        assert_eq!(file_op(&r, &root, "copy", "top.py", Some("out/top.py")).unwrap_err(), message("OUTSIDE"), "{}", v.name);
+        assert!(!c.outside.join("top.py").exists());
+    }
+}
+
 // ---- Search and listing ------------------------------------------------------------------------
+
+#[test]
+fn grep_can_stay_in_one_folder() {
+    for v in variants() {
+        let c = Case::new("grep-folder", &v);
+        c.file("src/app.py", "MARKER\n");
+        c.file("top.py", "MARKER\n");
+        let out = grep(&c.runner(), &c.root(), Some("src"), "MARKER", false, true, false, &[]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "./src/app.py:1:MARKER", "{}", v.name);
+        std::os::unix::fs::symlink(&c.outside, c.root.join("out")).unwrap();
+        assert_eq!(grep(&c.runner(), &c.root(), Some("out"), "MARKER", false, true, false, &[]).unwrap_err(), message("OUTSIDE"), "{}", v.name);
+        assert!(grep(&c.runner(), &c.root(), Some("../outside"), "MARKER", false, true, false, &[]).is_err());
+    }
+}
 
 #[test]
 fn grep_excludes_protected_names_where_grep_allows_it() {
@@ -963,7 +1009,7 @@ fn grep_excludes_protected_names_where_grep_allows_it() {
         c.file(".env", "MARKER=1\n");
         c.file(".still-backup-0011-notes.txt", "MARKER=2\n");
         c.file("src/app.py", "MARKER=3\n");
-        let out = grep(&c.runner(), &c.root(), "MARKER", false, true, false, &sensitive_excludes()).unwrap();
+        let out = grep(&c.runner(), &c.root(), None, "MARKER", false, true, false, &sensitive_excludes()).unwrap();
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("src/app.py"), "{}: {text}", v.name);
         if text.contains(".env") || text.contains(".still-backup-") {

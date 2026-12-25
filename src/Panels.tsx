@@ -142,7 +142,7 @@ export function Explorer(props: ExplorerProps) {
 
   return <>
     <div className="side-head">
-      <h2 className="section-label">Explorer</h2>
+      <h2 className="section-label">Files</h2>
       <div className="flex items-center gap-0.5">
         <IconButton glyph={FilePlus2} label="New file" onClick={props.onNew} disabled={!props.workspace} />
         <IconButton glyph={FolderPlus} label="New folder" onClick={props.onNewFolder} disabled={!props.workspace || (!desktop && !props.workspace.remote)} />
@@ -186,6 +186,8 @@ interface GitProps {
   onStage: (change: Change, index: boolean) => void
   onStageAll: (unstage: boolean) => void
   onDiscard: (change: Change) => void
+  /** Right-click on a changed file. */
+  onContext: (event: MouseEvent, change: Change, index: boolean) => void
   onAction: (action: 'commit' | 'pull' | 'push' | 'fetch') => void
   onBranch: (event: MouseEvent) => void
   onInit: () => void
@@ -218,7 +220,7 @@ export function SourceControl(props: GitProps) {
         label={index ? 'Unstage all' : 'Stage all'} disabled={props.busy} onClick={() => props.onStageAll(index)} />}{changes.length}</span></h3>
       {changes.length ? changes.map(change => {
         const code = (index ? change.index : change.worktree).trim()
-        return <div className="panel-row" key={change.path}>
+        return <div className="panel-row" key={change.path} onContextMenu={event => { event.preventDefault(); props.onContext(event, change, index) }}>
           <button className="panel-row-main" onClick={() => props.onDiff(change, index)} title={'View diff for ' + change.path}>
             <FileIcon path={change.path} size={13} /><span>{fileName(change.path)}</span>
             <span className="help">{parentPath(change.path)}</span>
@@ -233,7 +235,7 @@ export function SourceControl(props: GitProps) {
     </section>
   }
   return <>
-    <div className="side-head"><h2 className="section-label">Source Control</h2>
+    <div className="side-head"><h2 className="section-label">Git</h2>
       <div className="flex items-center gap-0.5">
         {props.status.branch && <IconButton glyph={GitPullRequestArrow} label="Fetch from remotes" disabled={props.busy} onClick={() => props.onAction('fetch')} />}
         <SpinButton glyph={RefreshCw} label="Refresh Git status" onClick={props.onRefresh} />

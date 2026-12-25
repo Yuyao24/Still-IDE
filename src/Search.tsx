@@ -8,10 +8,12 @@ interface Props {
   remote: boolean
   focusKey: number
   onOpen: (path: string, line: number, column: number, length: number) => void
-  seed?: { query: string; key: number } | null
+  seed?: { query: string; key: number; /** Search only in this folder. */ folder?: string } | null
+  /** The search was cleared: the seed no longer stands, nor its folder. */
+  onClear: () => void
 }
 
-export function SearchPanel({ search, remote, focusKey, onOpen, seed }: Props) {
+export function SearchPanel({ search, remote, focusKey, onOpen, seed, onClear }: Props) {
   const [query, setQuery] = useState('')
   const [options, setOptions] = useState<SearchOptions>({ regex: false, caseSensitive: false, wholeWord: false })
   const [result, setResult] = useState<SearchResult | null>(null)
@@ -19,24 +21,25 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed }: Props) {
   const [busy, setBusy] = useState(false)
   const [collapsed, setCollapsed] = useState(new Set<string>())
   const input = useRef<HTMLInputElement>(null)
+  const folder = seed?.folder ?? ''
   const request = useRef(0)
 
   useEffect(() => { input.current?.focus(); input.current?.select() }, [focusKey])
-  useEffect(() => { if (seed?.query) { setQuery(seed.query); requestAnimationFrame(() => { input.current?.focus(); input.current?.select() }) } }, [seed?.key])
+  useEffect(() => { if (seed && (seed.query || seed.folder)) { setQuery(seed.query); requestAnimationFrame(() => { input.current?.focus(); input.current?.select() }) } }, [seed?.key])
 
   useEffect(() => {
     const id = ++request.current
     if (!query.trim()) { setResult(null); setError(''); setBusy(false); return }
     setBusy(true)
     const timer = setTimeout(() => {
-      search(query, options).then(found => {
+      search(query, folder ? { ...options, folder } : options).then(found => {
         if (id !== request.current) return
         setResult(found); setError(''); setCollapsed(new Set())
       }).catch(failure => { if (id === request.current) { setError(String(failure)); setResult(null) } })
         .finally(() => { if (id === request.current) setBusy(false) })
     }, remote ? 600 : 250)
     return () => clearTimeout(timer)
-  }, [query, options, search, remote])
+  }, [query, options, search, remote, folder])
 
   const groups = useMemo(() => {
     const map = new Map<string, SearchResult['matches']>()
@@ -44,7 +47,7 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed }: Props) {
     return [...map.entries()]
   }, [result])
 
-  const toggle = (key: keyof SearchOptions, label: string, glyph: typeof Regex) =>
+  const toggle = (key: 'regex' | 'caseSensitive' | 'wholeWord', label: string, glyph: typeof Regex) =>
     <IconButton glyph={glyph} size={15} label={label} className={'small' + (options[key] ? ' is-on' : '')} aria-pressed={options[key]}
       onClick={() => setOptions(value => ({ ...value, [key]: !value[key] }))} />
 
@@ -59,11 +62,11 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed }: Props) {
   }
 
   return <>
-    <div className="side-head"><h2 className="section-label">Search</h2>{query && <IconButton glyph={X} label="Clear search" onClick={() => setQuery('')} />}</div>
-    <div className="px-[11px] pb-2">
+    <div className="side-head"><h2 className="section-label">Search</h2>{(query || folder) && <IconButton glyph={X} label="Clear search" onClick={() => { setQuery(''); onClear() }} />}</div>
+    <div className="px-5 pb-2">
       <div className="search-field">
-        <input ref={input} className="field" placeholder={remote ? 'Search files on the server' : 'Search in files'} value={query} spellCheck={false}
-          aria-label="Search in files" onChange={event => setQuery(event.target.value)}
+        <input ref={input} className="field" placeholder={folder ? 'Search in ' + fileName(folder) : remote ? 'Search files on the server' : 'Search in files'} title={folder || undefined} value={query} spellCheck={false}
+          aria-label={'Search in ' + (folder || 'files')} onChange={event => setQuery(event.target.value)}
           onKeyDown={event => { if (event.key === 'Enter' && result?.matches[0]) { const m = result.matches[0]; onOpen(m.path, m.line, m.column, query.length) } }} />
         <div className="search-toggles">
           {toggle('caseSensitive', 'Match case', CaseSensitive)}
@@ -72,7 +75,7 @@ export function SearchPanel({ search, remote, focusKey, onOpen, seed }: Props) {
         </div>
       </div>
       <p className="help mt-1.5" aria-live="polite">
-        {busy ? 'Searching…' : error ? error : result ? (result.matches.length ? `${result.matches.length}${result.truncated ? '+' : ''} results in ${result.files} ${result.files === 1 ? 'file' : 'files'}` : 'No results') : ''}
+        {busy ? 'Searching…' : error ? error : result ? (result.matches.length ? `${result.matches.length}${result.truncated ? '+' : ''} results in ${result.files} ${result.files === 1 ? 'file' : 'files'}${folder ? ' in ' + fileName(folder) : ''}` : 'No results' + (folder ? ' in ' + fileName(folder) : '')) : ''}
       </p>
     </div>
     <div className="tree-scroll search-results">

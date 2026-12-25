@@ -227,7 +227,7 @@ pub fn save_file(
     crate::write_lock::with_project_writes(|held| save_locked(held, &root_path, &path, contents, &previous))
 }
 
-fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
+pub(crate) fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
     let base = root(root_path)?;
     if stamp(&base, path).state == "missing" {
         return Err(DISK_DELETED.into());
@@ -342,17 +342,153 @@ pub(crate) fn rename_item(root_path: &str, from: &str, to: &str) -> Result<()> {
     fs::rename(source, target).map_err(err)
 }
 
-/// Deleting moves the item to the system trash, so it can be restored.
+/// Copies a file or folder to a new place in the project. Nothing is ever overwritten, and a copy that
+/// fails partway is taken away again.
 #[tauri::command]
-pub async fn delete_path(root_path: String, path: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn copy_path(root_path: String, from: String, to: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || copy_in(&root(&root_path)?, &from, &to)).await.map_err(err)?
+}
+
+fn copy_in(base: &Path, from: &str, to: &str) -> Result<()> {
+    let source = inside(base, from)?;
+    let target = inside(base, to)?;
+    let kind = fs::symlink_metadata(&source).map_err(err)?.file_type();
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err("Something with this name already exists.".into());
+    }
+    if kind.is_dir() && target.starts_with(&source) {
+        return Err("A folder can’t be copied into itself.".into());
+    }
+    if kind.is_dir() {
+        fs::create_dir(&target).map_err(err)?;
+        copy_contents(&source, &target).inspect_err(|_| { let _ = fs::remove_dir_all(&target); })
+    } else {
+        copy_entry(&source, &target, kind)
+    }
+}
+
+fn copy_contents(source: &Path, target: &Path) -> Result<()> {
+    for item in fs::read_dir(source).map_err(err)? {
+        let item = item.map_err(err)?;
+        let kind = item.file_type().map_err(err)?;
+        let to = target.join(item.file_name());
+        if kind.is_dir() {
+            fs::create_dir(&to).map_err(err)?;
+            copy_contents(&item.path(), &to)?;
+        } else {
+            copy_entry(&item.path(), &to, kind)?;
+        }
+    }
+    // Last, so a folder that can't be written to still gets its contents.
+    fs::set_permissions(target, fs::metadata(source).map_err(err)?.permissions()).map_err(err)
+}
+
+/// One file, or a link (copied as a link, never followed).
+fn copy_entry(source: &Path, target: &Path, kind: fs::FileType) -> Result<()> {
+    if kind.is_file() {
+        // Claims the name first: fs::copy alone would overwrite a file made in the meantime.
+        OpenOptions::new().write(true).create_new(true).open(target).map_err(err)?;
+        return fs::copy(source, target).map(|_| ()).map_err(err).inspect_err(|_| { let _ = fs::remove_file(target); });
+    }
+    #[cfg(unix)]
+    if kind.is_symlink() {
+        return std::os::unix::fs::symlink(fs::read_link(source).map_err(err)?, target).map_err(err);
+    }
+    Err(format!("“{}” is a link or a special file, which Still can’t copy.", source.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::{copy_in, search_from};
+    use std::{fs, path::PathBuf};
+
+    fn project(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+        let base = std::env::temp_dir().join(format!("still-copy-{name}-{}-{nanos:x}", std::process::id()));
+        fs::create_dir_all(base.join("src/deep")).unwrap();
+        fs::write(base.join("src/app.py"), "x = 1\n").unwrap();
+        fs::write(base.join("src/deep/more.py"), "x = 2\n").unwrap();
+        fs::write(base.join("top.py"), "x = 3\n").unwrap();
+        base.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn copies_files_and_folders_without_overwriting() {
+        let base = project("plain");
+        copy_in(&base, "src/app.py", "src/app copy.py").unwrap();
+        assert_eq!(fs::read_to_string(base.join("src/app copy.py")).unwrap(), "x = 1\n");
+        copy_in(&base, "src", "other").unwrap();
+        assert_eq!(fs::read_to_string(base.join("other/deep/more.py")).unwrap(), "x = 2\n");
+        assert!(copy_in(&base, "src/app.py", "top.py").is_err());
+        assert!(copy_in(&base, "src", "other").is_err());
+        assert_eq!(fs::read_to_string(base.join("top.py")).unwrap(), "x = 3\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_folder_into_itself_and_anything_outside() {
+        let base = project("refuse");
+        assert!(copy_in(&base, "src", "src/deep/src").is_err());
+        assert!(!base.join("src/deep/src").exists());
+        assert!(copy_in(&base, "src/app.py", "../app.py").is_err());
+        assert!(copy_in(&base, "../anything", "app.py").is_err());
+        assert!(copy_in(&base, "", "copy").is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_copied_as_links_and_never_lead_outside() {
+        let base = project("links");
+        let outside = project("links-outside");
+        std::os::unix::fs::symlink(&outside, base.join("src/out")).unwrap();
+        copy_in(&base, "src", "other").unwrap();
+        assert!(fs::symlink_metadata(base.join("other/out")).unwrap().file_type().is_symlink());
+        assert!(copy_in(&base, "top.py", "src/out/top2.py").is_err());
+        assert!(!outside.join("top2.py").exists());
+        assert!(search_from(&base, "src/out").is_err());
+        fs::remove_dir_all(base).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_fails_leaves_nothing_behind() {
+        let base = project("partial");
+        assert!(std::process::Command::new("mkfifo").arg(base.join("src/deep/pipe")).status().unwrap().success());
+        assert!(copy_in(&base, "src", "other").unwrap_err().contains("pipe"));
+        assert!(!base.join("other").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_search_can_stay_in_one_folder() {
+        let base = project("search");
+        let paths = |folder: &str| {
+            let from = search_from(&base, folder).unwrap();
+            let mut found: Vec<String> = super::search_in(&base, &from, "x = ", false, false, false, &mut |_, full| fs::read_to_string(full).ok()).unwrap().matches.into_iter().map(|item| item.path).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(paths(""), ["src/app.py", "src/deep/more.py", "top.py"]);
+        assert_eq!(paths("src"), ["src/app.py", "src/deep/more.py"]);
+        assert_eq!(paths("src/deep"), ["src/deep/more.py"]);
+        assert!(search_from(&base, "../").is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
+/// Deleting moves the item to the system trash, so it can be restored. Its local history notes when.
+#[tauri::command]
+pub async fn delete_path(app: tauri::AppHandle, root_path: String, path: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::history::deleting(&app, &root_path, &path, || {
         let base = root(&root_path)?;
         let target = resolve(&base, &path)?;
         if target == base {
             return Err("The workspace folder itself cannot be deleted here.".into());
         }
         trash::delete(target).map_err(err)
-    })
+    }))
     .await
     .map_err(err)?
 }
@@ -379,10 +515,12 @@ pub async fn search_workspace(
     regex: bool,
     case_sensitive: bool,
     whole_word: bool,
+    folder: Option<String>,
 ) -> Result<SearchResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = root(&root_path)?;
-        search_in(&base, &query, regex, case_sensitive, whole_word, &mut |_, full| {
+        let from = search_from(&base, folder.as_deref().unwrap_or(""))?;
+        search_in(&base, &from, &query, regex, case_sensitive, whole_word, &mut |_, full| {
             if full.metadata().map(|meta| meta.len() > 1024 * 1024).unwrap_or(true) {
                 return None;
             }
@@ -393,10 +531,18 @@ pub async fn search_workspace(
     .map_err(err)?
 }
 
-/// The search loop shared by your Search panel and the assistant's search. `read` gets each file's
+/// Where a search starts: the whole project, or one folder in it.
+fn search_from(base: &Path, folder: &str) -> Result<PathBuf> {
+    if folder.is_empty() { Ok(base.to_path_buf()) } else { resolve(base, folder) }
+}
+
+/// The search loop shared by your Search panel and the assistant's search. `from` is the project's
+/// folder, or one inside it. `read` gets each file's
 /// project-relative path and full path, and returns its text, or None to skip it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_in(
     base: &Path,
+    from: &Path,
     query: &str,
     regex: bool,
     case_sensitive: bool,
@@ -415,7 +561,7 @@ pub(crate) fn search_in(
         .size_limit(1 << 20)
         .build()
         .map_err(|_| "This regular expression is not valid.".to_string())?;
-    let mut pending = vec![base.to_path_buf()];
+    let mut pending = vec![from.to_path_buf()];
     let mut matches = Vec::new();
     let mut files = 0;
     let mut scanned = 0;

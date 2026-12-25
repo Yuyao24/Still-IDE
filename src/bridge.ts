@@ -24,7 +24,7 @@ export interface SshHost {
 export interface SshOverview { saved: SshHost[]; imported: SshHost[]; client: string | null }
 export interface SearchMatch { path: string; line: number; column: number; preview: string }
 export interface SearchResult { matches: SearchMatch[]; files: number; truncated: boolean }
-export interface SearchOptions { regex: boolean; caseSensitive: boolean; wholeWord: boolean }
+export interface SearchOptions { regex: boolean; caseSensitive: boolean; wholeWord: boolean; /** Only in this folder of the project. */ folder?: string }
 export interface Branches { current: string | null; local: string[]; remote: string[] }
 export interface Commit { hash: string; subject: string; author: string; when: string }
 export interface PlanItem { action: 'remove' | 'keep' | 'package' | 'rescue' | 'nothing' | 'skip'; detail: string }
@@ -303,6 +303,8 @@ export interface FileSystem {
   create: (path: string) => Promise<void>
   createFolder: (path: string) => Promise<void>
   rename: (from: string, to: string) => Promise<void>
+  /** Copies a file or folder; never overwrites. */
+  copy: (from: string, to: string) => Promise<void>
   remove: (path: string) => Promise<void>
   search: (query: string, options: SearchOptions) => Promise<SearchResult>
 }
@@ -343,6 +345,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
       create: path => call('ssh_fs', { op: 'touch', path, target: null }),
       createFolder: path => call('ssh_fs', { op: 'mkdir', path, target: null }),
       rename: (from, to) => call('ssh_fs', { op: 'rename', path: from, target: to }),
+      copy: (from, to) => call('ssh_fs', { op: 'copy', path: from, target: to }),
       remove: path => call('ssh_fs', { op: 'delete', path, target: null }),
       search: (query, options) => call('ssh_search', { query, ...options }),
     }
@@ -358,6 +361,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
     create: path => invoke('create_file', { rootPath, path }),
     createFolder: path => invoke('create_folder', { rootPath, path }),
     rename: (from, to) => invoke('rename_path', { rootPath, from, to }),
+    copy: (from, to) => invoke('copy_path', { rootPath, from, to }),
     remove: path => invoke('delete_path', { rootPath, path }),
     search: (query, options) => invoke('search_workspace', { rootPath, query, ...options }),
   }
@@ -386,6 +390,13 @@ export function fileSystem(workspace: Workspace): FileSystem {
       delete files[from]
       write(files)
     },
+    copy: async (from, to) => {
+      const files = disk()
+      if (Object.keys(files).some(path => path === to || path.startsWith(to + '/'))) throw new Error('Something with this name already exists.')
+      if (to.startsWith(from + '/')) throw new Error('A folder can’t be copied into itself.')
+      for (const [path, text] of Object.entries(files)) if (path === from || path.startsWith(from + '/')) files[to + path.slice(from.length)] = text
+      write(files)
+    },
     remove: async path => { const files = disk(); delete files[path]; write(files) },
     search: async (query, options) => {
       const matches: SearchMatch[] = []
@@ -395,6 +406,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
         pattern = new RegExp(options.wholeWord ? '\\b(?:' + source + ')\\b' : source, options.caseSensitive ? '' : 'i')
       } catch { throw new Error('This regular expression is not valid.') }
       for (const [path, text] of Object.entries(disk())) {
+        if (options.folder && !path.startsWith(options.folder + '/')) continue
         text.split('\n').forEach((line, index) => {
           const found = pattern.exec(line)
           if (found) matches.push({ path, line: index + 1, column: found.index + 1, preview: line.trimEnd().slice(0, 240) })
@@ -421,7 +433,6 @@ export const api = {
     const parts = path.split('/')
     if (parts.some(part => !part || part === '..' || part === '.' || part.includes('\\'))) throw new Error('Enter a workspace-relative file path.')
     if (path in disk()) throw new Error('A file already exists at this path.')
-    if (parts.length > 1 && !Object.keys(disk()).some(file => file.startsWith(parentPath(path) + '/'))) throw new Error('This folder does not exist.')
     localStorage.setItem(key, JSON.stringify({ ...disk(), [path]: '' }))
   },
   runtimes: async (rootPath: string): Promise<Runtimes> => desktop
@@ -437,7 +448,9 @@ export const api = {
     if (unstage) staged.clear()
     else for (const change of demoGit().changes) staged.set(change.path, disk()[change.path])
   },
-  discard: (rootPath: string, change: Change) => invoke<void>('git_discard', { rootPath, path: change.path, untracked: change.worktree === '?' }),
+  /** An untracked file goes to the trash like any other deleted file, so its history says when. */
+  discard: (rootPath: string, change: Change) => change.worktree === '?' ? invoke<void>('delete_path', { rootPath, path: change.path })
+    : invoke<void>('git_discard', { rootPath, path: change.path, untracked: false }),
   log: async (rootPath: string): Promise<Commit[]> => desktop ? invoke('git_log', { rootPath })
     : [{ hash: 'a1b2c3d', subject: 'Add orbital period examples', author: 'Still', when: '2 days ago' }],
   gitInit: (rootPath: string) => invoke<void>('git_init', { rootPath }),
@@ -487,23 +500,29 @@ export const editorSupport = {
 }
 
 /** Starting contents for a new file, from its name: a Java class with its package, a pytest file, an HTML page… */
-export function fileTemplate(path: string): string {
+export type FileStart = 'empty' | 'main' | 'class' | 'interface' | 'record' | 'enum' | 'test'
+/** `start`: what the person chose to start with; left out, the name decides. */
+export function fileTemplate(path: string, start?: FileStart): string {
   const name = path.split('/').at(-1) ?? path
   const base = name.replace(/\.[^.]+$/, '')
   const extension = name.includes('.') ? name.split('.').at(-1)!.toLowerCase() : ''
   if (extension === 'java') {
     const folders = path.split('/').slice(0, -1)
-    const start = folders.findIndex(part => part === 'java' || part === 'src')
-    const pkg = (start >= 0 ? folders.slice(start + 1) : []).filter(part => /^[a-z_][\w]*$/.test(part)).join('.')
-    const kind = /Test$/.test(base) ? 'test' : 'class'
+    // The package starts after src, or after java in src/main/java and src/test/java.
+    const src = folders.indexOf('src')
+    const source = src >= 0 && folders[src + 2] !== 'java' ? src : src >= 0 ? src + 2 : folders.indexOf('java')
+    const pkg = (source >= 0 ? folders.slice(source + 1) : []).filter(part => /^[a-z_][\w]*$/.test(part)).join('.')
+    const kind = start ?? (/Test$/.test(base) ? 'test' : 'class')
     const body = kind === 'test'
       ? `import org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.*;\n\nclass ${base} {\n    @Test\n    void works() {\n        assertTrue(true);\n    }\n}\n`
-      : `public class ${base} {\n\n}\n`
+      : kind === 'record' ? `public record ${base}() {\n\n}\n` : `public ${kind === 'interface' || kind === 'enum' ? kind : 'class'} ${base} {\n\n}\n`
     return (pkg ? `package ${pkg};\n\n` : '') + body
   }
-  if (extension === 'py' && /^test_|_test\.py$/.test(name)) return 'def test_example():\n    assert 1 + 1 == 2\n'
-  if (extension === 'py' && name === '__main__.py') return 'def main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n'
+  if (extension === 'py' && (start ? start === 'test' : /^test_|_test\.py$/.test(name))) return 'def test_example():\n    assert 1 + 1 == 2\n'
+  if (extension === 'py' && (start ? start === 'main' : name === '__main__.py')) return 'def main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n'
   if (extension === 'html') return `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>${base}</title>\n</head>\n<body>\n\n</body>\n</html>\n`
+  // An empty file isn't a notebook to Jupyter; this is one, with a single empty cell.
+  if (extension === 'ipynb') return JSON.stringify({ cells: [{ cell_type: 'code', execution_count: null, id: crypto.randomUUID().slice(0, 8), metadata: {}, outputs: [], source: [] }], metadata: { kernelspec: { name: 'python3', display_name: 'Python 3', language: 'python' }, language_info: { name: 'python' } }, nbformat: 4, nbformat_minor: 5 }, null, 1) + '\n'
   if (extension === 'sh') return '#!/usr/bin/env bash\nset -euo pipefail\n\n'
   if (extension === 'md') return `# ${base.replace(/[-_]/g, ' ')}\n\n`
   if (/^(test|spec)/.test(base) && ['js', 'ts'].includes(extension)) return `import { test } from 'node:test'\nimport assert from 'node:assert'\n\ntest('works', () => {\n  assert.equal(1 + 1, 2)\n})\n`
@@ -529,11 +548,18 @@ export const protectedCopies = {
   remove: (confirm: string) => invoke<number>('quarantine_delete', { confirm }),
 }
 
+/** A deleted file with its saved versions, the latest first. `deleted` is null when it wasn't deleted in Still. */
+export interface DeletedFile { path: string; deleted: number | null; versions: { id: string; time: number; size: number }[] }
+
 export const history = {
-  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
-  save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
+  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. `previous` is the
+   *  text the save replaced: it shows whether a deleted file came back. */
+  save: (rootPath: string, path: string, contents: string, everSensitive: boolean, previous?: string) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive, previous: previous ?? null }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
+  deleted: (rootPath: string) => invoke<DeletedFile[]>('history_deleted', { rootPath }),
+  /** Puts a version back as the file `to`. False, changing nothing, when `to` is taken and `replace` is off. */
+  restore: (rootPath: string, path: string, id: string, to: string, replace: boolean, everSensitive: boolean) => invoke<boolean>('history_restore', { rootPath, path, id, to, replace, everSensitive }),
   blame: async (rootPath: string, path: string, contents?: string): Promise<BlameLine[]> => desktop ? invoke('git_blame', { rootPath, path, contents: contents ?? null }) : [],
   fileLog: async (rootPath: string, path: string): Promise<FileCommit[]> => desktop ? invoke('git_file_log', { rootPath, path }) : [],
   showAt: (rootPath: string, rev: string, path: string) => invoke<string>('git_show_at', { rootPath, rev, path }),
