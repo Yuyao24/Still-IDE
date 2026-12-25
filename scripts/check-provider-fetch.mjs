@@ -113,6 +113,23 @@ for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
   check(provider + ': an inline suggestion comes back' + (provider === 'deepseek' ? ' (fill-in-the-middle)' : ''), suggestion === 'pass' && (provider !== 'deepseek' || log.toProvider.at(-1).url === 'https://api.deepseek.com/beta/completions'), suggestion)
 }
 
+// DeepSeek answers 400 when a reply is sent back without the thinking that went with it.
+{
+  const replies = [
+    [{ reasoning_content: 'look ' }, { reasoning_content: 'first' }, { tool_calls: [{ index: 0, id: 'c1', function: { name: 'list_files', arguments: '{}' } }] }],
+    [{ content: 'done' }],
+    [{ content: 'again' }],
+  ]
+  script = () => sse([...replies.shift().map(delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`), 'data: [DONE]\n\n'])
+  const ask = history => ai.askCompatible({ provider: 'deepseek', model: 'deepseek-flash', settings, mode: 'agent', history, prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: true, redactor: redactor() })
+  const thoughts = () => JSON.parse(log.toProvider.at(-1).body).messages.filter(message => message.role === 'assistant').map(message => message.reasoning_content)
+  const history = await ask([])
+  check('deepseek: the thinking behind a tool call goes back with it', JSON.stringify(thoughts()) === '["look first"]', JSON.stringify(thoughts()))
+  await ask(history)
+  check('deepseek: every earlier reply carries its thinking in the next question', JSON.stringify(thoughts()) === '["look first",""]', JSON.stringify(thoughts()))
+  check('deepseek: a saved model name that no longer exists becomes the current one', ai.currentModel('deepseek', 'deepseek-chat') === 'deepseek-flash' && ai.currentModel('deepseek', 'deepseek-v4-pro') === 'deepseek-v4-pro' && ai.currentModel('openai', 'gpt-4.1') === 'gpt-4.1')
+}
+
 // ---- Error messages ---------------------------------------------------------------
 
 for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Settings → AI.'], [403, 'OpenAI rejected the key. Check it in Settings → AI.'], [429, 'OpenAI rate limit reached. Wait a moment and try again.'], [500, 'OpenAI answered 500'], [404, 'OpenAI answered 404']]) {

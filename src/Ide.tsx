@@ -2017,6 +2017,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (editor.current !== handle || handle.text() !== before) return false
       if (result.text === null && !result.tool && handle.command('format')) return true
       if (result.text === null) { if (!quiet) notify(result.hint ?? (result.tool ? result.tool + " couldn't format this file. Check it for syntax errors." : 'No formatter for this file.')); return false }
+      // A formatter that ends well but prints nothing would empty the file, so this is said on saving too.
+      if (!result.text.trim() && before.trim()) {
+        notify((result.tool ?? 'The formatter') + ' returned nothing for ' + fileName(path) + ', so its text was left as it is.', { about: 'format:' + active.id })
+        return false
+      }
+      notices.settle('format:' + active.id)
       handle.replaceAll(result.text)
       return true
     } catch (error) { if (!quiet) notify.fail(error); return false }

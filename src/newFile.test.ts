@@ -1,10 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import type { Entry } from './bridge'
-import { checkPath, copyName, fileTypes, ignoreLine, nameRange, newFileText, projectPath, startFor, typeOf, withEnding } from './newFile'
+import { checkPath, copyName, fileTypes, ignoreLine, nameRange, newFileText, projectPath, startFor, typedPath, typeOf, withEnding } from './newFile'
 
 const type = (name: string) => fileTypes.find(item => item.name === name)!
 
 describe('the type and the ending follow each other', () => {
+  it('takes an ending typed over the name instead of doubling it', () => {
+    // Key by key, as the window does it, with the ending still behind the caret.
+    const type = (keys: string, start: string) => {
+      let value = start
+      const [from, to] = nameRange(start)
+      let caret = from
+      for (const [index, key] of [...keys].entries()) {
+        const next = value.slice(0, caret) + key + value.slice(index ? caret : to)
+        value = typedPath(next, value)
+        caret++
+      }
+      return value
+    }
+    expect(type('test.py', 'src/untitled.py')).toBe('src/test.py')
+    expect(type('test', 'src/untitled.py')).toBe('src/test.py')
+    expect(type('index.html', 'src/untitled.py')).toBe('src/index.html')
+    expect(type('data.json', 'untitled.py')).toBe('data.json')
+    expect(type('app.test.ts', 'untitled.ts')).toBe('app.test.ts')
+    expect(type('v1.2', 'untitled.md')).toBe('v1.2.md')
+  })
+
   it('reads the type from the ending', () => {
     expect(typeOf('src/App.TS').name).toBe('TypeScript')
     expect(typeOf('src.py/notes').name).toBe('Other')
