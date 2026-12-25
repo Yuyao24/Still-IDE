@@ -5,6 +5,7 @@ import { renderMarkdown } from './Preview'
 import { clipboard, mod } from './bridge'
 import { grouped } from './menus'
 import type { MenuEntry } from './ui'
+import type { Notify } from './notices'
 
 type ToolCall = { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }
 type Pending = { id: string; request: Approval; answer: (ok: boolean) => void }
@@ -90,7 +91,7 @@ interface Props {
   onQuoted: () => void
   onMenu: (event: MouseEvent, items: MenuEntry[], onLeave: () => void) => void
   onNewFile: (text: string) => void
-  notify: (message: unknown) => void
+  notify: Notify
 }
 
 /** The Chat island: ask about the project, or let the agent make changes you approve one by one. */
@@ -141,7 +142,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     const selection = getSelection()
     const part = selection && !selection.isCollapsed && node.contains(selection.anchorNode) && node.contains(selection.focusNode) ? selection.toString().trim() : ''
     const asked = mine ? turn : turns.slice(0, turns.indexOf(turn)).filter(item => item.role === 'user').at(-1)
-    const copy = (text: string) => { void clipboard.write(text).catch(notify) }
+    const copy = (text: string) => { void clipboard.write(text).catch(notify.fail) }
     onMenu(event, grouped([
       { label: 'Copy message', icon: Copy, action: () => copy(shown) },
       !mine && { label: 'Copy as Markdown', action: () => copy(turn.text) },

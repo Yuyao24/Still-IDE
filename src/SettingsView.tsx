@@ -4,6 +4,7 @@ import {
   Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, Moon, Sun } from 'lucide-react'
 import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { createPortal } from 'react-dom'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
@@ -16,8 +17,9 @@ import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, 
 import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
 import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
-import { CopyIcon, Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 import { TrustedFolders } from './Trust'
+import type { Notify } from './notices'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -41,7 +43,7 @@ const sections: { id: SettingsSection; label: string; icon: typeof Palette; grou
 ]
 
 export default function SettingsView({ section, onSection, onClose, notify }: {
-  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: (message: unknown) => void
+  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: Notify
 }) {
   const [query, setQuery] = useState('')
   const body = useRef<HTMLDivElement>(null)
@@ -159,7 +161,7 @@ function ThemeSwatch({ theme, active, onClick }: { theme: Theme; active: boolean
   </button>
 }
 
-function Appearance({ notify }: { notify: (message: unknown) => void }) {
+function Appearance({ notify }: { notify: Notify }) {
   const { settings, theme, update } = useSettings()
   const [importing, setImporting] = useState(false)
   const [importText, setImportText] = useState('')
@@ -201,8 +203,8 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       if (same) update(themeSlots(settings, same.id, same.kind))
       else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name, settings.customThemes) }], ...themeSlots(settings, imported.id, imported.kind) })
       setImporting(false); setImportText('')
-      notify(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
-    } catch (error) { notify(error) }
+      notify.done(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
+    } catch (error) { notify.fail(error) }
   }
   const resolved = resolve(theme).colors
 
@@ -216,7 +218,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       <div className="settings-group-head"><h3>Theme</h3>
         <div className="flex gap-1">
           <button className="text-btn" onClick={() => setImporting(value => !value)}><Icon glyph={Import} size={13} />Import</button>
-          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
+          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify.done('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
         </div>
       </div>
       {importing && <div className="import-box">
@@ -554,6 +556,7 @@ function TerminalSettings() {
       <Segmented label="Scrollback" value={String(settings.terminalScrollback)} onChange={value => update({ terminalScrollback: Number(value) })}
         options={[{ value: '1000', label: '1k' }, { value: '5000', label: '5k' }, { value: '10000', label: '10k' }, { value: '50000', label: '50k' }]} /></div>
     <Toggle label="Copy selected text automatically" description="Selecting text in the terminal copies it, as in many Linux terminals." checked={settings.terminalCopyOnSelect} onChange={value => update({ terminalCopyOnSelect: value })} />
+    <Toggle label="Screen reader support" description="Lets a screen reader read the terminal. Much output at once is drawn more slowly." checked={settings.terminalScreenReader} onChange={value => update({ terminalScreenReader: value })} />
     <div className="setting-row"><span className="setting-text"><span>Cursor</span></span>
       <Segmented label="Cursor" value={settings.terminalCursor} onChange={value => update({ terminalCursor: value })}
         options={[{ value: 'block', label: 'Block' }, { value: 'bar', label: 'Bar' }, { value: 'underline', label: 'Underline' }]} /></div>
@@ -561,7 +564,7 @@ function TerminalSettings() {
   </section>
 }
 
-function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
+function ProjectSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const [root, setRoot] = useState<string | null>(null)
   useEffect(() => { void home.state().then(state => setRoot(state.projectsRoot)).catch(() => {}) }, [])
@@ -569,7 +572,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
     try {
       const path = await pickFolder('Choose your projects folder')
       if (path) setRoot(await home.setRoot(path))
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   return <>
     <TrustedFolders notify={notify} />
@@ -578,7 +581,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
       <p className="help mb-3">New projects are created here, and every folder inside it appears on Home. Individual projects can live anywhere else too; open them with {mod}+O or choose “Somewhere else” when creating one.</p>
       <div className="path-box">
         <Icon glyph={FolderOpen} size={14} /><span className="truncate flex-1">{root ?? 'Not chosen yet'}</span>
-        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify) }} />}
+        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify.fail) }} />}
         <button className="text-btn" onClick={() => { void change() }} disabled={!desktop}>{root ? 'Change…' : 'Choose…'}</button>
       </div>
       <p className="help mt-2">Changing the folder never moves or deletes existing projects.</p>
@@ -620,17 +623,17 @@ const copyReasons: Record<string, string> = {
 
 /** Old copies of files that may hold secrets, kept by earlier versions of Still (local history and
  *  unsaved-change backups): moved to a quarantine folder automatically, the rest listed for review. */
-function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
+function ProtectedCopies({ notify }: { notify: Notify }) {
   const [status, setStatus] = useState<ProtectedStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [deleting, setDeleting] = useState(false)
   const [confirm, setConfirm] = useState('')
-  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify) }
+  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify.fail) }
   useEffect(refresh, [])
   async function job(work: () => Promise<string>) {
     setBusy(true)
-    try { notify(await work()) } catch (error) { notify(error) } finally { setBusy(false); refresh() }
+    try { notify(await work()) } catch (error) { notify.fail(error) } finally { setBusy(false); refresh() }
   }
   const last = status?.last
   const name = (id: string) => id.split('/').pop() ?? id
@@ -674,11 +677,11 @@ function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
 }
 
 /** The `still` command, Open with Still in Explorer, and settings as a file. */
-function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
+function LaunchSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const windows = navigator.userAgent.includes('Windows')
   async function exportSettings() {
-    if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
+    if (await exportSettingsFile(settings)) notify.done('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
     const message = await importSettingsFile(update)
@@ -687,18 +690,18 @@ function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
   return <section className="settings-group">
     <h3>Command line and backups</h3>
     {windows ? <Toggle label="Still in File Explorer and the terminal" description="Right-click a folder (on Windows 11: Show more options) and choose Open with Still; code and text files list Still under Open with; and still . in a new terminal opens the folder you're in. Kept up to date each time Still starts."
-        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify) }} />
+        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify.fail) }} />
       : <div className="setting-row"><span className="setting-text"><span>The still command</span><small>Type still . in a terminal to open the folder you're in, or still notes.md to open a file.</small></span>
-        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify) }}>Add command</button></div>}
+        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify.fail) }}>Add command</button></div>}
     <div className="setting-row"><span className="setting-text"><span>Settings file</span><small>Your settings, themes, snippets and shortcuts in one file, to move them to another computer or keep a copy.</small></span>
-      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify) }}>Import…</button></span></div>
+      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify.fail) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify.fail) }}>Import…</button></span></div>
   </section>
 }
 
-function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
+function ServerSettings({ notify }: { notify: Notify }) {
   const [overview, setOverview] = useState<SshOverview | null>(null)
   const [editing, setEditing] = useState<typeof blankHost | null>(null)
-  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify) }
+  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify.fail) }
   useEffect(refresh, [])
   return <section className="settings-group">
     <div className="settings-group-head"><h3>Saved servers</h3><button className="text-btn" onClick={() => setEditing(blankHost)} disabled={!desktop}><Icon glyph={Plus} size={13} />Add server</button></div>
@@ -707,7 +710,7 @@ function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
       <span className="setting-text"><span>{host.name}</span><small>{hostLabel(host)}{host.jump ? ' · via ' + host.jump : ''}{host.forwards.length ? ' · forwards ' + host.forwards.join(', ') : ''}</small></span>
       <span className="flex gap-1">
         <IconButton glyph={Pencil} label={'Edit ' + host.name} onClick={() => setEditing(host)} />
-        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify) }} />
+        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify.fail) }} />
       </span>
     </div>)}
     {overview && !overview.saved.length && <p className="help">No saved servers.</p>}
@@ -964,19 +967,50 @@ function GitSettings() {
 /** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
 const builtInGithubClientId = ''
 
+type Account = { login: string; name: string; email: string }
+/** Where Still keeps the sign-in when git has no password store: until it closes, or in a plain text file. */
+type Keep = 'session' | 'file'
+
+const accountKey = 'still.githubAccount'
+/** Who is signed in, for the settings page. One kept only until Still closes is forgotten with it. */
+function savedAccount(): Account | null {
+  try { return JSON.parse(sessionStorage.getItem(accountKey) || localStorage.getItem(accountKey) || 'null') } catch { return null }
+}
+function saveAccount(account: Account | null, keep: Keep | null) {
+  try {
+    sessionStorage.removeItem(accountKey); localStorage.removeItem(accountKey)
+    if (account) (keep === 'session' ? sessionStorage : localStorage).setItem(accountKey, JSON.stringify(account))
+  } catch { /* storage unavailable */ }
+}
+
 export function GithubAccount() {
-  const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
+  const [identity, setIdentity] = useState<{ name: string; email: string; everywhere: boolean } | null>(null)
+  const [signs, setSigns] = useState(false)
+  /** The question where to keep the sign-in, while it's open. */
+  const [asking, setAsking] = useState<((keep: Keep | null) => void) | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessageState] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const setMessage = (text: string, tone: 'ok' | 'error' = 'ok') => setMessageState(text ? { tone, text } : null)
-  const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
-  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
+  const [account, setAccount] = useState(savedAccount)
+  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; everywhere: boolean }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
   const { settings, update } = useSettings()
   const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
   const cancelled = useRef(false)
   useEffect(() => () => { cancelled.current = true }, [])
+  /** Asks where to keep the sign-in if git has no password store. Null: git keeps it; false: they cancelled. */
+  async function whereToKeep(): Promise<Keep | null | false> {
+    if (!await invoke<boolean>('github_sign_in_asks')) return null
+    const keep = await new Promise<Keep | null>(resolve => setAsking(() => resolve))
+    setAsking(null)
+    return keep ?? false
+  }
+  async function useEverywhere(everywhere: boolean) {
+    if (busy || everywhere === identity?.everywhere) return
+    setBusy(true); setMessage('')
+    try { await invoke('git_identity_everywhere', { everywhere }) } catch (error) { setMessage(String(error), 'error') } finally { setBusy(false); refresh() }
+  }
   /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device.
    *  On desktop the exchange happens in Rust: the device code and the access token never reach this page. */
   async function browserSignIn() {
@@ -985,6 +1019,8 @@ export function GithubAccount() {
     setBusy(true); setMessage(''); cancelled.current = false
     let flow = ''
     try {
+      const keep = await whereToKeep()
+      if (keep === false || cancelled.current) return
       const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId })
       flow = start.id
       setDevice({ code: start.userCode, url: start.verificationUri })
@@ -995,8 +1031,8 @@ export function GithubAccount() {
       while (!cancelled.current && Date.now() < until) {
         await new Promise(done => setTimeout(done, wait * 1000))
         if (cancelled.current) return
-        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: { login: string; name: string; email: string } }>('github_device_poll', { id: flow })
-        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account); return }
+        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: Account }>('github_device_poll', { id: flow, keep })
+        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account, keep); return }
         if (answer.state === 'pending') continue
         if (answer.state === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
         flow = ''
@@ -1009,10 +1045,10 @@ export function GithubAccount() {
     }
   }
   /** After either sign-in: remember who is signed in (not the token, which git keeps). */
-  function signedIn(signed: { login: string; name: string; email: string }) {
+  function signedIn(signed: Account, keep: Keep | null) {
     setAccount(signed)
-    try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
-    setMessage('Signed in. New commits are made as ' + signed.name + ' <' + signed.email + '>, and pushes to GitHub use this token.')
+    saveAccount(signed, keep)
+    setMessage(keep === 'session' ? 'Signed in until you close Still.' : 'Signed in.')
     refresh()
   }
   /** Signs in with a pasted token: checked with GitHub in Rust and kept by git; it isn't sent back here. */
@@ -1021,7 +1057,9 @@ export function GithubAccount() {
     if (!token) return
     setBusy(true); setMessage('')
     try {
-      signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
+      const keep = await whereToKeep()
+      if (keep === false) return
+      signedIn(await invoke<Account>('github_sign_in_token', { token, keep }), keep)
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error), 'error'); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
@@ -1029,15 +1067,15 @@ export function GithubAccount() {
   }
   async function signOut() {
     setBusy(true)
-    try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
+    try { await invoke('github_account_clear'); setAccount(null); saveAccount(null, null); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
     catch (error) { setMessage(String(error), 'error') } finally { setBusy(false) }
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
-    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub, pushes don't ask for a password, and Pull requests can read private repositories and post replies.
-      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
+    {!account && <p className="help mb-3">Sign in so commits show up as yours on GitHub, pushes don’t ask for a password, and Pull requests can read private repositories and post replies.
+      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>}
     {account ? <div className="setting-row">
-      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
+      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;. Pushes to GitHub don’t ask for a password.</small></span>
       <button className="text-btn" disabled={busy} onClick={() => { void signOut() }}>Sign out</button>
     </div> : <>
       <div className="setting-row">
@@ -1072,14 +1110,44 @@ export function GithubAccount() {
       </form>
     </>}
     {account && message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
-    {desktop && <SignedCommits login={account?.login ?? null} />}
+    {desktop && <SignedCommits login={account?.login ?? null} onSigns={setSigns} />}
+    {identity && (account || signs || identity.everywhere) && <div className="setting-row">
+      <span className="setting-text"><span>Use this name and signing for</span><small>{identity.everywhere
+        ? 'Every commit made with Git on this computer, also outside Still. Switching back puts your earlier Git settings back.'
+        : 'Only commits you make in Still, also in its terminal. Git in other programs keeps its own settings.'}</small></span>
+      <Segmented label="Use this name and signing for" value={identity.everywhere ? 'all' : 'still'} onChange={value => { void useEverywhere(value === 'all') }}
+        options={[{ value: 'still', label: 'Commits in Still' }, { value: 'all', label: 'All commits' }]} /></div>}
+    {asking && <KeepDialog onAnswer={asking} />}
   </section>
+}
+
+/** Asked on a computer where git has no password store (Linux without one): where the sign-in may be kept. */
+function KeepDialog({ onAnswer }: { onAnswer: (keep: Keep | null) => void }) {
+  const [keep, setKeep] = useState<Keep>('session')
+  const choices: { value: Keep; label: string; help: string }[] = [
+    { value: 'session', label: 'Until I close Still', help: 'You sign in again next time.' },
+    { value: 'file', label: 'In a plain text file', help: 'You stay signed in, but any program you run can read the token in ~/.git-credentials.' },
+  ]
+  return createPortal(<Modal title="Where should Still keep your sign-in?" className="keep-dialog" onClose={() => onAnswer(null)}>
+    <div className="sheet-body"><p className="help">This computer has no password store for Git to use, so Still can’t keep your GitHub token safely.</p>
+    <div role="radiogroup" aria-label="Where to keep the sign-in" onKeyDown={event => {
+      if (!event.key.startsWith('Arrow')) return
+      event.preventDefault()
+      const other = keep === 'session' ? 'file' : 'session'
+      setKeep(other)
+      event.currentTarget.querySelector<HTMLElement>(`[data-keep="${other}"]`)?.focus()
+    }}>
+      {choices.map(choice => <button key={choice.value} type="button" role="radio" aria-checked={keep === choice.value} tabIndex={keep === choice.value ? 0 : -1}
+        data-keep={choice.value} className="pick-row" onClick={() => setKeep(choice.value)}><i /><span><b>{choice.label}</b><small>{choice.help}</small></span></button>)}
+    </div>
+    <div className="sheet-actions"><button className="text-btn" onClick={() => onAnswer(null)}>Cancel</button><button className="text-btn primary" onClick={() => onAnswer(keep)}>Continue</button></div></div>
+  </Modal>, document.body)
 }
 
 /** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. Each step is reported
  *  separately (key on this computer, added to GitHub, confirmed by GitHub's own list); "ready" only
  *  when GitHub confirms it. Only the public key is ever shown or copied. */
-function SignedCommits({ login }: { login: string | null }) {
+function SignedCommits({ login, onSigns }: { login: string | null; onSigns: (signs: boolean) => void }) {
   const [signing, setSigning] = useState<Signing | null>(null)
   const [busy, setBusy] = useState<'' | 'turning' | 'adding' | 'checking' | 'protecting'>('')
   const [error, setError] = useState('')
@@ -1104,16 +1172,17 @@ function SignedCommits({ login }: { login: string | null }) {
     const wasOn = Boolean(signing?.enabled)
     const result = await run('turning', () => invoke<Signing>('git_signing_set', { enable, title: 'Still', login }))
     // Only when Rust reports signing really on with a public key (an error returns null).
-    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: git now signs new commits with it.' })
+    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: new commits are signed with it.' })
   }
+  useEffect(() => onSigns(Boolean(signing?.enabled)), [signing?.enabled, onSigns])
   const view = describeSigning(signing, login)
   const protection = signing?.protection ?? ''
   const stepMark = { done: '✓', failed: '✗', 'not-yet': '○', unknown: '?' } as const
   const stepWord = { done: 'done', failed: 'not done', 'not-yet': 'not yet', unknown: 'not known' } as const
   return <>
-    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (login ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key for this' + (login ? ' and adds it to your account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
-    <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    <p className="help">The key (~/.ssh/still_signing) has no passphrase. It can sign commits but can't sign in or push.</p>
     {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
     {action && <p className={action.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
@@ -1192,12 +1261,12 @@ function UpdateCheck() {
 
 const repository = 'https://github.com/Yuyao24/still-ide'
 
-function About({ notify }: { notify: (message: unknown) => void }) {
+function About({ notify }: { notify: Notify }) {
   const [paths, setPaths] = useState<AppPaths | null>(null)
   const [plan, setPlan] = useState<PlanItem[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [confirm, setConfirm] = useState('')
-  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify) }, [])
+  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify.fail) }, [])
   const grouped = useMemo(() => ({
     remove: plan?.filter(item => item.action === 'remove' || item.action === 'package') ?? [],
     keep: plan?.filter(item => item.action === 'keep') ?? [],
@@ -1205,7 +1274,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
   }), [plan])
   async function inspect() {
     setLoading(true)
-    try { setPlan(await home.uninstallPlan()) } catch (error) { notify(error) } finally { setLoading(false) }
+    try { setPlan(await home.uninstallPlan()) } catch (error) { notify.fail(error) } finally { setLoading(false) }
   }
   return <>
     <section className="settings-group">
@@ -1213,7 +1282,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
       <p className="help">A keyboard-centric editor for Python, Java and more, built with Tauri, Rust and React.</p>
       <p className="help mt-2"><a className="about-link" href={repository} onClick={event => {
         event.preventDefault()
-        if (desktop) void invoke('open_external', { url: repository }).catch(notify)
+        if (desktop) void invoke('open_external', { url: repository }).catch(notify.fail)
         else window.open(repository, '_blank', 'noopener')
       }}>Still on GitHub ↗</a> · source code, releases and issues</p>
       {desktop && <UpdateCheck />}
@@ -1241,7 +1310,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
         <div className="flex gap-2 mt-2">
           <button className="text-btn" onClick={() => { setPlan(null); setConfirm('') }}>Cancel</button>
           <button className="text-btn primary danger" disabled={confirm.trim().toLowerCase() !== 'uninstall'}
-            onClick={() => { void home.uninstall(confirm).catch(notify) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
+            onClick={() => { void home.uninstall(confirm).catch(notify.fail) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
         </div>
         <p className="help mt-2">Still closes, finishes removing itself in the background, and shows a notification when done.</p>
       </div>}

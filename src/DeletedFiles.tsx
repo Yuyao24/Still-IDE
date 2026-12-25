@@ -7,6 +7,7 @@ import Editor, { type EditorOptions } from './Editor'
 import { ago, savedAt, savedOn } from './savedTimes'
 import { Icon, Modal } from './ui'
 import type { DialogState } from './Workbench'
+import type { Notify } from './notices'
 
 const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')))
@@ -17,7 +18,7 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
   rootPath: string
   project: string
   options: EditorOptions
-  notify: (error: unknown) => void
+  notify: Notify
   ask: (dialog: DialogState) => void
   /** Whether a file's open tab has unsaved changes, or ever held secrets. */
   tab: (path: string) => { unsaved: boolean; sensitive: boolean }
@@ -36,7 +37,7 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
 
   function show(path: string, id: string) {
     const key = wanted.current = path + '\n' + id
-    history.read(rootPath, path, id).then(text => { if (wanted.current === key) setShown({ path, id, text }) }).catch(notify)
+    history.read(rootPath, path, id).then(text => { if (wanted.current === key) setShown({ path, id, text }) }).catch(notify.fail)
   }
   function choose(file: DeletedFile) {
     setOpen(file.path)
@@ -48,7 +49,7 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
       if (!current) return
       setFiles(list)
       if (list.length) choose(list[0])
-    }).catch(error => { if (current) { setFailed(true); notify(error) } })
+    }).catch(error => { if (current) { setFailed(true); notify.fail(error) } })
     return () => { current = false; wanted.current = '' }
   }, [rootPath])
 
@@ -60,7 +61,7 @@ export function DeletedFiles({ rootPath, project, options, notify, ask, tab, onR
     try {
       if (await history.restore(rootPath, shown.path, shown.id, to, replace, sensitive)) onRestored(to, shown.path)
       else setTaken(to)
-    } catch (error) { notify(error) } finally { setBusy(false) }
+    } catch (error) { notify.fail(error) } finally { setBusy(false) }
   }
   function restoreAs() {
     setTaken(null)
