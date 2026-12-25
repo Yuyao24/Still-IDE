@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { Copy, FilePlus2, Quote, RotateCcw } from 'lucide-react'
 import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, explain, githubFallbackModels, isCompatible, keys } from './ai'
 import { renderMarkdown } from './Preview'
-import { mod } from './bridge'
+import { clipboard, mod } from './bridge'
+import { grouped } from './menus'
+import type { MenuEntry } from './ui'
 
 type ToolCall = { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }
 type Pending = { id: string; request: Approval; answer: (ok: boolean) => void }
@@ -49,10 +52,10 @@ function ApprovalCard({ pending, provider, onAnswer }: { pending: Pending; provi
   </div>
 }
 
-function Reply({ turn, provider, onAnswer }: { turn: Turn; provider: string; onAnswer: (pending: Pending, ok: boolean) => void }) {
+function Reply({ turn, provider, onAnswer, onMenu }: { turn: Turn; provider: string; onAnswer: (pending: Pending, ok: boolean) => void; onMenu: (event: MouseEvent<HTMLElement>) => void }) {
   const html = useMemo(() => turn.text ? renderMarkdown(turn.text) : '', [turn.text])
   const [showThinking, setShowThinking] = useState(false)
-  return <div className="chat-turn assistant">
+  return <div className="chat-turn assistant" onContextMenu={onMenu}>
     {turn.thinking && <button className="chat-thinking" onClick={() => setShowThinking(value => !value)} aria-expanded={showThinking}>{showThinking ? 'Hide thinking' : 'Thought about it'}</button>}
     {showThinking && turn.thinking && <p className="chat-thinking-text">{turn.thinking}</p>}
     {turn.tools.map(tool => <div key={tool.id} className={'chat-tool state-' + tool.state} title={tool.detail}>
@@ -67,6 +70,12 @@ function Reply({ turn, provider, onAnswer }: { turn: Turn; provider: string; onA
   </div>
 }
 
+/** Terminal text as a code block, whatever backticks it holds itself. */
+function fenced(text: string) {
+  const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map(run => run[0].length + 1)))
+  return fence + '\n' + text.replace(/\s+$/, '') + '\n' + fence + '\n\n'
+}
+
 interface Props {
   settings: AiSettings
   host: Omit<AgentHost, 'approve'>
@@ -76,10 +85,16 @@ interface Props {
   onSettings: () => void
   onClose: () => void
   focusKey: number
+  /** Text to quote in the message box (from the terminal), taken once. */
+  quote: string | null
+  onQuoted: () => void
+  onMenu: (event: MouseEvent, items: MenuEntry[]) => void
+  onNewFile: (text: string) => void
+  notify: (message: unknown) => void
 }
 
 /** The Chat island: ask about the project, or let the agent make changes you approve one by one. */
-export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose, focusKey }: Props) {
+export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose, focusKey, quote, onQuoted, onMenu, onNewFile, notify }: Props) {
   const [turns, setTurns] = useState<Turn[]>([])
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem('still.chat.mode') as Mode) || 'agent')
   const [input, setInput] = useState('')
@@ -108,6 +123,34 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
   useEffect(() => { clearOps(); return () => { abort.current?.abort(); redactor.current.clear(); clearOps() } }, [])
   useEffect(() => { github.current = [] }, [settings.provider])
   useEffect(() => { const node = list.current; if (node && node.scrollHeight - node.scrollTop - node.clientHeight < 160) node.scrollTop = node.scrollHeight }, [turns])
+
+  /** Adds text to the message box, below what is already there, with the caret after it. */
+  function addToInput(text: string) {
+    setInput(previous => (previous.trim() ? previous.trimEnd() + '\n\n' : '') + text)
+    requestAnimationFrame(() => { const node = box.current; if (node) { node.focus(); node.setSelectionRange(node.value.length, node.value.length); node.scrollTop = node.scrollHeight } })
+  }
+  useEffect(() => { if (quote !== null) { onQuoted(); addToInput(fenced(quote)) } }, [quote])
+
+  function messageMenu(event: MouseEvent<HTMLElement>, turn: Turn) {
+    // Boxes to type in and approval buttons keep their own behaviour.
+    if (!turn.text || (event.target as Element).closest('.chat-approval')) return
+    event.preventDefault()
+    const node = event.currentTarget, mine = turn.role === 'user'
+    const shown = mine ? turn.text : (node.querySelector<HTMLElement>('.chat-text')?.innerText ?? turn.text).trim()
+    // What is selected in this message is what gets quoted; otherwise all of it.
+    const selection = getSelection()
+    const part = selection && !selection.isCollapsed && node.contains(selection.anchorNode) && node.contains(selection.focusNode) ? selection.toString().trim() : ''
+    const asked = mine ? turn : turns.slice(0, turns.indexOf(turn)).filter(item => item.role === 'user').at(-1)
+    const copy = (text: string) => { void clipboard.write(text).catch(notify) }
+    onMenu(event, grouped([
+      { label: 'Copy message', icon: Copy, action: () => copy(shown) },
+      !mine && { label: 'Copy as Markdown', action: () => copy(turn.text) },
+      { label: 'Quote in reply', icon: Quote, action: () => addToInput((part || (mine ? turn.text : shown)).split('\n').map(line => ('> ' + line).trimEnd()).join('\n') + '\n\n') },
+    ], [
+      asked && { label: 'Ask again', icon: RotateCcw, disabled: busy, action: () => { void send(asked.text) } },
+      !mine && { label: 'Open as a new file', icon: FilePlus2, disabled: busy && turn === turns.at(-1), action: () => onNewFile(turn.text.trimEnd() + '\n') },
+    ]))
+  }
 
   const update = (id: string, change: (turn: Turn) => Turn) => setTurns(previous => previous.map(turn => turn.id === id ? change(turn) : turn))
 
@@ -200,8 +243,8 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
         </>}
       </div>}
       {turns.map(turn => turn.role === 'user'
-        ? <div key={turn.id} className="chat-turn user">{turn.text}</div>
-        : <Reply key={turn.id} turn={turn} provider={providerLabel} onAnswer={answer} />)}
+        ? <div key={turn.id} className="chat-turn user" onContextMenu={event => messageMenu(event, turn)}>{turn.text}</div>
+        : <Reply key={turn.id} turn={turn} provider={providerLabel} onAnswer={answer} onMenu={event => messageMenu(event, turn)} />)}
       {busy && <span className="chat-working" aria-label="Working"><i /><i /><i /></span>}
     </div>
     <form className="chat-input" onSubmit={event => { event.preventDefault(); void send() }}>

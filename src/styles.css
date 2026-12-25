@@ -149,9 +149,7 @@ button.chrome-branch:hover { color: var(--ink); }
 .island.main { grid-column: 2; }
 .side-views { display: flex; align-items: stretch; gap: 0; height: 42px; padding: 0 10px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
 .side-views button { position: relative; display: flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--muted); font-size: 12px; transition: color var(--fast) var(--ease); }
-.side-views button > span:not(.nav-count) { display: none; }
 .side-views button.is-active { color: var(--ink); }
-.side-views button.is-active > span:not(.nav-count) { display: inline; animation: fade var(--base) var(--ease); }
 .side-views button::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 1px; background: var(--ink); transform: scaleX(0); transition: transform var(--base) var(--ease); }
 .side-views button.is-active::after { transform: scaleX(1); }
 .side-views button:hover { color: var(--ink); }
@@ -1575,7 +1573,7 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .pane-map-close { position: absolute; top: 6px; right: 6px; width: 18px; height: 18px; display: grid; place-items: center; color: var(--muted); background: var(--editor); border: 1px solid var(--line); opacity: 0; transition: opacity var(--fast) var(--ease); z-index: 2; }
 .pane-map:hover .pane-map-close, .pane-map-close:focus-visible { opacity: 1; }
 .pane-map-close:hover { color: var(--ink); }
-.side-views .side-close { margin-left: auto; padding: 0 4px; color: var(--muted); }
+.side-views .side-close { color: var(--muted); }
 .side-views .side-close:hover { color: var(--ink); }
 
 /* Home: Studio on Paper. The project you were in, large, with Continue; other projects in an
@@ -1616,8 +1614,17 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 
 /* Island headers line up: the sidebar's view tabs, the editor's file tabs and the right bar's
    tabs are one height, with the same inset hairline and the active underline on that line. */
-.side-views { height: 50px; padding: 0 8px 0 16px; align-items: stretch; }
-.side-views .side-close { align-self: center; }
+.side-views { height: 50px; padding: 0 12px 0 20px; align-items: stretch; }
+/* Icons only: they and the X keep their places in every view. In a narrow sidebar the icons move
+   closer together (92px: five icons and a two-digit count), so nothing pushes the X. */
+.side-tabs { display: flex; align-items: stretch; flex: 1; min-width: 0; gap: clamp(2px, calc((100% - 92px) / 4), 17px); }
+.side-views .side-tabs button { padding: 0; }
+.side-views .side-tabs button::after { left: 0; right: 0; }
+.side-views .side-close { align-self: center; display: inline-grid; padding: 0; }
+.side-views .side-close::after { content: none; }
+/* The first two hints start at the sidebar's edge rather than centred, so they aren't cut off. */
+.side-tabs [data-tip]:nth-child(-n+2)::before { left: 0; transform: translate(0, -3px); }
+.side-tabs [data-tip]:nth-child(-n+2):hover::before, .side-tabs [data-tip]:nth-child(-n+2):focus-visible::before { transform: none; }
 .right-views { flex: 0 0 50px; align-items: stretch; padding: 0 8px 0 16px; position: relative; border-bottom-color: transparent !important; }
 .right-views::after { content: ""; position: absolute; left: 16px; right: 16px; bottom: -1px; height: 1px; background: var(--line); pointer-events: none; }
 .right-views button[role=tab] { position: relative; height: auto; box-shadow: none !important; }
@@ -1920,3 +1927,32 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .reduce-motion .intro-sat, .reduce-motion .intro-steps::after { transition: none; }
 
 .idle-drift pre.is-middle { animation-name: idle-rise, idle-fade-middle; }
+
+/* The branch menu: a search box, then the branches in groups. */
+.branch-menu { display: flex; flex-direction: column; width: 290px; min-width: 0; }
+.menu-search { display: flex; align-items: center; gap: 8px; flex: none; height: 30px; margin: 4px 5px 8px; padding: 0 10px; border: 1px solid var(--ink); color: var(--muted); }
+.menu-search svg { flex: none; }
+.menu-search input { flex: 1; min-width: 0; background: none; border: 0; outline: none; color: var(--ink); font-size: 12.5px; }
+.menu-search input::placeholder { color: var(--muted); }
+.branch-list { flex: 1; min-height: 0; overflow: auto; }
+.menu-group { padding: 7px 10px 3px; font-size: 11px; color: var(--muted); }
+.branch-new { position: sticky; bottom: 0; background: var(--editor); }
+.branch-list .branch-new:first-child .menu-separator { display: none; }
+
+/* The New file window. */
+.new-file-label { display: block; margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink); }
+.new-file-types { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 0 0 18px; }
+.new-file-types .template { border-radius: 0; }
+.new-file-types .template small { font-family: var(--font-mono); font-size: 10.5px; }
+.new-file-types .template.is-active { border-color: var(--ink); }
+.new-file-types .template.is-active b { color: var(--ink); }
+.new-file-path { height: 36px; padding: 0 11px; font: 12.5px var(--font-mono); }
+.new-file-path.is-bad, .new-file-path.is-bad:hover, .new-file-path.is-bad:focus { border-color: var(--red); }
+.new-file-help { margin: 7px 0 18px; font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.new-file-help b { font-weight: 500; color: var(--ink); }
+.new-file-help.is-bad { color: var(--red); }
+.new-file-start { display: flex; align-items: center; justify-content: space-between; margin: 0 0 20px; }
+.new-file-start .new-file-label { margin: 0; }
+.new-file-start .segmented { border-radius: 0; }
+.new-file-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.new-file-actions .text-btn { min-height: 32px; padding: 4px 14px; }

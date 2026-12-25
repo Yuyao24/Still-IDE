@@ -415,7 +415,7 @@ fn write_locked(held: &Held, base: &Path, asked: &str, contents: String, previou
 }
 
 fn search_local(base: &Path, query: &str) -> Result<workspace::SearchResult> {
-    workspace::search_in(base, query, false, false, false, &mut |asked, full| {
+    workspace::search_in(base, base, query, false, false, false, &mut |asked, full| {
         // Opened without following links, judged by where the open file really is; sensitive files
         // (and any that can't be checked) are skipped without being read.
         if is_sensitive(asked) {
@@ -567,7 +567,7 @@ fn commit_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: &str, id: 
 /// The assistant's remote search: sensitive names are excluded on the server where grep allows, and
 /// every result is dropped unless its resolved path is inside the project and not sensitive.
 fn remote_search(runner: &dyn Runner, root: &str, query: &str) -> Result<AgentSearch> {
-    let (found, truncated) = ssh::search_remote(runner, root, query, false, false, false, &remote_fs::sensitive_excludes())?;
+    let (found, truncated) = ssh::search_remote(runner, root, None, query, false, false, false, &remote_fs::sensitive_excludes())?;
     Ok(AgentSearch {
         truncated,
         matches: found
@@ -950,7 +950,7 @@ mod tests {
         let paths: Vec<&str> = found.matches.iter().map(|item| item.path.as_str()).collect();
         assert_eq!(paths, vec!["src/app.py"]);
         // Your own search is unchanged and still finds them.
-        let yours = workspace::search_in(&base, MARKER, false, false, false, &mut |_, full| fs::read_to_string(full).ok()).unwrap();
+        let yours = workspace::search_in(&base, &base, MARKER, false, false, false, &mut |_, full| fs::read_to_string(full).ok()).unwrap();
         assert_eq!(yours.matches.len(), 3);
     }
 

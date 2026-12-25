@@ -311,7 +311,7 @@ export function RemotePanel(props: PanelProps) {
   useEffect(() => { props.onRefresh() }, [])
   const overview = props.overview
   return <>
-    <div className="side-head"><h2 className="section-label">Remote</h2>
+    <div className="side-head"><h2 className="section-label">Servers</h2>
       <div className="flex items-center gap-0.5">
         <IconButton glyph={Plus} label="Add server" onClick={() => props.onEdit(blankHost)} disabled={!desktop} />
         <IconButton glyph={RefreshCw} label="Refresh servers" onClick={props.onRefresh} />

@@ -173,6 +173,7 @@ fn main() {
             workspace::create_file,
             workspace::create_folder,
             workspace::rename_path,
+            workspace::copy_path,
             workspace::delete_path,
             workspace::search_workspace,
             process::detect_runtimes,

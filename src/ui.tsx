@@ -79,7 +79,7 @@ export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: numb
   return <div ref={ref} className="exit-wrap">{children}</div>
 }
 
-export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; autoFocus?: boolean }) {
+export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
@@ -108,7 +108,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
     const box = element.getBoundingClientRect()
     setOpen({ index, x: box.right + 2, y: box.top - 5, focus })
   }
-  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '')} role="menu" style={position} onKeyDown={event => {
+  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '')} role="menu" style={{ ...position, minWidth: width }} onKeyDown={event => {
     if ((event.target as Element).closest('.menu') !== ref.current) return
     const buttons = [...(ref.current?.querySelectorAll<HTMLButtonElement>(':scope > button:not(:disabled)') ?? [])]
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
@@ -152,7 +152,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
   </div>
 }
 
-export interface MenuState { x: number; y: number; items: MenuEntry[] }
+export interface MenuState { x: number; y: number; items: MenuEntry[]; width?: number; /** Shown in place of a plain list of items (the branch menu, with its search). */ panel?: (onClose: () => void) => ReactNode }
 
 /** Centered modal sheet with a header and close button. */
 export function Modal({ title, onClose, children, wide, className = '', centered }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean }) {
@@ -162,7 +162,7 @@ export function Modal({ title, onClose, children, wide, className = '', centered
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const node = ref.current
-    const first = node?.querySelector<HTMLElement>('[autofocus], input, select, textarea, button:not(.modal-close)')
+    const first = node?.querySelector<HTMLElement>('[data-autofocus]') ?? node?.querySelector<HTMLElement>('[autofocus], input, select, textarea, button:not(.modal-close)')
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
