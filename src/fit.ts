@@ -10,7 +10,7 @@ export function useTabOverflow(ref: RefObject<HTMLElement | null>, selected: str
     const node = ref.current
     if (!node) return
     const reveal = () => {
-      const tab = node.querySelector<HTMLElement>(':scope > .tab.is-active')
+      const tab = node.querySelector<HTMLElement>('.tab.is-active')
       if (!tab) return
       // Straight there: a smooth scroll would be overtaken by the next change of width.
       const left = tab.offsetLeft - 12, right = tab.offsetLeft + tab.offsetWidth + 12
@@ -32,7 +32,7 @@ export function useTabOverflow(ref: RefObject<HTMLElement | null>, selected: str
     reveal()
     const observer = new ResizeObserver(measure)
     observer.observe(node)
-    node.querySelectorAll(':scope > .tab').forEach(tab => observer.observe(tab))
+    node.querySelectorAll('.tab').forEach(tab => observer.observe(tab))
     return () => observer.disconnect()
   }, [selected, key, over])
   return over

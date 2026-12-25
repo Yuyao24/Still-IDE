@@ -140,14 +140,14 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
     </div>
     <div className="full-main pr-main">
       {!picked ? <p className="full-empty"><Icon glyph={GitPullRequest} size={14} /> Choose a pull request to read it.</p> : <div className="pr-detail">
-        <header className="pr-head">
+        <div className="pr-head">
           <h2>{picked.title} <span className="pr-number">#{picked.number}</span></h2>
           <p className="muted">{picked.user.login} wants to merge <code>{picked.head.ref}</code> into <code>{picked.base.ref}</code> · opened {relativeTime(Date.parse(picked.created_at))}</p>
           <div className="pr-actions">
             <button className="text-btn primary" disabled={busy} onClick={() => { void checkout() }}>Check out locally</button>
             <button className="text-btn" onClick={() => onLink(picked.html_url)}><Icon glyph={ExternalLink} size={12} />Open on GitHub</button>
           </div>
-        </header>
+        </div>
         {body ? <article className="doc-markdown pr-body" dangerouslySetInnerHTML={{ __html: body }} /> : <p className="muted pr-body">No description.</p>}
         <h3 className="pr-section">Files changed {files ? `· ${files.length}` : ''}</h3>
         {!files ? <p className="muted">Loading…</p> : files.map(file => <details key={file.filename} className="pr-file" open={files.length <= 6}>

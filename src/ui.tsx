@@ -1,5 +1,6 @@
 import { createContext, useContext, type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
 import { Braces, Check, Coffee, Copy, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
+import { returnFocus } from './focus'
 import { maximizeGlyph, playClick, playMaximize } from './iconMotion'
 
 export const IconContext = createContext(1.5)
@@ -138,6 +139,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, fr
       if (document.activeElement !== document.body && !node?.contains(document.activeElement)) return
       if (onLeave) onLeave()
       else (from?.matches('button') ? from : from?.querySelector('button'))?.focus({ preventScroll: true })
+      returnFocus(node)
     }
   }, [from])
   useEffect(() => {
@@ -207,16 +209,15 @@ export function Modal({ title, onClose, children, wide, className = '', centered
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop)
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
     const node = ref.current
     const first = node?.querySelector<HTMLElement>('[data-autofocus]') ?? node?.querySelector<HTMLElement>('[autofocus], input, select, textarea, button:not(.modal-close)')
     first?.focus()
-    return () => { if (previous?.isConnected) previous.focus() }
+    return () => returnFocus(node)
   }, [])
   return <div ref={backdrop} className={'modal-backdrop' + (centered ? ' is-centered' : '')} onMouseDown={event => { if (event.target === event.currentTarget && !holds) onClose() }}>
     <section ref={ref} className={'sheet ' + (wide ? 'sheet-wide ' : '') + className} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
-      <header className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></header>
+      <div className="sheet-head"><h2>{title}</h2><IconButton glyph={X} label="Close" className="modal-close" onClick={onClose} /></div>
       {children}
     </section>
   </div>
@@ -257,7 +258,7 @@ export function useSlider(key: unknown) {
     const node = ref.current
     if (!node) return
     const measure = () => {
-      const target = node.querySelector<HTMLElement>(':scope > [data-slide]')
+      const target = node.querySelector<HTMLElement>(':scope > [data-slide], :scope > [role="tablist"] > [data-slide]')
       setBox(previous => {
         if (!target) return null
         const next = { left: target.offsetLeft, width: target.offsetWidth }
@@ -267,7 +268,7 @@ export function useSlider(key: unknown) {
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(node)
-    node.querySelectorAll(':scope > *').forEach(child => observer.observe(child))
+    node.querySelectorAll(':scope > *, :scope > [role="tablist"] > *').forEach(child => observer.observe(child))
     return () => observer.disconnect()
   }, [key])
   const first = useRef(true)

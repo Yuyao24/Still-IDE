@@ -122,7 +122,7 @@ export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { root
     </div>
     <div className="full-main graph-main">
       {!picked ? <p className="full-empty"><Icon glyph={GitCommitHorizontal} size={14} /> Choose a commit to see what it changed.</p> : <>
-        <header className="graph-detail">
+        <div className="graph-detail">
           <pre className="graph-message">{detail?.message ?? picked.subject}</pre>
           <p className="muted">{detail ? detail.author + ' · ' + detail.date : picked.author} · <code>{picked.short}</code>{picked.parents.length > 1 ? ' · merge' : ''}</p>
           <div className="graph-files">
@@ -133,7 +133,7 @@ export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { root
             </button>)}
             {detail && !detail.files.length && <p className="muted">No file changes (a merge without conflicts, or an empty commit).</p>}
           </div>
-        </header>
+        </div>
         {file && <div className="full-editor graph-diff"><Editor key={picked.hash + file.path} path={file.path} text={file.diff.after} diff={file.diff} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>}
       </>}
     </div>

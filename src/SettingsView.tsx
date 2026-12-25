@@ -16,6 +16,7 @@ import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, 
 import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
 import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
+import { returnFocus } from './focus'
 import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 import { TrustedFolders } from './Trust'
 import type { Notify } from './notices'
@@ -51,9 +52,9 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   const [matches, setMatches] = useState<number | null>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
+    const node = backdrop.current
     searchInput.current?.focus({ preventScroll: true })
-    return () => { if (previous?.isConnected) previous.focus() }
+    return () => returnFocus(node)
   }, [])
   const term = query.trim().toLowerCase()
   // Links to each group on the page, so a long page (Editor, Appearance) is quick to get around.
@@ -114,7 +115,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
         </div>)}
       </nav>
       <div className="settings-body">
-        <header className="settings-head"><h2>{term ? (matches === 0 ? 'No matching settings' : 'Results for “' + query.trim() + '”') : sections.find(item => item.id === section)?.label}</h2><IconButton glyph={X} label="Close settings" onClick={onClose} /></header>
+        <div className="settings-head"><h2>{term ? (matches === 0 ? 'No matching settings' : 'Results for “' + query.trim() + '”') : sections.find(item => item.id === section)?.label}</h2><IconButton glyph={X} label="Close settings" onClick={onClose} /></div>
         {!term && jumps.length > 2 && <nav className="settings-jumps" aria-label="On this page">
           {jumps.map((label, index) => <button key={label + index} type="button" onClick={() => {
             const heading = body.current?.querySelectorAll<HTMLElement>('.settings-group')[index]
@@ -281,7 +282,7 @@ function Appearance({ notify }: { notify: Notify }) {
       <div className="setting-row"><span className="setting-text"><span>Interface size</span><small>Sidebar, tabs and menus</small></span>
         <Segmented label="Interface size" value={settings.uiFontSize} onChange={value => update({ uiFontSize: value })} options={[12, 13, 14, 15].map(value => ({ value, label: value + 'px' }))} /></div>
       <div className="setting-row"><span className="setting-text"><span>Code font</span><small>Editor and terminal. Fonts other than JetBrains Mono must be installed.</small></span>
-        <select className="field w-52" value={settings.editorFont} onChange={event => update({ editorFont: event.target.value })}>
+        <select className="field w-52" aria-label="Code font" value={settings.editorFont} onChange={event => update({ editorFont: event.target.value })}>
           {editorFonts.map(font => <option key={font.value} value={font.value}>{font.label}</option>)}
           {!editorFonts.some(font => font.value === settings.editorFont) && <option value={settings.editorFont}>{settings.editorFont}</option>}
         </select></div>
@@ -546,7 +547,7 @@ function TerminalSettings() {
   return <section className="settings-group">
     <h3>Terminal</h3>
     <div className="setting-row"><span className="setting-text"><span>Shell</span><small>Default uses $SHELL on macOS and Linux, and Windows PowerShell on Windows.</small></span>
-      <select className="field w-56" value={settings.terminalShell} onChange={event => update({ terminalShell: event.target.value })}>
+      <select className="field w-56" aria-label="Shell" value={settings.terminalShell} onChange={event => update({ terminalShell: event.target.value })}>
         <option value="">Default</option>
         {shells.map(shell => <option key={shell.path} value={shell.path}>{shell.name} — {shell.path}</option>)}
       </select></div>
@@ -588,7 +589,7 @@ function ProjectSettings({ notify }: { notify: Notify }) {
     <section className="settings-group">
       <h3>New projects</h3>
       <div className="setting-row"><span className="setting-text"><span>Default template</span></span>
-        <select className="field w-44" value={settings.newProjectTemplate} onChange={event => update({ newProjectTemplate: event.target.value })}>
+        <select className="field w-44" aria-label="Default template" value={settings.newProjectTemplate} onChange={event => update({ newProjectTemplate: event.target.value })}>
           <option value="python">Python</option><option value="java">Java</option><option value="node">JavaScript</option><option value="empty">Empty</option><option value="sample">Orbit Lab sample</option>
         </select></div>
       <Toggle label="Add a README" checked={settings.newProjectReadme} onChange={value => update({ newProjectReadme: value })} />
@@ -724,7 +725,7 @@ function ServerSettings({ notify }: { notify: Notify }) {
 
 const shortcutGroups: { title: string; items: [string, string][] }[] = [
   { title: 'General', items: [['Command palette and file finder', 'K / P'], ['Commands only', 'Shift+K'], ['Settings', ','], ['Go to Home', 'Shift+H'], ['Open folder', 'O'], ['New project (Home)', 'N'], ['Zoom code in / out / reset', '= / - / 0']] },
-  { title: 'Editor', items: [['Save / save all', 'S / Shift+S'], ['Close tab', 'W'], ['Next / previous tab', 'Tab / Shift+Tab'], ['Find in file', 'F'], ['Find in all files', 'Shift+F'], ['Go to line', 'Alt+G'], ['Toggle comment', '/'], ['Select next match', 'D'], ['Duplicate line', 'Shift+D'], ['Go to definition', '!F12 / Click'], ['Rename in this file', '!F2'], ['Refactor (extract variable or function)', 'Shift+R'], ['Quick fix', '!Alt+Enter'], ['Add a cursor', '!Alt+Click'], ['Next problem', '!F8']] },
+  { title: 'Editor', items: [['Save / save all', 'S / Shift+S'], ['Close tab', 'W'], ['Next / previous tab', 'Tab / Shift+Tab'], ['Move the tab left / right', 'Shift+PageUp / Shift+PageDown'], ['Find in file', 'F'], ['Find in all files', 'Shift+F'], ['Go to line', 'Alt+G'], ['Toggle comment', '/'], ['Select next match', 'D'], ['Duplicate line', 'Shift+D'], ['Go to definition', '!F12 / Click'], ['Rename in this file', '!F2'], ['Refactor (extract variable or function)', 'Shift+R'], ['Quick fix', '!Alt+Enter'], ['Add a cursor', '!Alt+Click'], ['Next problem', '!F8'], ['Leave the editor with the keyboard', '!Esc, then Tab'], ['Make Tab move on instead of indenting, or back', mod === '⌘' ? '!Shift+Option+M' : '!Ctrl+M']] },
   { title: 'Run', items: [['Run active file', 'Enter'], ['Check or compile only', 'Shift+Enter']] },
   { title: 'Layout', items: [['Overview of everything', 'Alt+O'], ['Show or hide the minimap', 'Shift+Y'], ['Focus mode', '.'], ['Show or hide the sidebar', 'B'], ['Files', 'Shift+E'], ['Search', 'Shift+F'], ['Git', 'Shift+G'], ['Packages', 'Shift+U'], ['Servers (outside the editor)', 'Shift+R'], ['Canvas', 'Shift+D'], ['Chat', 'Shift+A'], ['Terminal', 'J'], ['New terminal', 'Shift+`'], ['Fullscreen the focused island', 'Shift+M']] },
 ]
@@ -819,7 +820,7 @@ function AiSettingsView() {
         </div>
       </form>
       <div className="setting-row"><span className="setting-text"><span>Model</span><small>Opus is the most capable; Sonnet is faster; Haiku is quickest and cheapest.</small></span>
-        <select className="field" style={{ width: 200 }} value={settings.aiModel} onChange={event => update({ aiModel: event.target.value })}>{claudeModels.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}</select></div>
+        <select className="field" style={{ width: 200 }} aria-label="Model" value={settings.aiModel} onChange={event => update({ aiModel: event.target.value })}>{claudeModels.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}</select></div>
       <div className="setting-row"><span className="setting-text"><span>Effort</span><small>How long Claude thinks before answering. Higher is slower and uses more tokens.</small></span>
         <Segmented label="Effort" value={settings.aiEffort} onChange={value => update({ aiEffort: value })} options={[{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }]} /></div>
       <p className="help">Requests go straight from Still to Anthropic with your key and are billed to your account. The key is kept in your system's keychain, not in Still's settings file.</p>
@@ -833,7 +834,7 @@ function AiSettingsView() {
         <label>Server address<input className="field" value={settings.ollamaUrl} onChange={event => update({ ollamaUrl: event.target.value })} spellCheck={false} /></label>
       </div>
       <div className="setting-row"><span className="setting-text"><span>Model</span><small>Pick a model that supports tools (for example qwen3, llama3.1 or mistral-nemo) for the agent.</small></span>
-        {models?.length ? <select className="field" style={{ width: 200 }} value={settings.ollamaModel} onChange={event => update({ ollamaModel: event.target.value })}>{models.map(model => <option key={model}>{model}</option>)}</select>
+        {models?.length ? <select className="field" style={{ width: 200 }} aria-label="Model" value={settings.ollamaModel} onChange={event => update({ ollamaModel: event.target.value })}>{models.map(model => <option key={model}>{model}</option>)}</select>
           : <button className="text-btn" onClick={loadModels}>Look for models</button>}</div>
       {ollamaError && <p className="form-error">{ollamaError}</p>}
       {models && !models.length && <p className="help">Ollama is running but has no models. Run <code>ollama pull qwen3</code> in a terminal.</p>}
@@ -866,7 +867,7 @@ function GithubSettings() {
       </div>
     </form>
     <div className="setting-row"><span className="setting-text"><span>Model</span><small>Models marked “tools” can act as the agent (edit files, run commands); others answer questions. Copilot plans get higher limits.</small></span>
-      <select className="field" style={{ width: 240 }} value={settings.githubModel} onChange={event => update({ githubModel: event.target.value })}>
+      <select className="field" style={{ width: 240 }} aria-label="Model" value={settings.githubModel} onChange={event => update({ githubModel: event.target.value })}>
         {!models.some(model => model.id === settings.githubModel) && <option value={settings.githubModel}>{settings.githubModel}</option>}
         {models.map(model => <option key={model.id} value={model.id}>{model.name}{model.publisher ? ' · ' + model.publisher : ''}{model.tools ? ' · tools' : ''}</option>)}
       </select></div>
@@ -904,7 +905,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
       </div>
     </form>
     <div className="setting-row"><span className="setting-text"><span>Model</span><small>{hasKey ? 'The models this key can use.' : 'Save a key to see every model it can use.'}</small></span>
-      <select className="field" style={{ width: 240 }} value={model} onChange={event => update({ compatModels: { ...settings.compatModels, [provider]: event.target.value } })}>
+      <select className="field" style={{ width: 240 }} aria-label="Model" value={model} onChange={event => update({ compatModels: { ...settings.compatModels, [provider]: event.target.value } })}>
         {!models.includes(model) && <option value={model}>{model}</option>}
         {models.map(item => <option key={item} value={item}>{item}</option>)}
       </select></div>
@@ -936,7 +937,7 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
         update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
       }}>{providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></div>
     <div className="setting-row"><span className="setting-text"><span>Suggestion model</span><small>Smaller models answer faster, which matters more here than in chat.</small></span>
-      <select className="field" style={{ width: 240 }} value={settings.aiCompleteModel} onChange={event => update({ aiCompleteModel: event.target.value })}>
+      <select className="field" style={{ width: 240 }} aria-label="Suggestion model" value={settings.aiCompleteModel} onChange={event => update({ aiCompleteModel: event.target.value })}>
         {!choices.some(choice => choice.id === settings.aiCompleteModel) && <option value={settings.aiCompleteModel}>{settings.aiCompleteModel || 'Choose a model'}</option>}
         {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
       </select></div>

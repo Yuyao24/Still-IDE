@@ -27,14 +27,14 @@ export function MergeEditor({ rootPath, path, text, editorOptions, onChange, onR
   const left = conflictCount(text)
   const readOnly = { ...editorOptions, lineNumbers: true }
   return <div className="merge">
-    <header className="merge-head">
+    <div className="merge-head">
       <b>{path}</b>
       <span className={'merge-count' + (left ? ' is-open' : '')}>{left ? left + (left === 1 ? ' conflict left' : ' conflicts left') : 'No conflicts left'}</span>
       <span className="flex-1" />
       <button className="text-btn" disabled={!left} onClick={() => onChange(resolveAll(text, 'current'))}>Take all yours</button>
       <button className="text-btn" disabled={!left} onClick={() => onChange(resolveAll(text, 'incoming'))}>Take all incoming</button>
       <button className="text-btn primary" disabled={left > 0} onClick={onResolved} title={left ? 'Resolve every conflict first' : 'Save and stage the file'}>Mark as resolved</button>
-    </header>
+    </div>
     <div className="merge-columns">
       <section className="merge-column">
         <h3>Yours <span className="muted">(current branch)</span></h3>

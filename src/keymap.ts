@@ -9,6 +9,8 @@ export const keyActions: { id: string; label: string }[] = [
   { id: 'close', label: 'Close tab' },
   { id: 'next-tab', label: 'Next tab' },
   { id: 'prev-tab', label: 'Previous tab' },
+  { id: 'move-tab-left', label: 'Move the tab left' },
+  { id: 'move-tab-right', label: 'Move the tab right' },
   { id: 'split', label: 'Split editor right' },
   { id: 'run', label: 'Run the file' },
   { id: 'debug', label: 'Debug the file' },
