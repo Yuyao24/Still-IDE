@@ -11,7 +11,7 @@ import { TrustQuestion } from './Trust'
 import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
-import { findTheme } from './themes'
+import { counterpart, fadeTheme, findTheme } from './themes'
 import { AttentionPoller, DECISION_CONFIRM, attentionActions, attentionMessage, makeReconciler, runAttentionAction, type AttentionAction, candidateLabel, chooseIndex, discardRetained, indexMessage, openIndex, reconcile, retainedMessage, type Candidate, type IndexState, type OpStatus } from './runEnv'
 import { Icon, IconButton } from './ui'
 
@@ -254,19 +254,11 @@ export default function App() {
     poller.current?.refresh()
   }
 
+  // Light ⇄ dark: the other version of this theme, or for one that has none, the last theme used of that kind.
   const toggleTheme = useCallback(() => {
-    const target = theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme
+    const target = counterpart(theme) ?? findTheme(theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme, settings.customThemes)
     const fallback = theme.kind === 'dark' ? 'still-light' : 'still-dark'
-    const chosen = findTheme(target, settings.customThemes)
-    const apply = () => update({ followSystem: false, theme: chosen.kind !== theme.kind ? chosen.id : fallback })
-    // Light ⇄ dark fades instead of snapping: a cross-fade where the web view can do one, else the colours ease over.
-    const root = document.documentElement
-    if (root.classList.contains('reduce-motion')) { apply(); return }
-    const view = (document as Document & { startViewTransition?: (callback: () => Promise<void>) => unknown }).startViewTransition
-    if (view) { view.call(document, () => new Promise<void>(resolve => { apply(); setTimeout(resolve, 60) })); return }
-    root.classList.add('theme-fading')
-    apply()
-    setTimeout(() => root.classList.remove('theme-fading'), 300)
+    fadeTheme(() => update({ followSystem: false, theme: target.kind !== theme.kind ? target.id : fallback }))
   }, [theme, settings, update])
 
   const openRemote = useCallback(async (host: SshHost, path: string) => {
