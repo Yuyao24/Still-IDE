@@ -464,41 +464,14 @@ impl LaunchPermit {
 /// configuration). Values are kept in `SecretBytes` until handed to the process builder.
 pub fn project_env(cwd: &Path, dotenv: bool, extra: &str) -> Vec<(String, SecretBytes)> {
     let parse = |text: &str| -> Vec<(String, SecretBytes)> {
-        text.lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    return None;
-                }
-                let line = line.strip_prefix("export ").unwrap_or(line);
-                let (key, value) = line.split_once('=')?;
-                let key = key.trim();
-                if key.is_empty()
-                    || !key
-                        .chars()
-                        .all(|char| char.is_ascii_alphanumeric() || char == '_')
-                {
-                    return None;
-                }
-                let value = value.trim();
-                let value = if value.len() >= 2
-                    && ((value.starts_with('"') && value.ends_with('"'))
-                        || (value.starts_with('\'') && value.ends_with('\'')))
-                {
-                    &value[1..value.len() - 1]
-                } else {
-                    value.split(" #").next().unwrap_or(value).trim()
-                };
-                Some((
-                    key.to_owned(),
-                    SecretBytes::from_string("env.value", value.replace("\\n", "\n")),
-                ))
-            })
+        crate::env_file::parse(text)
+            .into_iter()
+            .map(|(name, value)| (name, SecretBytes::from_string("env.value", value)))
             .collect()
     };
     // The file's text is held as a secret too, so it is zeroed once parsed.
     let mut vars = if dotenv {
-        std::fs::read_to_string(cwd.join(".env"))
+        crate::env_file::read(cwd)
             .map(|text| parse(SecretBytes::from_string("dotenv.text", text).as_str()))
             .unwrap_or_default()
     } else {

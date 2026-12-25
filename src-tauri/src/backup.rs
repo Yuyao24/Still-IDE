@@ -239,15 +239,48 @@ pub fn read_text_file(path: String) -> Result<String> {
     std::fs::read_to_string(path).map_err(err)
 }
 
+/// The file that starts this copy of Still. In an AppImage that's the .AppImage: the program inside it
+/// runs from a folder that exists only while Still is open.
+#[cfg(not(windows))]
+pub fn launcher() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(err)?;
+    Ok(match appimage(&exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) { Some(image) => image, None => exe })
+}
+
+/// The .AppImage `exe` runs from, if it does. The two variables alone don't say so: a program started
+/// from another AppImage's terminal has that one's.
+pub fn appimage(exe: &Path, image: Option<std::ffi::OsString>, dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let (image, dir) = (PathBuf::from(image?), PathBuf::from(dir?));
+    (cfg!(target_os = "linux") && !dir.as_os_str().is_empty() && image.is_absolute() && exe.starts_with(dir)).then_some(image)
+}
+
+/// What marks a `still` command as written by Still (uninstall.sh looks for it too).
+#[cfg(not(windows))]
+const CLI_MARK: &str = "# Opens Still with the given folder or file";
+
+#[cfg(not(windows))]
+fn cli_script(program: &Path) -> String {
+    format!("#!/bin/sh\n{CLI_MARK} (still . opens this folder).\n{} \"$@\" >/dev/null 2>&1 &\n", shell_words::quote(&program.to_string_lossy()))
+}
+
+/// Points a `still` command that Still wrote at this copy, when the program it names is gone (older
+/// versions named an AppImage's temporary folder). Any other `still` is left alone.
+#[cfg(not(windows))]
+fn repair_cli(file: &Path, program: &Path) -> Result<()> {
+    let Ok(script) = std::fs::read_to_string(file) else { return Ok(()) };
+    if !script.contains(CLI_MARK) { return Ok(()) }
+    let named = script.lines().find(|line| !line.starts_with('#')).and_then(|line| shell_words::split(line).ok()).and_then(|words| words.into_iter().next());
+    let temporary = named.as_deref().is_some_and(|named| named.contains("/.mount_"));
+    if named.is_some_and(|named| !temporary && Path::new(&named).exists()) { return Ok(()) }
+    std::fs::write(file, cli_script(program)).map_err(err)
+}
+
 /// Adds a `still` command to the terminal: `still .` opens the current folder.
 #[tauri::command]
 pub fn install_cli() -> Result<String> {
-    let exe = std::env::current_exe().map_err(err)?;
-    let exe = exe.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
         // This folder is on every user's PATH (it holds app execution aliases), so nothing else changes.
-        let _ = &exe;
         let file = windows_command(true)?;
         Ok(format!("Added the still command ({}). Type still . in a terminal to open the folder you're in.", file.to_string_lossy()))
     }
@@ -258,7 +291,7 @@ pub fn install_cli() -> Result<String> {
         let dir = PathBuf::from(&home).join(".local").join("bin");
         std::fs::create_dir_all(&dir).map_err(err)?;
         let file = dir.join("still");
-        std::fs::write(&file, format!("#!/bin/sh\n# Opens Still with the given folder or file (still . opens this folder).\n\"{}\" \"$@\" >/dev/null 2>&1 &\n", exe.replace('"', "\\\""))).map_err(err)?;
+        std::fs::write(&file, cli_script(&launcher()?)).map_err(err)?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
         let on_path = std::env::var("PATH").unwrap_or_default().split(':').any(|part| Path::new(part) == dir);
         Ok(if on_path {
@@ -374,7 +407,28 @@ pub fn ensure_shell_integration(app: &AppHandle) {
         });
     }
     #[cfg(not(windows))]
-    let _ = app;
+    {
+        let _ = app;
+        if cfg!(debug_assertions) { return }
+        if let (Some(home), Ok(program)) = (std::env::var_os("HOME"), launcher()) {
+            let _ = repair_cli(&PathBuf::from(home).join(".local").join("bin").join("still"), &program);
+        }
+    }
+}
+
+/// Takes the still command and the Explorer entries away before Still is uninstalled, unless they open
+/// another copy of Still. Windows' own uninstaller runs this (see `uninstall::before_uninstall_mode`).
+#[cfg(windows)]
+pub fn remove_shell_integration() {
+    let Ok(exe) = std::env::current_exe().map(|path| path.to_string_lossy().to_lowercase()) else { return };
+    let command = std::env::var("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Microsoft").join("WindowsApps").join("still.cmd"));
+    if command.is_ok_and(|file| std::fs::read(file).is_ok_and(|script| String::from_utf8_lossy(&script).to_lowercase().contains(&exe))) { let _ = windows_command(false); }
+    // Asked for by key, so an entry that is missing or unreadable counts as this copy's.
+    let other = crate::process::command("reg", Path::new(".")).args(["query", r"HKCU\Software\Classes\Directory\shell\Still\command", "/ve"]).output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).to_lowercase()).ok()
+        .and_then(|text| text.split('"').find(|part| part.ends_with(".exe")).map(PathBuf::from))
+        .is_some_and(|named| named != Path::new(&exe) && named.exists());
+    if !other { let _ = windows_registry(false); }
 }
 
 /// Turns the still command and the Explorer entries on or off together (Settings).
@@ -393,5 +447,43 @@ pub fn shell_integration(enable: bool) -> Result<String> {
             if file.exists() { std::fs::remove_file(&file).map_err(err)?; }
             Ok("Removed the still command.".into())
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod cli_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_is_named_by_its_own_file_only_when_still_runs_from_it() {
+        let (image, dir) = (Some("/home/me/Still.AppImage".into()), Some("/tmp/.mount_StillAb".into()));
+        assert_eq!(appimage(Path::new("/tmp/.mount_StillAb/usr/bin/still-ide"), image.clone(), dir.clone()), Some(PathBuf::from("/home/me/Still.AppImage")));
+        assert_eq!(appimage(Path::new("/usr/bin/still-ide"), image.clone(), dir), None);
+        assert_eq!(appimage(Path::new("/usr/bin/still-ide"), image, None), None);
+    }
+
+    #[test]
+    fn the_still_command_starts_the_program_whatever_its_name() {
+        let dir = std::env::temp_dir().join(format!("still-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, command, out) = (dir.join("St'ill $HOME `x`.AppImage"), dir.join("still"), dir.join("out"));
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$1\" > '{}'\n", out.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A command from an older version, naming the AppImage's temporary folder, is repaired.
+        std::fs::write(&command, format!("#!/bin/sh\n{CLI_MARK} (still . opens this folder).\n\"/tmp/.mount_StillAb/usr/bin/still-ide\" \"$@\" >/dev/null 2>&1 &\n")).unwrap();
+        repair_cli(&command, &program).unwrap();
+        assert_eq!(std::fs::read_to_string(&command).unwrap(), cli_script(&program));
+        assert!(std::process::Command::new("sh").arg(&command).arg("a folder").status().unwrap().success());
+        for _ in 0..100 { if std::fs::read_to_string(&out).is_ok_and(|text| !text.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a folder\n");
+        // One that works, and one that isn't Still's, stay as they are.
+        repair_cli(&command, Path::new("/elsewhere")).unwrap();
+        assert_eq!(std::fs::read_to_string(&command).unwrap(), cli_script(&program));
+        std::fs::write(&command, "#!/bin/sh\n/gone\n").unwrap();
+        repair_cli(&command, &program).unwrap();
+        assert_eq!(std::fs::read_to_string(&command).unwrap(), "#!/bin/sh\n/gone\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

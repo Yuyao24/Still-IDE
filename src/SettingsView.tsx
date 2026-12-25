@@ -4,11 +4,13 @@ import {
   Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, Moon, Sun } from 'lucide-react'
 import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { createPortal } from 'react-dom'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { updateProblem } from './updateProblem'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
@@ -16,7 +18,7 @@ import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseT
 import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
 import { returnFocus } from './focus'
-import { CopyIcon, Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
 import { TrustedFolders } from './Trust'
 import type { Notify } from './notices'
 
@@ -966,19 +968,50 @@ function GitSettings() {
 /** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
 const builtInGithubClientId = ''
 
+type Account = { login: string; name: string; email: string }
+/** Where Still keeps the sign-in when git has no password store: until it closes, or in a plain text file. */
+type Keep = 'session' | 'file'
+
+const accountKey = 'still.githubAccount'
+/** Who is signed in, for the settings page. One kept only until Still closes is forgotten with it. */
+function savedAccount(): Account | null {
+  try { return JSON.parse(sessionStorage.getItem(accountKey) || localStorage.getItem(accountKey) || 'null') } catch { return null }
+}
+function saveAccount(account: Account | null, keep: Keep | null) {
+  try {
+    sessionStorage.removeItem(accountKey); localStorage.removeItem(accountKey)
+    if (account) (keep === 'session' ? sessionStorage : localStorage).setItem(accountKey, JSON.stringify(account))
+  } catch { /* storage unavailable */ }
+}
+
 export function GithubAccount() {
-  const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
+  const [identity, setIdentity] = useState<{ name: string; email: string; everywhere: boolean } | null>(null)
+  const [signs, setSigns] = useState(false)
+  /** The question where to keep the sign-in, while it's open. */
+  const [asking, setAsking] = useState<((keep: Keep | null) => void) | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessageState] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const setMessage = (text: string, tone: 'ok' | 'error' = 'ok') => setMessageState(text ? { tone, text } : null)
-  const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
-  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
+  const [account, setAccount] = useState(savedAccount)
+  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; everywhere: boolean }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
   const { settings, update } = useSettings()
   const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
   const cancelled = useRef(false)
   useEffect(() => () => { cancelled.current = true }, [])
+  /** Asks where to keep the sign-in if git has no password store. Null: git keeps it; false: they cancelled. */
+  async function whereToKeep(): Promise<Keep | null | false> {
+    if (!await invoke<boolean>('github_sign_in_asks')) return null
+    const keep = await new Promise<Keep | null>(resolve => setAsking(() => resolve))
+    setAsking(null)
+    return keep ?? false
+  }
+  async function useEverywhere(everywhere: boolean) {
+    if (busy || everywhere === identity?.everywhere) return
+    setBusy(true); setMessage('')
+    try { await invoke('git_identity_everywhere', { everywhere }) } catch (error) { setMessage(String(error), 'error') } finally { setBusy(false); refresh() }
+  }
   /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device.
    *  On desktop the exchange happens in Rust: the device code and the access token never reach this page. */
   async function browserSignIn() {
@@ -987,6 +1020,8 @@ export function GithubAccount() {
     setBusy(true); setMessage(''); cancelled.current = false
     let flow = ''
     try {
+      const keep = await whereToKeep()
+      if (keep === false || cancelled.current) return
       const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId })
       flow = start.id
       setDevice({ code: start.userCode, url: start.verificationUri })
@@ -997,8 +1032,8 @@ export function GithubAccount() {
       while (!cancelled.current && Date.now() < until) {
         await new Promise(done => setTimeout(done, wait * 1000))
         if (cancelled.current) return
-        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: { login: string; name: string; email: string } }>('github_device_poll', { id: flow })
-        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account); return }
+        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: Account }>('github_device_poll', { id: flow, keep })
+        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account, keep); return }
         if (answer.state === 'pending') continue
         if (answer.state === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
         flow = ''
@@ -1011,10 +1046,10 @@ export function GithubAccount() {
     }
   }
   /** After either sign-in: remember who is signed in (not the token, which git keeps). */
-  function signedIn(signed: { login: string; name: string; email: string }) {
+  function signedIn(signed: Account, keep: Keep | null) {
     setAccount(signed)
-    try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
-    setMessage('Signed in. New commits are made as ' + signed.name + ' <' + signed.email + '>, and pushes to GitHub use this token.')
+    saveAccount(signed, keep)
+    setMessage(keep === 'session' ? 'Signed in until you close Still.' : 'Signed in.')
     refresh()
   }
   /** Signs in with a pasted token: checked with GitHub in Rust and kept by git; it isn't sent back here. */
@@ -1023,7 +1058,9 @@ export function GithubAccount() {
     if (!token) return
     setBusy(true); setMessage('')
     try {
-      signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
+      const keep = await whereToKeep()
+      if (keep === false) return
+      signedIn(await invoke<Account>('github_sign_in_token', { token, keep }), keep)
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error), 'error'); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
@@ -1031,15 +1068,15 @@ export function GithubAccount() {
   }
   async function signOut() {
     setBusy(true)
-    try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
+    try { await invoke('github_account_clear'); setAccount(null); saveAccount(null, null); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
     catch (error) { setMessage(String(error), 'error') } finally { setBusy(false) }
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
-    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub, pushes don't ask for a password, and Pull requests can read private repositories and post replies.
-      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
+    {!account && <p className="help mb-3">Sign in so commits show up as yours on GitHub, pushes don’t ask for a password, and Pull requests can read private repositories and post replies.
+      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>}
     {account ? <div className="setting-row">
-      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
+      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;. Pushes to GitHub don’t ask for a password.</small></span>
       <button className="text-btn" disabled={busy} onClick={() => { void signOut() }}>Sign out</button>
     </div> : <>
       <div className="setting-row">
@@ -1074,14 +1111,44 @@ export function GithubAccount() {
       </form>
     </>}
     {account && message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
-    {desktop && <SignedCommits login={account?.login ?? null} />}
+    {desktop && <SignedCommits login={account?.login ?? null} onSigns={setSigns} />}
+    {identity && (account || signs || identity.everywhere) && <div className="setting-row">
+      <span className="setting-text"><span>Use this name and signing for</span><small>{identity.everywhere
+        ? 'Every commit made with Git on this computer, also outside Still. Switching back puts your earlier Git settings back.'
+        : 'Only commits you make in Still, also in its terminal. Git in other programs keeps its own settings.'}</small></span>
+      <Segmented label="Use this name and signing for" value={identity.everywhere ? 'all' : 'still'} onChange={value => { void useEverywhere(value === 'all') }}
+        options={[{ value: 'still', label: 'Commits in Still' }, { value: 'all', label: 'All commits' }]} /></div>}
+    {asking && <KeepDialog onAnswer={asking} />}
   </section>
+}
+
+/** Asked on a computer where git has no password store (Linux without one): where the sign-in may be kept. */
+function KeepDialog({ onAnswer }: { onAnswer: (keep: Keep | null) => void }) {
+  const [keep, setKeep] = useState<Keep>('session')
+  const choices: { value: Keep; label: string; help: string }[] = [
+    { value: 'session', label: 'Until I close Still', help: 'You sign in again next time.' },
+    { value: 'file', label: 'In a plain text file', help: 'You stay signed in, but any program you run can read the token in ~/.git-credentials.' },
+  ]
+  return createPortal(<Modal title="Where should Still keep your sign-in?" className="keep-dialog" onClose={() => onAnswer(null)}>
+    <div className="sheet-body"><p className="help">This computer has no password store for Git to use, so Still can’t keep your GitHub token safely.</p>
+    <div role="radiogroup" aria-label="Where to keep the sign-in" onKeyDown={event => {
+      if (!event.key.startsWith('Arrow')) return
+      event.preventDefault()
+      const other = keep === 'session' ? 'file' : 'session'
+      setKeep(other)
+      event.currentTarget.querySelector<HTMLElement>(`[data-keep="${other}"]`)?.focus()
+    }}>
+      {choices.map(choice => <button key={choice.value} type="button" role="radio" aria-checked={keep === choice.value} tabIndex={keep === choice.value ? 0 : -1}
+        data-keep={choice.value} className="pick-row" onClick={() => setKeep(choice.value)}><i /><span><b>{choice.label}</b><small>{choice.help}</small></span></button>)}
+    </div>
+    <div className="sheet-actions"><button className="text-btn" onClick={() => onAnswer(null)}>Cancel</button><button className="text-btn primary" onClick={() => onAnswer(keep)}>Continue</button></div></div>
+  </Modal>, document.body)
 }
 
 /** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. Each step is reported
  *  separately (key on this computer, added to GitHub, confirmed by GitHub's own list); "ready" only
  *  when GitHub confirms it. Only the public key is ever shown or copied. */
-function SignedCommits({ login }: { login: string | null }) {
+function SignedCommits({ login, onSigns }: { login: string | null; onSigns: (signs: boolean) => void }) {
   const [signing, setSigning] = useState<Signing | null>(null)
   const [busy, setBusy] = useState<'' | 'turning' | 'adding' | 'checking' | 'protecting'>('')
   const [error, setError] = useState('')
@@ -1106,16 +1173,17 @@ function SignedCommits({ login }: { login: string | null }) {
     const wasOn = Boolean(signing?.enabled)
     const result = await run('turning', () => invoke<Signing>('git_signing_set', { enable, title: 'Still', login }))
     // Only when Rust reports signing really on with a public key (an error returns null).
-    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: git now signs new commits with it.' })
+    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: new commits are signed with it.' })
   }
+  useEffect(() => onSigns(Boolean(signing?.enabled)), [signing?.enabled, onSigns])
   const view = describeSigning(signing, login)
   const protection = signing?.protection ?? ''
   const stepMark = { done: '✓', failed: '✗', 'not-yet': '○', unknown: '?' } as const
   const stepWord = { done: 'done', failed: 'not done', 'not-yet': 'not yet', unknown: 'not known' } as const
   return <>
-    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (login ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key for this' + (login ? ' and adds it to your account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
-    <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    <p className="help">The key (~/.ssh/still_signing) has no passphrase. It can sign commits but can't sign in or push.</p>
     {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
     {action && <p className={action.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
@@ -1176,6 +1244,7 @@ function CopyPath({ path }: { path: string }) {
 function UpdateCheck() {
   const { settings, update } = useSettings()
   const [state, setState] = useState<'idle' | 'checking' | 'current' | 'error'>('idle')
+  const [problem, setProblem] = useState('')
   return <div className="mt-3">
     <div className="flex items-center gap-3">
       <button className="text-btn" disabled={state === 'checking'} onClick={() => {
@@ -1183,9 +1252,9 @@ function UpdateCheck() {
         void findUpdate().then(found => {
           if (found) { dispatchEvent(new CustomEvent('still-update', { detail: found })); setState('idle') }
           else setState('current')
-        }).catch(() => setState('error'))
+        }).catch(error => { setProblem(updateProblem(error)); setState('error') })
       }}>{state === 'checking' ? 'Checking…' : 'Check for updates'}</button>
-      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? "Couldn't reach GitHub. The repository needs to be public for updates." : ''}</span>
+      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? problem : ''}</span>
     </div>
     <Toggle label="Check for updates automatically" description="Looks for a newer build when Still starts and every few hours. Updates install only when you choose Restart to update." checked={settings.autoUpdate} onChange={value => update({ autoUpdate: value })} />
   </div>
@@ -1226,7 +1295,7 @@ function About({ notify }: { notify: Notify }) {
     </section>
     <section className="settings-group danger-zone">
       <h3>Uninstall Still</h3>
-      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
+      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, saved passwords and API keys, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
       {!desktop && <p className="help">Uninstalling is available in the desktop app. You can also run the scripts in the uninstall folder of the source code.</p>}
       {desktop && !plan && <button className="text-btn danger" onClick={() => { void inspect() }} disabled={loading}><Icon glyph={Trash2} size={13} />{loading ? 'Checking this computer…' : 'Review what will be removed…'}</button>}
       {plan && <div className="uninstall-plan">

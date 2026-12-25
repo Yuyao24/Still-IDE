@@ -47,15 +47,19 @@ globalThis.__mockFetch = async (input, init = {}) => {
   requests.push({ url, raw: typeof init.body === 'string' ? init.body : '' })
   const turn = queue.shift()
   if (!turn) return new Response(JSON.stringify({ error: { message: 'no scripted turn' } }), { status: 500 })
+  if (turn.unreachable) throw new TypeError('Failed to fetch')
   if (turn.hang) return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))))
   if (turn.status) return new Response(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'busy' } }), { status: turn.status, headers: { 'content-type': 'application/json' } })
   const kind = url.includes('/v1/messages') ? 'anthropic' : url.includes('/api/chat') ? 'ollama' : 'compat'
-  return stream(kind === 'anthropic' ? anthropicEvents(turn) : kind === 'ollama' ? ollamaLines(turn) : compatEvents(turn), kind === 'ollama' ? 'application/x-ndjson' : 'text/event-stream')
+  const chunks = kind === 'anthropic' ? anthropicEvents(turn) : kind === 'ollama' ? ollamaLines(turn) : compatEvents(turn)
+  // A reply that is cut off loses its end: the connection closes, or fails.
+  if (turn.cut) chunks.splice(kind === 'anthropic' ? -2 : -1)
+  return stream(chunks, kind === 'ollama' ? 'application/x-ndjson' : 'text/event-stream', turn.cut === 'fails')
 }
 
-function stream(chunks, type) {
+function stream(chunks, type, fails = false) {
   const encoder = new TextEncoder()
-  return new Response(new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(encoder.encode(chunk)); controller.close() } }), { status: 200, headers: { 'content-type': type } })
+  return new Response(new ReadableStream({ pull(controller) { if (chunks.length) controller.enqueue(encoder.encode(chunks.shift())); else if (fails) controller.error(new TypeError('network error')); else controller.close() } }), { status: 200, headers: { 'content-type': type } })
 }
 
 let toolIds = 0
@@ -79,7 +83,7 @@ function anthropicEvents(turn) {
     out.push(event('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) } }))
     out.push(event('content_block_stop', { type: 'content_block_stop', index })); index++
   }
-  out.push(event('message_delta', { type: 'message_delta', delta: { stop_reason: turn.tools?.length ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }))
+  out.push(event('message_delta', { type: 'message_delta', delta: { stop_reason: turn.tooLong ? 'max_tokens' : turn.tools?.length ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }))
   out.push(event('message_stop', { type: 'message_stop' }))
   return out
 }
@@ -88,7 +92,7 @@ function compatEvents(turn) {
   const data = value => `data: ${JSON.stringify(value)}\n\n`
   const out = []
   if (turn.thinking) out.push(data({ choices: [{ delta: { reasoning_content: turn.thinking } }] }))
-  if (turn.text) out.push(data({ choices: [{ delta: { content: turn.text } }] }))
+  if (turn.text) out.push(data({ choices: [{ delta: { content: turn.text }, ...(turn.tooLong ? { finish_reason: 'length' } : {}) }] }))
   ;(turn.tools ?? []).forEach((tool, index) => out.push(data({ choices: [{ delta: { tool_calls: [{ index, id: 'call_' + (++toolIds), function: { name: tool.name, arguments: JSON.stringify(tool.input) } }] } }] })))
   out.push('data: [DONE]\n\n')
   return out
@@ -98,7 +102,8 @@ function ollamaLines(turn) {
   const out = []
   if (turn.thinking) out.push(JSON.stringify({ message: { role: 'assistant', content: '', thinking: turn.thinking }, done: false }) + '\n')
   out.push(JSON.stringify({ message: { role: 'assistant', content: turn.text ?? '', tool_calls: turn.tools?.length ? turn.tools.map(tool => ({ function: { name: tool.name, arguments: tool.input } })) : undefined }, done: false }) + '\n')
-  out.push(JSON.stringify({ done: true }) + '\n')
+  // The last line has no line break, as some servers send it.
+  out.push(JSON.stringify({ done: true, done_reason: turn.tooLong ? 'length' : 'stop' }))
   return out
 }
 
@@ -151,8 +156,8 @@ function makeHost(options = {}) {
 }
 
 function recorder() {
-  const shown = { text: '', thinking: '', tools: [] }
-  return { shown, events: { text: delta => { shown.text += delta }, thinking: delta => { shown.thinking += delta }, tool: call => { shown.tools.push(call) } } }
+  const shown = { text: '', thinking: '', tools: [], notes: [] }
+  return { shown, events: { text: delta => { shown.text += delta }, thinking: delta => { shown.thinking += delta }, tool: call => { shown.tools.push(call) }, note: text => { shown.notes.push(text) } } }
 }
 
 const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'mock-model', githubModel: 'openai/gpt-4.1', autoApproveEdits: true }
@@ -365,6 +370,86 @@ for (const provider of providers) {
     expect(!carries(stored, SECRET), 'an exact copy remained')
   })
 }
+
+for (const provider of providers) {
+  const label = { claude: 'Anthropic', compat: 'OpenAI', ollama: 'Ollama' }[provider]
+  for (const cut of ['closes', 'fails']) {
+    await test(`${provider}: a reply whose connection ${cut} part-way is marked, and the chat goes on`, async () => {
+      const redactor = new ai.Redactor()
+      const { shown, events } = recorder()
+      queue = [{ thinking: 'hm', text: 'The answer is', cut }]
+      const history = await ask(provider, { host: makeHost(), redactor, events })
+      expect(shown.text === 'The answer is', 'the part that arrived was not shown')
+      expect(shown.notes.length === 1 && shown.notes[0].includes('incomplete') && shown.notes[0].includes(label), 'not marked: ' + shown.notes)
+      queue = [{ text: ' 42.' }]
+      const next = recorder()
+      await ask(provider, { host: makeHost(), redactor, history, prompt: 'continue', events: next.events })
+      expect(requests[1].raw.includes('The answer is') && !requests[1].raw.includes('"thinking":"hm"'), 'the next request lacks the part that arrived, or has its thinking')
+      expect(next.shown.notes.length === 0, 'a whole reply was marked: ' + next.shown.notes)
+    })
+
+    await test(`${provider}: a tool call in a reply whose connection ${cut} is never run`, async () => {
+      const { shown, events } = recorder()
+      const host = makeHost()
+      queue = [{ tools: [{ name: 'run_command', input: { command: 'rm x' } }], cut }]
+      const history = await ask(provider, { host, redactor: new ai.Redactor(), events })
+      expect(host.approvals.length === 0 && requests.length === 1, 'the tool call went on')
+      expect(shown.notes.length === 1, 'not marked')
+      expect(!JSON.stringify(history).includes('rm x'), 'the history kept a call without a result')
+    })
+  }
+
+  await test(`${provider}: a reply at the length limit is marked`, async () => {
+    const { shown, events } = recorder()
+    queue = [{ text: 'Long', tooLong: true }]
+    await ask(provider, { host: makeHost(), redactor: new ai.Redactor(), events })
+    expect(shown.notes.length === 1 && shown.notes[0].includes('length limit'), 'not marked: ' + shown.notes)
+  })
+
+  await test(`${provider}: stopping at the step limit is said, and the chat goes on from there`, async () => {
+    const { shown, events } = recorder()
+    const steps = provider === 'claude' ? 24 : 16
+    const redactor = new ai.Redactor()
+    queue = Array.from({ length: 40 }, () => ({ tools: [{ name: 'list_files', input: {} }] }))
+    const history = await ask(provider, { host: makeHost(), redactor, events })
+    expect(requests.length === steps, 'expected ' + steps + ' requests, got ' + requests.length)
+    expect(shown.notes.length === 1 && shown.notes[0].includes(steps + ' steps'), 'not said: ' + shown.notes)
+    if (provider === 'claude') {
+      const calls = history.flatMap(message => Array.isArray(message.content) ? message.content : [])
+      expect(calls.filter(block => block.type === 'tool_use').length === steps && calls.filter(block => block.type === 'tool_result').length === steps, 'every call in the history needs one result')
+    }
+    queue = [{ text: 'Finished.' }]
+    const next = recorder()
+    await ask(provider, { host: makeHost(), redactor, history, prompt: 'continue', events: next.events })
+    expect(next.shown.text === 'Finished.' && next.shown.notes.length === 0, 'the chat did not go on')
+  })
+
+  await test(`${provider}: no connection is explained in words`, async () => {
+    queue = Array.from({ length: 5 }, () => ({ unreachable: true }))
+    let message = ''
+    try { await ask(provider, { host: makeHost(), redactor: new ai.Redactor() }) } catch (error) { message = ai.explain(error) }
+    expect(message.startsWith('Couldn’t reach ' + label), message)
+  })
+}
+
+await test('ollama: a model that is not there, or can’t use tools, is explained', async () => {
+  const fetchBefore = globalThis.__mockFetch
+  try {
+    for (const [status, error, expected] of [[404, 'model not found', 'ollama pull mock-model'], [400, 'mock-model does not support tools', 'can’t use tools'], [500, 'out of memory', 'Ollama answered 500: out of memory']]) {
+      globalThis.__mockFetch = async () => new Response(JSON.stringify({ error }), { status })
+      let message = ''
+      try { await ask('ollama', { host: makeHost(), redactor: new ai.Redactor() }) } catch (error) { message = ai.explain(error) }
+      expect(message.includes(expected), message)
+    }
+  } finally { globalThis.__mockFetch = fetchBefore }
+})
+
+await test('claude: a rejected request shows Anthropic’s sentence, not its JSON', async () => {
+  queue = [{ status: 400 }]
+  let message = ''
+  try { await ask('claude', { host: makeHost(), redactor: new ai.Redactor() }) } catch (error) { message = ai.explain(error) }
+  expect(message === 'The request was not accepted: busy', message)
+})
 
 await test('claude: a retried delivery request carries the result again, and nothing after it does', async () => {
   const host = makeHost()

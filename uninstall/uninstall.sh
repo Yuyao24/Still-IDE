@@ -2,24 +2,26 @@
 # Still uninstaller for macOS and Linux.
 #
 # Removes the Still application and everything Still wrote to this computer:
-# settings, saved servers, themes, web view storage, caches, logs, desktop
-# entries and icons. It never deletes project folders. Code that earlier
-# versions kept inside Still's data folder is moved to ~/Still Rescued Projects.
+# settings, saved passwords and API keys, saved servers, themes, web view
+# storage, caches, logs, the still command, desktop entries and icons. It never
+# deletes project folders. Code that earlier versions kept inside Still's data
+# folder is moved to ~/Still Rescued Projects.
 #
 # Usage: sh uninstall.sh [--dry-run] [--yes] [--source DIR]
 #   --dry-run     List what would be removed and change nothing.
 #   --yes         Do not ask for confirmation.
 #   --source DIR  Also delete build output (node_modules, dist, target) in a
 #                 Still source checkout. The source code itself is kept.
-# Still passes --wait-pid, --app-path, --appimage and --notify when you
-# uninstall from Settings.
+# Still passes --wait-pid, --app-path, --appimage, --notify, --work-dir (a folder
+# holding this script and its log) and --secrets-handled (Still removes the saved
+# passwords and keys itself) when you uninstall from Settings.
 
 set -u
 IDENTIFIER="dev.still.editor"
 BINARY="still-ide"
 PRODUCT="Still"
 
-DRY_RUN=0 YES=0 NOTIFY=0 WAIT_PID="" APP_PATH="" APPIMAGE_PATH="" SOURCE_DIR=""
+DRY_RUN=0 YES=0 NOTIFY=0 WAIT_PID="" APP_PATH="" APPIMAGE_PATH="" SOURCE_DIR="" WORK_DIR="" SECRETS_HANDLED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -28,8 +30,10 @@ while [ $# -gt 0 ]; do
     --wait-pid) shift; WAIT_PID="${1:-}" ;;
     --app-path) shift; APP_PATH="${1:-}" ;;
     --appimage) shift; APPIMAGE_PATH="${1:-}" ;;
+    --work-dir) shift; WORK_DIR="${1:-}" ;;
+    --secrets-handled) SECRETS_HANDLED=1 ;;
     --source) shift; SOURCE_DIR="${1:-}" ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -39,6 +43,7 @@ done
 OS="$(uname -s)"
 REMOVE_LIST=""
 FAILED=0
+PACKAGE_FAILED=0
 
 say() { printf '%s\n' "$*"; }
 
@@ -117,7 +122,25 @@ else
 fi
 # SSH connection-sharing sockets (owned by this user only).
 for leftover in /tmp/still-ssh-*; do [ -d "$leftover" ] && [ -O "$leftover" ] && add "$leftover"; done
-for leftover in "${TMPDIR:-/tmp}"/still-uninstall-*.sh; do [ "$leftover" = "$0" ] || add "$leftover"; done
+# Scripts and logs of earlier uninstalls (this user's only; this run's own go at the end).
+for leftover in "${TMPDIR:-/tmp}"/still-uninstall-* "${TMPDIR:-/tmp}/still-uninstall.log"; do
+  [ -O "$leftover" ] && [ "$leftover" != "$0" ] && [ "${leftover##*/}" != "${WORK_DIR##*/}" ] && add "$leftover"
+done
+# The still command, if Still wrote it.
+CLI="$HOME/.local/bin/still"
+[ -f "$CLI" ] && grep -q '^# Opens Still with the given folder or file' "$CLI" 2>/dev/null && add "$CLI"
+
+# Saved passwords and API keys. On Linux only run variables outlast a restart: the others are in the
+# kernel's keyring, which starts empty every time.
+SECRETS=""
+if [ "$SECRETS_HANDLED" = 0 ]; then
+  if [ "$OS" = "Darwin" ]; then
+    security find-generic-password -s "$IDENTIFIER" >/dev/null 2>&1 && SECRETS="Saved API keys, database passwords and run variables in the macOS Keychain"
+  elif command -v secret-tool >/dev/null 2>&1; then
+    # The answer holds the values, so it is only counted, never shown.
+    [ "$(secret-tool search --all service "$IDENTIFIER" application rust-keyring 2>/dev/null | wc -c)" -gt 0 ] && SECRETS="Saved run variables in the system keyring"
+  fi
+fi
 
 PACKAGE="" PACKAGE_TOOL=""
 if [ "$OS" != "Darwin" ]; then
@@ -152,6 +175,7 @@ fi
 if [ -n "$REMOVE_LIST" ]; then
   printf '%s\n' "$REMOVE_LIST" | while IFS= read -r item; do say "REMOVE $item"; done
 fi
+[ -n "$SECRETS" ] && say "REMOVE $SECRETS"
 if [ -d "$RESCUE_FROM" ]; then
   say "RESCUE $RESCUE_FROM -> $RESCUE_TO/orbit-lab"
 fi
@@ -168,7 +192,7 @@ if [ -n "$SOURCE_DIR" ]; then
     SOURCE_DIR=""
   fi
 fi
-if [ -z "$REMOVE_LIST" ] && [ -z "$PACKAGE" ] && [ -z "$SOURCE_DIR" ] && [ ! -d "$RESCUE_FROM" ]; then
+if [ -z "$REMOVE_LIST" ] && [ -z "$PACKAGE" ] && [ -z "$SECRETS" ] && [ -z "$SOURCE_DIR" ] && [ ! -d "$RESCUE_FROM" ]; then
   say "NOTHING Still is not installed for this user."
 fi
 [ "$DRY_RUN" = 1 ] && exit 0
@@ -196,10 +220,22 @@ if [ -n "$PACKAGE" ]; then
   if [ "$(id -u)" = 0 ]; then sh -c "$remove_cmd"
   elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then sudo sh -c "$remove_cmd"
   elif command -v pkexec >/dev/null 2>&1; then pkexec sh -c "$remove_cmd"
-  else false; fi || { FAILED=1; say "Could not remove the $PACKAGE package. Run: sudo $remove_cmd"; }
+  else false; fi || { FAILED=1; PACKAGE_FAILED=1; say "Could not remove the $PACKAGE package. Run: sudo $remove_cmd"; }
 fi
 
-printf '%s\n' "$REMOVE_LIST" | while IFS= read -r item; do
+if [ -n "$SECRETS" ]; then
+  if [ "$OS" = "Darwin" ]; then
+    tries=0
+    while security delete-generic-password -s "$IDENTIFIER" >/dev/null 2>&1 && [ $tries -lt 10000 ]; do tries=$((tries + 1)); done
+    left=0; security find-generic-password -s "$IDENTIFIER" >/dev/null 2>&1 && left=1
+  else
+    left=1; secret-tool clear service "$IDENTIFIER" application rust-keyring >/dev/null 2>&1 && left=0
+  fi
+  if [ $left = 0 ]; then say "Removed $SECRETS"; else FAILED=1; say "Could not remove $SECRETS"; fi
+fi
+
+# Read from here, not through a pipe, so a failure in the loop is still known after it.
+while IFS= read -r item; do
   [ -n "$item" ] || continue
   safe_target "$item" || continue
   if rm -rf -- "$item" 2>/dev/null || [ ! -e "$item" ]; then
@@ -207,11 +243,13 @@ printf '%s\n' "$REMOVE_LIST" | while IFS= read -r item; do
   elif [ "$OS" = "Darwin" ] && case "$item" in *.app) true ;; *) false ;; esac; then
     escaped="$(printf '%s' "$item" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     osascript -e "do shell script \"rm -rf \\\"$escaped\\\"\" with administrator privileges" >/dev/null 2>&1 \
-      && say "Removed $item" || say "Could not remove $item"
+      && say "Removed $item" || { FAILED=1; say "Could not remove $item"; }
   else
-    say "Could not remove $item"
+    FAILED=1; say "Could not remove $item"
   fi
-done
+done <<LIST
+$REMOVE_LIST
+LIST
 
 if [ "$OS" = "Darwin" ]; then
   defaults delete "$IDENTIFIER" >/dev/null 2>&1 || true
@@ -227,7 +265,8 @@ if [ -n "$SOURCE_DIR" ]; then
 fi
 
 message="Still was removed. Your projects were not touched."
-[ "$FAILED" = 1 ] && message="Still's files were removed, but the system package needs: sudo ${remove_cmd:-}"
+if [ "$PACKAGE_FAILED" = 1 ]; then message="Still's files were removed, but the system package needs: sudo ${remove_cmd:-}"
+elif [ "$FAILED" = 1 ]; then message="Still was removed, except for some files.${WORK_DIR:+ The list is in $WORK_DIR/uninstall.log.}"; fi
 say ""
 say "$message"
 if [ "$NOTIFY" = 1 ]; then
@@ -237,7 +276,10 @@ if [ "$NOTIFY" = 1 ]; then
     notify-send "Still" "$message" >/dev/null 2>&1 || true
   fi
 fi
-case "$0" in "${TMPDIR:-/tmp}"/still-uninstall-*|/tmp/still-uninstall-*) rm -f -- "$0" ;; esac
-# The in-app uninstall logs to a temporary file; keep it only if something failed.
-[ "$FAILED" = 0 ] && [ "$NOTIFY" = 1 ] && rm -f -- "${TMPDIR:-/tmp}/still-uninstall.log"
+# This run's own script and log: the log stays only if something failed.
+case "${WORK_DIR##*/}" in
+  still-uninstall-*)
+    rm -f -- "$WORK_DIR/uninstall.sh"
+    [ "$FAILED" = 0 ] && rm -f -- "$WORK_DIR/uninstall.log" && rmdir -- "$WORK_DIR" 2>/dev/null ;;
+esac
 exit 0

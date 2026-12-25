@@ -9,6 +9,7 @@ mod container;
 mod db;
 mod debug;
 mod docs;
+mod env_file;
 mod history;
 mod key_protect;
 mod jdebug;
@@ -19,6 +20,7 @@ mod tools;
 mod trust;
 mod config;
 mod git;
+mod git_account;
 mod packages;
 mod process;
 mod process_tree;
@@ -31,6 +33,7 @@ mod terminal;
 mod uninstall;
 mod run_env;
 mod safe_fs;
+mod saved_secrets;
 mod sensitive;
 mod workspace;
 mod write_lock;
@@ -42,6 +45,9 @@ fn main() {
         return;
     }
     run_env::keep_default_store();
+    if uninstall::before_uninstall_mode() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -58,6 +64,7 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(db::Queries::default())
         .manage(ssh::Sharing::default())
         .manage(agent::Ops::default())
         .manage(ai_http::Requests::default())
@@ -67,6 +74,7 @@ fn main() {
         .setup(|app| {
             let store = config::Store::load(app.handle());
             trust::start(store.file());
+            git_account::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
@@ -132,6 +140,7 @@ fn main() {
             projects::save_png,
             ssh::ssh_set_password,
             ssh::ssh_command,
+            ssh::ssh_stop_command,
             ai::ai_key_status,
             ai::ai_key_set,
             ai_http::ai_fetch_start,
@@ -161,6 +170,7 @@ fn main() {
             run_env::launch::run_env_resolve,
             run_env::launch::run_env_release,
             ai::ai_run_command,
+            ai::ai_stop_command,
             workspace::workspace_info,
             workspace::list_directory,
             workspace::list_files,
@@ -246,6 +256,9 @@ fn main() {
             container::container_tests,
             db::db_tables,
             db::db_query,
+            db::db_more,
+            db::db_stop,
+            db::db_release,
             db::db_save_password,
             db::db_forget_password,
             backup::backup_write,
@@ -263,6 +276,8 @@ fn main() {
             backup::shell_integration,
             git::git_graph,
             git::git_identity,
+            git::git_identity_everywhere,
+            git_account::github_sign_in_asks,
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
@@ -292,6 +307,7 @@ fn main() {
                 ssh::shut_down(app);
                 ai_http::shut_down(app);
                 run_env::shutdown();
+                git_account::shut_down();
             }
         });
 }
@@ -300,6 +316,7 @@ fn main() {
 fn stop_programs(app: &tauri::AppHandle) {
     let _ = app.state::<terminal::TerminalState>().stop(None);
     app.state::<process::Jobs>().stop_for_quit();
+    ai::stop_commands();
     app.state::<lsp::Servers>().stop_all();
     app.state::<notebook::Kernels>().stop_all();
     app.state::<ssh::Forwards>().stop_all();

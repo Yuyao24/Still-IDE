@@ -105,6 +105,101 @@ pub fn parse_junit(xml: &str, results: &mut Vec<TestResult>) {
     }
 }
 
+const DOUBLE: &str = "======================================================================";
+const SINGLE: &str = "----------------------------------------------------------------------";
+
+/// A test as unittest names it: `test_a (tests.test_shop.TestShop.test_a) [message] (i=1)`; before
+/// Python 3.11 the brackets hold only the class. The rest of the line comes back as well.
+fn unittest_name(line: &str) -> Option<(String, String, &str)> {
+    let (name, rest) = line.trim_start().split_once(" (")?;
+    let (place, rest) = rest.split_once(')')?;
+    if name.contains(' ') || place.is_empty() || !place.chars().all(|char| char.is_alphanumeric() || "._<>".contains(char)) { return None }
+    let whole = place.strip_suffix(name).and_then(|class| class.strip_suffix('.'));
+    let fixture = ["setUpClass", "tearDownClass", "setUpModule", "tearDownModule"].contains(&name);
+    if whole.is_none() && !fixture && !name.starts_with("test") && name != "runTest" { return None }
+    if !(rest.is_empty() || rest.starts_with(' ')) { return None }
+    let group = match whole.unwrap_or(place) {
+        // A test file that couldn't be imported: its module is the name.
+        "unittest.loader._FailedTest" => name,
+        class => class,
+    };
+    Some((name.to_owned(), group.to_owned(), rest))
+}
+
+/// The project file a test class is in: tests.test_shop.TestShop is in tests/test_shop.py.
+fn python_file(group: &str, cwd: &Path) -> Option<String> {
+    let parts: Vec<&str> = group.split('.').collect();
+    (1..=parts.len()).rev().map(|count| format!("{}.py", parts[..count].join("/"))).find(|path| cwd.join(path).is_file())
+}
+
+/// Reads the output of `python -m unittest -v`. It has no report file, and a test's name and outcome
+/// can be on different lines: its docstring, or what the test prints, comes between them.
+pub(crate) fn parse_unittest(output: &str, cwd: &Path) -> Vec<TestResult> {
+    let mut results: Vec<TestResult> = Vec::new();
+    let mut add = |name: String, group: String, status: &str, message: String, line: Option<u32>| {
+        // A test with several failing parts (subTest) is one result.
+        if let Some(known) = results.iter_mut().find(|known| known.name == name && known.group == group) {
+            if status != "passed" { known.status = status.into(); }
+            if !known.message.is_empty() && !message.is_empty() { known.message.push_str("\n\n"); }
+            known.message.push_str(&message);
+            known.line = known.line.or(line);
+        } else {
+            let file = python_file(&group, cwd);
+            results.push(TestResult { name, group, file, line, status: status.into(), message, ..Default::default() });
+        }
+    };
+    let lines: Vec<&str> = output.lines().collect();
+    let failure = |at: usize| (lines[at] == DOUBLE).then(|| lines.get(at + 1)).flatten().and_then(|title| title.strip_prefix("FAIL: ").map(|test| ("failed", test)).or_else(|| title.strip_prefix("ERROR: ").map(|test| ("error", test))));
+    let summary = |at: usize| lines[at] == SINGLE && lines.get(at + 1).is_some_and(|line| line.starts_with("Ran "));
+
+    // The running commentary: a name, then (there or on a later line) its outcome.
+    let mut open: Option<(String, String)> = None;
+    let mut at = 0;
+    while at < lines.len() && failure(at).is_none() && !summary(at) {
+        let line = lines[at];
+        at += 1;
+        let mut rest = line;
+        if let Some((name, group, after)) = unittest_name(line) {
+            // The one before it ended without an outcome Still could read, so it didn't fail: failures
+            // are listed again below.
+            if let Some((name, group)) = open.replace((name, group)) { add(name, group, "passed", String::new(), None); }
+            rest = after;
+        }
+        if open.is_none() { continue }
+        let outcome = |text: &str| match text.trim() {
+            "ok" | "expected failure" => Some("passed"),
+            "FAIL" | "unexpected success" => Some("failed"),
+            "ERROR" => Some("error"),
+            text if text.starts_with("skipped ") => Some("skipped"),
+            _ => None,
+        };
+        let found = outcome(rest).or_else(|| rest.match_indices(" ... ").find_map(|(at, dots)| outcome(&rest[at + dots.len()..])));
+        if let (Some(status), Some((name, group))) = (found, found.and_then(|_| open.take())) {
+            let message = match rest.trim() { text if text.ends_with("unexpected success") => "Expected to fail, but it passed.", _ => "" };
+            add(name, group, status, message.into(), None);
+        }
+    }
+    // Only when the run got to its end: a crash leaves the last test open.
+    if let (Some((name, group)), true) = (open, at < lines.len()) { add(name, group, "passed", String::new(), None); }
+
+    // Then every failure with its details.
+    while at < lines.len() {
+        let Some((status, title)) = failure(at) else { at += 1; continue };
+        at += 2;
+        let Some((name, group, part)) = unittest_name(title) else { continue };
+        while at < lines.len() && lines[at] != SINGLE { at += 1; }
+        at += 1;
+        let start = at.min(lines.len());
+        let next = |at: usize| lines[at] == DOUBLE && lines.get(at + 1).is_some_and(|title| title.starts_with("UNEXPECTED SUCCESS: "));
+        while at < lines.len() && failure(at).is_none() && !next(at) && !summary(at) { at += 1; }
+        let details = lines[start..at].join("\n");
+        let details = [part.trim(), details.trim()].iter().filter(|text| !text.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        let file = python_file(&group, cwd);
+        let line = file.and_then(|file| details.lines().filter_map(|line| line.trim().strip_prefix("File \"")?.split_once("\", line ")).filter(|(path, _)| Path::new(path).ends_with(&file)).last().and_then(|(_, line)| line.split(',').next()?.parse().ok()));
+        add(name, group, status, details.chars().take(6000).collect(), line);
+    }
+    results
+}
 
 fn report_dir() -> PathBuf {
     std::env::temp_dir().join(format!("still-tests-{}", std::process::id()))
@@ -180,14 +275,7 @@ fn run_python(job: &crate::process::Job, cwd: &Path, target: Option<&str>, repor
     }
     job.emit("command", "$ python -m unittest -v (install pytest for richer results)\n".into());
     let (code, output) = job.run(&mut cmd, true)?;
-    for line in output.lines() {
-        // test_name (module.Class.test_name) ... ok | FAIL | ERROR | skipped
-        let Some((head, outcome)) = line.rsplit_once(" ... ") else { continue };
-        let name = head.split(' ').next().unwrap_or("").to_owned();
-        let group = head.split_once('(').map(|(_, group)| group.trim_end_matches(')').to_owned()).unwrap_or_default();
-        let status = match outcome.trim() { "ok" => "passed", "FAIL" => "failed", "ERROR" => "error", other if other.starts_with("skipped") => "skipped", _ => continue };
-        results.push(TestResult { name, group, status: status.into(), ..Default::default() });
-    }
+    results.extend(parse_unittest(&output, cwd));
     Ok((code, "unittest".into()))
 }
 
@@ -333,6 +421,101 @@ mod check {
         assert_eq!(results[1].status, "failed");
         assert_eq!(results[1].line, Some(7));
         assert!(results[1].message.contains("AssertionError"));
+    }
+
+    #[test]
+    fn reads_unittest() {
+        let dir = std::env::temp_dir().join(format!("still-unittest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/test_shop.py"), "").unwrap();
+        // Real output of Python 3.13, shortened.
+        let new = r#"test_bad (unittest.loader._FailedTest.test_bad) ... ERROR
+test_doc (tests.test_shop.TestShop.test_doc)
+My docstring ... first line ... FAIL
+test_docok (tests.test_shop.TestShop.test_docok)
+Fine one ... ok
+test_plain (tests.test_shop.TestShop.test_plain) ... ok
+test_print (tests.test_shop.TestShop.test_print) ... out here
+err ... here
+ok
+test_printdoc (tests.test_shop.TestShop.test_printdoc)
+Prints too ... no newlineFAIL
+test_skip (tests.test_shop.TestShop.test_skip) ... skipped 'wait ... for it'
+test_sub (tests.test_shop.TestShop.test_sub)
+Sub doc ... 
+  test_sub (tests.test_shop.TestShop.test_sub) [m] (i=1)
+Sub doc ... FAIL
+  test_sub (tests.test_shop.TestShop.test_sub) [m] (i=2)
+Sub doc ... FAIL
+test_us (tests.test_shop.TestShop.test_us) ... unexpected success
+test_xf (tests.test_shop.TestShop.test_xf) ... expected failure
+ERROR
+
+======================================================================
+ERROR: test_bad (unittest.loader._FailedTest.test_bad)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_bad
+
+======================================================================
+ERROR: setUpClass (tests.test_shop.TestB)
+----------------------------------------------------------------------
+RuntimeError: no
+
+======================================================================
+FAIL: test_doc (tests.test_shop.TestShop.test_doc)
+My docstring ... first line
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/tests/test_shop.py", line 8, in test_doc
+    self.assertEqual(1, 2)
+AssertionError: 1 != 2
+
+======================================================================
+FAIL: test_printdoc (tests.test_shop.TestShop.test_printdoc)
+Prints too
+----------------------------------------------------------------------
+AssertionError: a
+
+b
+
+======================================================================
+FAIL: test_sub (tests.test_shop.TestShop.test_sub) [m] (i=1)
+Sub doc
+----------------------------------------------------------------------
+AssertionError: 1 == 1
+
+======================================================================
+FAIL: test_sub (tests.test_shop.TestShop.test_sub) [m] (i=2)
+Sub doc
+----------------------------------------------------------------------
+AssertionError: 2 == 2
+
+======================================================================
+UNEXPECTED SUCCESS: test_us (tests.test_shop.TestShop.test_us)
+----------------------------------------------------------------------
+Ran 11 tests in 0.003s
+
+FAILED (failures=4, errors=2, skipped=1, expected failures=1, unexpected successes=1)
+"#;
+        let results = super::parse_unittest(new, &dir);
+        let status = |name: &str| results.iter().filter(|result| result.name == name).map(|result| result.status.as_str()).collect::<Vec<_>>();
+        for (name, expected) in [("test_bad", "error"), ("test_doc", "failed"), ("test_docok", "passed"), ("test_plain", "passed"), ("test_print", "passed"), ("test_printdoc", "failed"), ("test_skip", "skipped"), ("test_sub", "failed"), ("test_us", "failed"), ("test_xf", "passed"), ("setUpClass", "error")] {
+            assert_eq!(status(name), [expected], "{name}");
+        }
+        assert_eq!(results.len(), 11);
+        let doc = results.iter().find(|result| result.name == "test_doc").unwrap();
+        assert_eq!((doc.group.as_str(), doc.file.as_deref(), doc.line), ("tests.test_shop.TestShop", Some("tests/test_shop.py"), Some(8)));
+        assert!(doc.message.ends_with("AssertionError: 1 != 2"));
+        let sub = results.iter().find(|result| result.name == "test_sub").unwrap();
+        assert_eq!(sub.message, "[m] (i=1)\nAssertionError: 1 == 1\n\n[m] (i=2)\nAssertionError: 2 == 2");
+        assert_eq!(results.iter().find(|result| result.name == "test_printdoc").unwrap().message, "AssertionError: a\n\nb");
+
+        // Before Python 3.11 the class comes without the test's name; a crash leaves the last one open.
+        let old = "test_a (tests.test_shop.TestShop)\nDoc ... ok\ntest_b (tests.test_shop.TestShop) ... Segmentation fault\n";
+        let results = super::parse_unittest(old, &dir);
+        assert_eq!(results.len(), 1);
+        assert_eq!((results[0].name.as_str(), results[0].group.as_str(), results[0].status.as_str()), ("test_a", "tests.test_shop.TestShop", "passed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test'
 // memory, and a command can be held (window.hold) and let go (window.release), so a test can act while
 // it runs. What the real commands do is tested in src-tauri.
 
-declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string; emit: (event: string, payload: unknown) => void; answers: unknown[]; job: string; shells: string[]; programs: Record<string, { state: string; name?: string }>; say: (shell: number, text: string) => void; drawn: number; order: string[] } }
+declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; diverged: boolean; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string; replies: Record<string, (args: Record<string, string>) => unknown>; emit: (event: string, payload: unknown) => void; answers: unknown[]; wanted: { name: string; args: object }[]; job: string; shells: string[]; programs: Record<string, { state: string; name?: string }>; say: (shell: number, text: string) => void; drawn: number; order: string[] } }
 
 export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string | null, restored?: string) {
   const selected = Object.keys(files).at(-1)!
@@ -25,6 +25,8 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     const failing = new Map<string, string>()
     window.fail = (command, error) => { if (error === null) failing.delete(command); else failing.set(command, error) }
     window.branch = null
+    // What a test wants a command to answer, instead of what's below.
+    window.replies ??= {}
     // A path whose file isn't text any more.
     window.notText = ''
     const entries = () => Object.keys(window.disk).map(path => ({ path, name: path, directory: false }))
@@ -48,6 +50,8 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     const listeners: { event: string; handler: number }[] = []
     window.emit = (event, payload) => { for (const item of listeners) if (item.event === event) callbacks.get(item.handler)?.({ event, id: item.handler, payload }) }
     window.answers = []
+    // What the assistant wants to do first, all in one step.
+    window.wanted = [{ name: 'edit_file', args: { path: 'a.py', old_text: 'alpha = 1', new_text: 'alpha = 2' } }]
     type Args = Record<string, string>
     let approved: Args | null = null
     const commands: Record<string, (args: Args) => unknown> = {
@@ -67,7 +71,13 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       rename_path: ({ from, to }) => { window.disk[to] = window.disk[from]; delete window.disk[from] },
       // Switching to another branch: only a.py is different there, by not being there at all.
       git_checkout: ({ branch }) => { window.branch = branch; delete window.disk['a.py'] },
-      git_checkout_pr: () => { window.branch = 'pr-7'; delete window.disk['a.py']; return 'pr-7' },
+      // The pull request doesn't have a.py. `window.diverged`: its branch here and the pull request both moved on.
+      git_checkout_pr: ({ keep }) => {
+        if (window.diverged && !keep) return { branch: 'pr-7', switched: false, own: 2, kept: null, problem: null }
+        window.branch = 'pr-7'
+        delete window.disk['a.py']
+        return { branch: 'pr-7', switched: true, own: window.diverged ? 2 : 0, kept: keep === 'latest' ? 'pr-7-earlier' : null, problem: null }
+      },
       git_branches: () => ({ current: window.branch, local: ['main', 'other'], remote: [] }),
       agent_write: write,
       create_file: ({ path }) => { if (path in window.disk) throw new Error('File exists'); window.disk[path] = '' },
@@ -94,7 +104,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       terminal_drew: ({ size }) => { window.drawn += Number(size) },
       terminal_running: () => window.programs,
       terminal_stop: ({ id }) => { window.shells = window.shells.filter(item => item !== id) },
-      // The provider: one edit of a.py, then a closing word.
+      // The provider: `wanted` (one edit of a.py), then a closing word.
       ai_key_status: () => true,
       ai_fetch_start: ({ id, url }) => { asked.set(id, url); return { status: 200, statusText: 'OK', headers: [['content-type', 'text/event-stream']] } },
       ai_fetch_read: ({ id }) => {
@@ -102,7 +112,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
         answered.add(id)
         const url = asked.get(id)!
         if (url.startsWith('https://api.github.com/')) return new TextEncoder().encode(JSON.stringify(url.includes('/pulls?') ? [{ number: 7, title: 'A pull request', body: '', html_url: '', user: { login: 'someone' }, head: { ref: 'pr' }, base: { ref: 'main' }, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }] : [])).buffer
-        const delta = answered.size === 1 ? { tool_calls: [{ index: 0, id: 'c1', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'a.py', old_text: 'alpha = 1', new_text: 'alpha = 2' }) } }] } : { content: 'Done.' }
+        const delta = answered.size === 1 ? { tool_calls: window.wanted.map(({ name, args }, index) => ({ index, id: 'c' + (index + 1), function: { name, arguments: JSON.stringify(args) } })) } : { content: 'Done.' }
         return new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n').buffer
       },
     }
@@ -114,7 +124,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
         invoke: async (command: string, args: Args) => {
           window.order.push(command)
           if (failing.has(command)) throw new Error(failing.get(command))
-          const result = commands[command]?.(args) ?? null
+          const result = await (window.replies[command] ?? commands[command])?.(args) ?? null
           const gate = gates.get(command)
           if (gate) { gate.waiting = true; await gate.promise }
           window.calls[command] = (window.calls[command] ?? 0) + 1
