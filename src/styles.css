@@ -1018,6 +1018,8 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .chat-diff .del { background: color-mix(in srgb, var(--red) 11%, var(--editor)); color: var(--secondary); }
 .chat-approval-actions { display: flex; gap: 8px; padding: 9px 12px; border-top: 1px solid var(--line); }
 .chat-error { color: var(--red); font-size: 12.5px; }
+/* Only for screen readers. */
+.spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .chat-working { display: flex; gap: 4px; padding: 4px 0; }
 .chat-working i { width: 5px; height: 5px; background: var(--muted); animation: pulse .7s ease-in-out infinite alternate; }
 .chat-working i:nth-child(2) { animation-delay: .15s; } .chat-working i:nth-child(3) { animation-delay: .3s; }
