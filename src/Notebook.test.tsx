@@ -33,6 +33,10 @@ function setup(text = book('a = 1')) {
   return { onChange, flushes, unregister, registerFlush, rerender, view, props }
 }
 
+// jsdom has neither.
+vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+Element.prototype.scrollIntoView = () => {}
+
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { cleanup(); vi.useRealTimers() })
 
@@ -173,5 +177,71 @@ describe('Notebook offers the versions waiting', () => {
     rerender('{ not json', { theirs, onResolve: vi.fn() })
     expect(screen.getByRole('alert')).toBeTruthy()
     expect(screen.getByText(/could not be read/)).toBeTruthy()
+  })
+})
+
+describe('A deleted cell can be brought back (F-033)', () => {
+  const remove = (index: number) => { act(() => { fireEvent.click(screen.getAllByLabelText('Delete cell')[index]) }) }
+  const pressUndo = (target: Element = document.activeElement!) => { act(() => { fireEvent.keyDown(target, { key: 'z', ctrlKey: true }) }) }
+  const editor = (index: number) => document.querySelectorAll('.nb-editor .cm-content')[index]
+
+  it('D1 Ctrl+Z right after deleting brings it back in its place, outputs included, and tells the tab', () => {
+    const start = JSON.parse(book('a = 1', 'b = 2', 'c = 3'))
+    start.cells[1].outputs = [{ output_type: 'stream', name: 'stdout', text: ['kept'] }]
+    const { onChange } = setup(JSON.stringify(start))
+    remove(1)
+    expect(cells()).toEqual(['a = 1', 'c = 3'])
+    pressUndo()
+    expect(cells()).toEqual(['a = 1', 'b = 2', 'c = 3'])
+    expect(screen.getByText('kept')).toBeTruthy()
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(JSON.parse(onChange.mock.calls.at(-1)![0]).cells.map((cell: { id: string }) => cell.id)).toEqual(['c0', 'c1', 'c2'])
+  })
+
+  it('D2 several deleted cells come back one at a time, the last first', () => {
+    setup(book('a', 'b', 'c', 'd'))
+    remove(0); remove(2); remove(0)
+    expect(cells()).toEqual(['c'])
+    pressUndo(); expect(cells()).toEqual(['b', 'c'])
+    pressUndo(); expect(cells()).toEqual(['b', 'c', 'd'])
+    pressUndo(); expect(cells()).toEqual(['a', 'b', 'c', 'd'])
+    pressUndo(); expect(cells()).toEqual(['a', 'b', 'c', 'd'])
+  })
+
+  it('D3 in a cell edited since, its own edits are undone first', () => {
+    setup(book('a', 'b'))
+    type(0, '1'); act(() => { vi.advanceTimersByTime(1000) })
+    remove(1)
+    type(0, '2')
+    pressUndo(editor(0)); expect(cells()).toEqual(['a1'])
+    pressUndo(editor(0)); expect(cells()).toEqual(['a1', 'b'])
+    pressUndo(editor(0)); expect(cells()).toEqual(['a', 'b'])
+  })
+
+  it('D4 it can still be brought back after the notebook was closed and shown again', () => {
+    const { view, props, onChange } = setup(book('kept', 'gone'))
+    remove(1)
+    view.unmount()
+    const text = onChange.mock.calls.at(-1)![0]
+    render(<Notebook text={text} {...props} />)
+    expect(cells()).toEqual(['kept'])
+    pressUndo(document.querySelector('.nb')!)
+    expect(cells()).toEqual(['kept', 'gone'])
+  })
+
+  it('D5 a cell that is already back is not added twice', () => {
+    const { rerender } = setup(book('a', 'b'))
+    remove(1)
+    act(() => { vi.advanceTimersByTime(300) })
+    rerender(book('a', 'b', 'c'))
+    pressUndo(document.querySelector('.nb')!)
+    expect(cells()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('D6 Ctrl+Shift+Z is left alone', () => {
+    setup(book('a', 'b'))
+    remove(1)
+    act(() => { fireEvent.keyDown(document.activeElement!, { key: 'Z', ctrlKey: true, shiftKey: true }) })
+    expect(cells()).toEqual(['a'])
   })
 })
