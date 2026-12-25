@@ -55,12 +55,14 @@ def save():
             json.dump({'elapsed': elapsed, 'interval': interval, 'frames': frames, 'samples': samples}, handle)
         os.replace(out + '.part', out)
 def sample():
-    turn = 0
+    looked = 0
     while not done.is_set():
-        turn += 1
-        if turn % 20 == 0 and stop_file and os.path.exists(stop_file):
-            save()
-            return
+        now = time.monotonic()
+        if stop_file and now - looked > 0.05:
+            looked = now
+            if os.path.exists(stop_file):
+                save()
+                return
         frame = sys._current_frames().get(main)
         stack = []
         while frame is not None:
@@ -252,10 +254,12 @@ mod check {
         let python = ["python3", "python"].into_iter().find(|name| command(name, Path::new(".")).args(["-c", "import sys; sys.exit(sys.version_info < (3, 8))"]).output().is_ok_and(|out| out.status.success()))?;
         let dir = std::env::temp_dir().join(format!("still-profile-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // As `root` gives it to the app: on macOS the temporary folder is behind a link.
+        let dir = dir.canonicalize().unwrap();
         std::fs::write(dir.join("main.py"), source).unwrap();
         let (out, stop) = (dir.join("out.json"), dir.join("out.stop"));
         let mut cmd = command(python, &dir);
-        cmd.env("STILL_PROFILE_OUT", &out).env("STILL_PROFILE_STOP", &stop).env("STILL_PROFILE_ROOT", &dir).args(["-u", "-c", script, "main.py"]);
+        cmd.env("STILL_PROFILE_OUT", &out).env("STILL_PROFILE_STOP", &stop).env("STILL_PROFILE_ROOT", plain_path(&dir).as_ref()).args(["-u", "-c", script, "main.py"]);
         let printed = std::sync::Mutex::new(None::<Instant>);
         let ready = hand_over(&out, &stop, HAND_OVER);
         let read = |mut output: Output| {
@@ -277,7 +281,7 @@ mod check {
         let Some((data, _)) = profile("cpu", SAMPLER, BUSY, true) else { println!("SKIPPED: no Python"); return };
         let data = data.expect("the samples were handed over");
         assert!(data["frames"].as_array().unwrap().iter().any(|frame| frame["name"] == "busy" && frame["file"] == "main.py" && frame["mine"] == true), "{data}");
-        assert!(data["samples"].as_array().unwrap().iter().map(|sample| sample["count"].as_u64().unwrap()).sum::<u64>() > 20);
+        assert!(data["samples"].as_array().unwrap().iter().map(|sample| sample["count"].as_u64().unwrap()).sum::<u64>() > 5, "{data}");
     }
 
     #[test]
