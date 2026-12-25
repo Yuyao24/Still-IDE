@@ -59,6 +59,7 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(ssh::Sharing::default())
         .manage(agent::Ops::default())
         .manage(ai_http::Requests::default())
         .manage(ai_http::DeviceFlows::default())
