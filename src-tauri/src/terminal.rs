@@ -172,7 +172,7 @@ pub async fn terminal_start(
             }
             None => local_shell(shell),
         };
-        cmd.cwd(cwd);
+        cmd.cwd(crate::process::plain_path(&cwd).as_os_str());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Still");

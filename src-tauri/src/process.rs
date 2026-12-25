@@ -18,9 +18,25 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, State};
 
+/// A path as other programs expect it. Still's own project paths start with `\\?\` on Windows (that is
+/// what `canonicalize` gives), and cmd, which also runs npm's scripts, can't work in such a folder: it
+/// goes to C:\Windows instead. Paths too long to be written without the prefix keep it.
+pub fn plain_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix::{VerbatimDisk, VerbatimUNC};
+        const LONGEST: usize = 247; // Windows' limit for a folder, without its closing zero.
+        if let (VerbatimDisk(_) | VerbatimUNC(..), Some(text)) = (prefix.kind(), path.to_str()) {
+            let plain = crate::projects::plain(text);
+            if plain.encode_utf16().count() <= LONGEST { return PathBuf::from(plain).into() }
+        }
+    }
+    path.into()
+}
+
 pub fn command(program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.current_dir(cwd).stdin(Stdio::null());
+    let mut command = Command::new(plain_path(Path::new(program.as_ref())).as_os_str());
+    command.current_dir(plain_path(cwd)).stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -352,30 +368,11 @@ pub struct Job {
     dotenv: Mutex<Vec<(String, String)>>,
 }
 
-/// Variables from the project's .env file only (KEY=VALUE lines; `export`, comments and quotes
-/// allowed), for the test runner. Run variables never come through here: they only reach a process
+/// Variables from the project's .env file only (see `env_file`), for the test runner. Run variables never come through here: they only reach a process
 /// through a launch permit (`run_env::launch`).
 pub fn project_env(cwd: &Path, dotenv: bool) -> Vec<(String, String)> {
-    let parse = |text: &str| -> Vec<(String, String)> {
-        text.lines().filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { return None }
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            let (key, value) = line.split_once('=')?;
-            let key = key.trim();
-            if key.is_empty() || !key.chars().all(|char| char.is_ascii_alphanumeric() || char == '_') { return None }
-            let value = value.trim();
-            let value = if value.len() >= 2 && ((value.starts_with('"') && value.ends_with('"')) || (value.starts_with('\'') && value.ends_with('\''))) { &value[1..value.len() - 1] } else { value.split(" #").next().unwrap_or(value).trim() };
-            Some((key.to_owned(), value.replace("\\n", "\n")))
-        }).collect()
-    };
-    if dotenv {
-        std::fs::read_to_string(cwd.join(".env"))
-            .map(|text| parse(&text))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+    if !dotenv { return Vec::new() }
+    crate::env_file::read(cwd).map(|text| crate::env_file::parse(&text)).unwrap_or_default()
 }
 
 pub fn stream(mut reader: impl Read, job: &Job, kind: &'static str, capture: bool) -> String {
@@ -504,12 +501,18 @@ impl Job {
     }
 
     pub fn run(&self, cmd: &mut Command, capture_stderr: bool) -> Result<(i32, String)> {
-        self.run_spawned(cmd, capture_stderr, false)
+        self.run_spawned(cmd, capture_stderr, false, || true)
     }
 
     /// Like `run`, for the last process of a launch that needs its variables.
     pub fn run_last(&self, cmd: &mut Command, capture_stderr: bool) -> Result<(i32, String)> {
-        self.run_spawned(cmd, capture_stderr, true)
+        self.run_spawned(cmd, capture_stderr, true, || true)
+    }
+
+    /// Like `run_last`, for a program that gets a moment to hand something over when the person
+    /// presses Stop: it is only stopped once `ready` says so.
+    pub fn run_last_until(&self, cmd: &mut Command, ready: impl Fn() -> bool) -> Result<(i32, String)> {
+        self.run_spawned(cmd, false, true, ready)
     }
 
     fn run_spawned(
@@ -517,6 +520,7 @@ impl Job {
         cmd: &mut Command,
         capture_stderr: bool,
         last: bool,
+        ready_to_stop: impl Fn() -> bool,
     ) -> Result<(i32, String)> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok((130, String::new()));
@@ -530,7 +534,7 @@ impl Job {
         }
         let ended = supervise(
             tree,
-            || self.is_cancelled(),
+            || self.is_cancelled() && ready_to_stop(),
             || {
                 if let Ok(mut slot) = self.input.lock() {
                     slot.take();
@@ -803,6 +807,27 @@ pub fn stop_job(jobs: State<Jobs>, id: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_starts_in_the_project_folder() {
+        let folder = std::env::temp_dir().join(format!("still cwd {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let cwd = root(folder.to_str().unwrap()).unwrap();
+        assert!(cwd.to_str().unwrap().starts_with(r"\\?\"));
+        let out = command("cmd", &cwd).args(["/d", "/c", "cd"]).output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        std::fs::write(folder.join("where.cmd"), "@echo %~dp0\r\n").unwrap();
+        let script = command(cwd.join("where.cmd"), &cwd).output().unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(shown, crate::projects::plain(cwd.to_str().unwrap()));
+        assert_eq!(String::from_utf8_lossy(&script.stdout).trim(), format!(r"{shown}\"));
+        for (path, plain) in [(r"\\?\C:\a b", r"C:\a b"), (r"\\?\UNC\server\share\x", r"\\server\share\x"), (r"C:\a", r"C:\a"), (r"\\?\Volume{1}\a", r"\\?\Volume{1}\a")] {
+            assert_eq!(plain_path(Path::new(path)), Path::new(plain));
+        }
+        let long = format!(r"\\?\C:\{}", "a\\".repeat(200));
+        assert_eq!(plain_path(Path::new(&long)), Path::new(&long));
+    }
 
     #[test]
     fn javac_diagnostics_use_workspace_paths() {

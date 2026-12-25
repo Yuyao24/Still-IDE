@@ -2576,7 +2576,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const failed = testReport?.results.filter(result => result.status === 'failed' || result.status === 'error') ?? []
     if (!failed.length) return
     // pytest takes several ids; Maven/Gradle take one pattern, so run the first file's failures.
-    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ') : failed[0].group + '#' + failed[0].name
+    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ')
+      : testReport?.tool === 'unittest' && failed[0].file ? [failed[0].file, ...failed[0].group.split('.').filter(part => /^Test|Test$|Tests$/.test(part) && !/^test_/.test(part)), ...(failed[0].name.startsWith('test') ? [failed[0].name] : [])].join('::')
+      : failed[0].group + '#' + failed[0].name
     void runTests(ids)
   }
   function jumpToTest(result: TestResult) {
