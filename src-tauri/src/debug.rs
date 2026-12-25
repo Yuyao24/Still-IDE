@@ -59,7 +59,7 @@ if os.environ.get('STILL_DEBUG_STDIO'):
         return json.loads(line)
 else:
     sock = socket.create_connection(('127.0.0.1', int(os.environ['STILL_DEBUG_PORT'])))
-    reader = sock.makefile('r', encoding='utf-8'); writer = sock.makefile('w', encoding='utf-8')
+    reader = sock.makefile('r', encoding='utf-8'); writer = sock.makefile('w', encoding='utf-8', newline='\n')
     # Shows Still that this is the program it started. Taken out of the environment, so that the
     # program and what it starts don't get it.
     writer.write(os.environ.pop('STILL_DEBUG_TOKEN', '') + '\n'); writer.flush()

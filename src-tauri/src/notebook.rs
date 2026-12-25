@@ -19,6 +19,11 @@ import sys, json, io, traceback, ast, base64, os, builtins
 os.environ.setdefault('MPLBACKEND', 'Agg')
 scope = {'__name__': '__main__'}
 out = sys.__stdout__
+# The requests come through a copy of the input that programs started by a cell don't get; they and the cells
+# find an empty input. Sharing it, they could take a request, and on Windows Python wouldn't even start while
+# this one waits for the next.
+requests = open(os.dup(0), encoding='utf-8')
+nothing = os.open(os.devnull, os.O_RDONLY); os.dup2(nothing, 0); os.close(nothing)
 def emit(message):
     out.write(json.dumps(message) + '\n'); out.flush()
 class Stream(io.TextIOBase):
@@ -49,7 +54,7 @@ def show(cell, value):
                     emit({'cell': cell, 'kind': 'result', 'mime': mime, 'data': data, 'text': repr(value)[:4000]}); return
             except Exception: pass
     emit({'cell': cell, 'kind': 'result', 'mime': 'text/plain', 'data': repr(value)[:20000]})
-for line in sys.stdin:
+for line in requests:
     try: request = json.loads(line)
     except ValueError: continue
     cell = request.get('cell'); code = request.get('code', '')
@@ -191,7 +196,8 @@ mod tests {
         let mut stdin = tree.child.stdin.take().unwrap();
         let output = BufReader::new(tree.child.stdout.take().unwrap());
         // A server of its own, as `subprocess.Popen` in a cell starts one, that holds the output open.
-        let beat = "import time\nfor _ in range(300):\n    open('beats', 'a').write('.')\n    time.sleep(0.1)";
+        // It reads its input first, which is empty rather than the notebook's next request.
+        let beat = "import sys, time\nsys.stdin.read()\nfor _ in range(300):\n    open('beats', 'a').write('.')\n    time.sleep(0.1)";
         let code = format!("import subprocess, sys\nserver = subprocess.Popen([sys.executable, '-c', {beat:?}])\n1 + 1");
         stdin.write_all(format!("{}\n", serde_json::json!({ "cell": "a", "code": code })).as_bytes()).unwrap();
         let mut lines = output.lines().map_while(|line| line.ok());
