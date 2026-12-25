@@ -92,6 +92,7 @@ export function useExitAnimation(ref: RefObject<HTMLElement | null>, ms = 170) {
       copy.removeAttribute('id')
       copy.style.pointerEvents = 'none'
       parent.insertBefore(copy, node)
+      copy.scrollTop = node.scrollTop
       setTimeout(() => copy.remove(), ms)
     }
   }, [])
@@ -103,7 +104,7 @@ export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: numb
   return <div ref={ref} className="exit-wrap">{children}</div>
 }
 
-export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; autoFocus?: boolean }) {
+export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, from, onLeave, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; /** The row it was opened on: marked while the menu is open, and focused again after. */ from?: HTMLElement; /** Puts the focus back when it was not opened on something that can have it. */ onLeave?: () => void; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
@@ -118,6 +119,17 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
     setPosition({ left, top: Math.max(6, Math.min(y, innerHeight - height - 6)) })
     if (autoFocus) node.querySelector<HTMLButtonElement>(':scope > button:not(:disabled)')?.focus({ preventScroll: true })
   }, [x, y])
+  useLayoutEffect(() => {
+    if (nested) return
+    const node = ref.current
+    from?.setAttribute('data-menu', '')
+    return () => {
+      from?.removeAttribute('data-menu')
+      if (document.activeElement !== document.body && !node?.contains(document.activeElement)) return
+      if (onLeave) onLeave()
+      else (from?.matches('button') ? from : from?.querySelector('button'))?.focus({ preventScroll: true })
+    }
+  }, [from])
   useEffect(() => {
     if (nested) return
     const close = (event: Event) => { if (!ref.current?.contains(event.target as Node)) onClose() }
@@ -132,7 +144,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
     const box = element.getBoundingClientRect()
     setOpen({ index, x: box.right + 2, y: box.top - 5, focus })
   }
-  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '')} role="menu" style={position} onKeyDown={event => {
+  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '')} role="menu" style={{ ...position, minWidth: width }} onKeyDown={event => {
     if ((event.target as Element).closest('.menu') !== ref.current) return
     const buttons = [...(ref.current?.querySelectorAll<HTMLButtonElement>(':scope > button:not(:disabled)') ?? [])]
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
@@ -176,7 +188,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, autoFocus
   </div>
 }
 
-export interface MenuState { x: number; y: number; items: MenuEntry[] }
+export interface MenuState { x: number; y: number; items: MenuEntry[]; width?: number; from?: HTMLElement; onLeave?: () => void; /** Shown in place of a plain list of items (the branch menu, with its search). */ panel?: (onClose: () => void) => ReactNode }
 
 /** Centered modal sheet with a header and close button. */
 export function Modal({ title, onClose, children, wide, className = '', centered, holds }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean; /** Has work in it: a click outside doesn't close it. */ holds?: boolean }) {
@@ -186,7 +198,7 @@ export function Modal({ title, onClose, children, wide, className = '', centered
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const node = ref.current
-    const first = node?.querySelector<HTMLElement>('[autofocus], input, select, textarea, button:not(.modal-close)')
+    const first = node?.querySelector<HTMLElement>('[data-autofocus]') ?? node?.querySelector<HTMLElement>('[autofocus], input, select, textarea, button:not(.modal-close)')
     first?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
