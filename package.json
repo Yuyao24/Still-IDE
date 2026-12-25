@@ -16,6 +16,7 @@
     "test:run-env": "node scripts/check-run-env.mjs",
     "test:provider-fetch": "node scripts/check-provider-fetch.mjs",
     "test:signing": "node scripts/check-signing.mjs",
+    "test:publish": "node scripts/check-publish.mjs",
     "test:tab-store": "node scripts/check-tab-store.mjs",
     "test:unit": "vitest run",
     "test:e2e": "playwright test",

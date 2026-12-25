@@ -133,6 +133,27 @@ pub(crate) fn set_signing(key: &str) -> Result<()> { change(|account| account.si
 /// "Commits in Still" or "All commits".
 pub(crate) fn set_everywhere(everywhere: bool) -> Result<()> { change(|account| account.everywhere = everywhere) }
 
+// ---- Before Still is uninstalled ----
+
+/// What uninstalling takes back, for the plan: git's global settings, and the sign-in when only Still's
+/// own helper has it. A sign-in in the person's own password store is Git's, for other programs too.
+pub(crate) fn describe_uninstall() -> (Vec<String>, bool) {
+    let account = account();
+    let mut undone = Vec::new();
+    if account.everywhere { undone.push("The name and signing Still set in Git for all commits. Git gets back what it had before".to_owned()) }
+    if !account.helper.is_empty() { undone.push("Your GitHub sign-in, which only Still uses".to_owned()) }
+    (undone, account.helper.is_empty())
+}
+
+/// Takes it back. Git's settings matter most: they can name a signing key that goes with Still's folder,
+/// and then no commit would work any more.
+pub(crate) fn before_uninstall() -> Result<()> {
+    let account = account();
+    if account.everywhere { set_everywhere(false)?; }
+    if !account.helper.is_empty() { sign_out()?; }
+    Ok(())
+}
+
 // ---- Commits made in Still ----
 
 /// What Still's choices come to in a project. A project with a name or key of its own keeps it, whether
@@ -461,6 +482,30 @@ mod tests {
             assert_eq!(now("gpg.format"), ["openpgp"]);
             assert!(now("commit.gpgsign").is_empty() && now("user.signingkey").is_empty());
             assert_eq!(account().shown().0, "Me again", "Still goes on using it");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uninstalling_puts_git_back_and_forgets_only_stills_own_sign_in() {
+        with_home("uninstall", |home| {
+            run(home, &["config", "--global", "user.name", "Before"]);
+            assert_eq!(describe_uninstall(), (Vec::new(), true));
+            set_identity("Me", "me@example.invalid").unwrap();
+            set_signing("/keys/still.pub").unwrap();
+            set_everywhere(true).unwrap();
+            sign_in("octo", "marker-1", Some(Keep::File)).unwrap();
+            assert_eq!((describe_uninstall().0.len(), describe_uninstall().1), (2, false));
+            before_uninstall().unwrap();
+            assert_eq!(global_values("user.name").unwrap(), ["Before"]);
+            assert!(global_values("commit.gpgsign").unwrap().is_empty() && global_values("user.signingkey").unwrap().is_empty());
+            let written = home.join(".git-credentials");
+            assert!(!fs::read_to_string(&written).unwrap_or_default().contains("marker"));
+            // In the person's own store it stays.
+            run(home, &["config", "--global", "credential.helper", "store"]);
+            sign_in("octo", "marker-2", None).unwrap();
+            before_uninstall().unwrap();
+            assert!(fs::read_to_string(&written).unwrap().contains("marker-2"));
         });
     }
 
