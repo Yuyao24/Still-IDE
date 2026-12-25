@@ -154,6 +154,22 @@ test('output is shown in order and confirmed, and typing after the end says so o
   await expect(page.locator('.session')).toHaveCount(0)
 })
 
+test('window keys pressed in a terminal are left to the system, others go to the shell', async ({ page }) => {
+  await start(page)
+  await openTerminal(page)
+  await page.locator('.xterm-helper-textarea').focus()
+  await page.evaluate(() => { window.replies.terminal_write = ({ data }: Record<string, string>) => { window.answers.push({ data }) } })
+  // Whether the page kept the key for itself: then the system never sees it.
+  const kept = (key: string, code: string, keyCode: number, alt: boolean) => page.evaluate(([key, code, keyCode, altKey]) =>
+    !document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, code, keyCode, altKey, bubbles: true, cancelable: true } as KeyboardEventInit)), [key, code, keyCode, alt] as const)
+  expect(await kept('F4', 'F4', 115, true)).toBe(false)
+  expect(await kept(' ', 'Space', 32, true)).toBe(false)
+  expect(await page.evaluate(() => window.answers)).toEqual([])
+  expect(await kept('F4', 'F4', 115, false)).toBe(true)
+  expect(await kept('b', 'KeyB', 66, true)).toBe(true)
+  await expect.poll(() => page.evaluate(() => window.answers)).toEqual([{ data: '\x1bOS' }, { data: '\x1bb' }])
+})
+
 test('closing a terminal asks only while something runs in it', async ({ page }) => {
   await start(page)
   await openTerminal(page, 2)
