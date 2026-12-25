@@ -402,8 +402,9 @@ mod tests {
             run(home, &["config", "--global", "user.name", "Everyone"]);
             run(home, &["config", "--global", "user.email", "everyone@example.invalid"]);
             let before = fs::read_to_string(home.join(".gitconfig")).unwrap();
-            // (A folder name that would mean something in a pattern.)
-            let (project, other) = (repository(home, "my [pro*ject]"), repository(home, "other"));
+            // (A folder name that would mean something in a pattern. Windows allows no star in one.)
+            let name = if cfg!(windows) { "my [project]" } else { "my [pro*ject]" };
+            let (project, other) = (repository(home, name), repository(home, "other"));
             let env = terminal_env(&project);
             assert_eq!(author(&project), "Everyone <everyone@example.invalid>", "nothing chosen yet");
             set_identity("Me \"O'Neil\" = \\x", "me@example.invalid").unwrap();
