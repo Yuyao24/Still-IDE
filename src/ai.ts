@@ -60,9 +60,20 @@ export interface AgentHost {
   drop: (id: string) => Promise<void>
   /** After an approved edit or write: update open tabs and the journal. */
   wrote: (path: string, before: string, after: string) => void
-  run: (command: string) => Promise<string>
+  /** Runs an approved command. When `signal` aborts, it is stopped with everything it started. */
+  run: (command: string, signal?: AbortSignal) => Promise<string>
   open: (path: string, line?: number) => void
   approve: (request: Approval) => Promise<boolean>
+}
+/** The result of `work`, unless `signal` aborts first: then `stop` is called to end it, and it counts as
+ *  stopped at once, however long it takes to end. */
+export function untilStopped<T>(work: Promise<T>, signal: AbortSignal | undefined, stop: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => { stop(); reject(new Error('stopped')) }
+    signal?.addEventListener('abort', abort, { once: true })
+    void work.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort))
+    if (signal?.aborted) abort()
+  })
 }
 /** What Rust returns for a prepared operation. `before`/`after` are for the person's card only. */
 export interface Prepared { id: string | null; status: 'ready' | 'not_found' | 'ambiguous'; before: string | null; after: string | null; sensitive: boolean }

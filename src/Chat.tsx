@@ -216,7 +216,10 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     const agentHost: AgentHost = {
       ...host,
       activeFile: attach ? host.activeFile : undefined,
+      run: command => host.run(command, controller.signal),
       approve: request => {
+        // Nothing more happens after Stop, whatever the model still wanted in the same step.
+        if (controller.signal.aborted) return Promise.resolve(false)
         // Auto-apply covers ordinary edits only: never reads, and never files that may hold secrets.
         if (request.kind === 'edit' && settings.autoApproveEdits && !request.sensitive && !request.status) return Promise.resolve(true)
         return new Promise<boolean>(resolve => {

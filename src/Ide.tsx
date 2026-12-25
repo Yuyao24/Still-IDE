@@ -56,7 +56,7 @@ import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
 import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as LanguageServer } from './lsp'
-import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
+import { compatible, type AgentHost, explain, keyCache, suggestCode, untilStopped } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
@@ -3940,11 +3940,17 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (isNotebookPath(path)) takeExternal(path, after, 'agent', true)
       agentWrote(path, before, after)
     },
-    run: async command => {
+    run: async (command, signal) => {
       if (!desktop) return 'Commands run in the Still desktop app.'
       if (!await allowed('run this command', 'Trust and run')) throw new Error('This folder is restricted, so the command didn\u2019t run.')
-      if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
-      const result = await invoke<{ code: number | null; stdout: string; stderr: string; timed_out: boolean }>('ai_run_command', { rootPath: workspace.root, commandLine: command, timeoutSecs: 180 })
+      if (signal?.aborted) throw new Error('stopped')
+      const stopId = crypto.randomUUID()
+      const work: Promise<string | { code: number | null; stdout: string; stderr: string; timed_out: boolean }> = remote
+        ? invoke('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command, stopId })
+        : invoke('ai_run_command', { rootPath: workspace.root, commandLine: command, timeoutSecs: 180, id: stopId })
+      const stop = () => { void (remote ? invoke('ssh_stop_command', { id: workspace.remote, stopId }) : invoke('ai_stop_command', { id: stopId })).catch(notify.fail) }
+      const result = await untilStopped(work, signal, stop)
+      if (typeof result === 'string') return result
       return [result.stdout && 'stdout:\n' + result.stdout, result.stderr && 'stderr:\n' + result.stderr, result.timed_out ? 'Stopped after 3 minutes.' : 'exit code ' + result.code].filter(Boolean).join('\n')
     },
     open: (path, line) => jumpTo({ path, line: line ?? 1 }),

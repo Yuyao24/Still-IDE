@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
+import { start as desktop } from './desktop'
 
 // How the assistant shows its replies, in the browser preview with a simulated OpenAI endpoint that
 // streams for real (nothing goes over the network): long replies, replies that end early, keys saved
@@ -126,6 +127,24 @@ test('Stop keeps the focus in the chat', async ({ page }) => {
   await page.keyboard.press('Enter')
   await expect(page.locator('.chat').getByRole('alert')).toHaveText('Stopped.')
   await expect(box(page)).toBeFocused()
+})
+
+test('Stop ends a running command, and nothing the assistant still wanted happens', async ({ page }) => {
+  // Edits are applied without asking, so only Stop keeps this one from happening.
+  await desktop(page, { aiAutoApprove: true })
+  await page.evaluate(() => { window.wanted = [{ name: 'run_command', args: { command: 'sleep 60' } }, ...window.wanted] })
+  await page.keyboard.press('Control+Shift+A')
+  await page.evaluate(() => window.hold('ai_run_command'))
+  await ask(page)
+  await page.locator('.chat-approval').getByRole('button', { name: 'Run' }).click()
+  await expect.poll(() => page.evaluate(() => window.held('ai_run_command'))).toBe(true)
+  await page.getByRole('button', { name: 'Stop' }).click()
+  // At once, though the command itself hasn't answered yet.
+  await expect(page.locator('.chat').getByRole('alert')).toHaveText('Stopped.')
+  await expect(page.locator('.chat-tool').first()).toContainText('stopped')
+  await expect.poll(() => page.evaluate(() => window.calls.ai_stop_command)).toBe(1)
+  await expect(page.locator('.chat-approval')).toHaveCount(0)
+  expect(await page.evaluate(() => window.disk['a.py'])).toBe('alpha = 1\n')
 })
 
 test('focus on Stop or an approval moves to the message box when they go away', async ({ page }) => {
