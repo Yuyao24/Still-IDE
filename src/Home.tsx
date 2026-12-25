@@ -12,7 +12,7 @@ import { StillMark } from './Mark'
 import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
-import { Icon, IconButton, Menu, Modal, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
+import { Icon, IconButton, Menu, Modal, SwapIcon, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
 
 export interface OpenOptions { venv?: boolean; file?: string; line?: number }
 
@@ -47,6 +47,8 @@ export default function Home(props: Props) {
   const entries = useJournal()
   const [journalOpen, setJournal] = useState(false)
   const [state, setState] = useState<HomeState | null>(null)
+  const [version, setVersion] = useState('')
+  useEffect(() => { if (desktop) void home.paths().then(paths => setVersion(paths.version)).catch(() => {}) }, [])
   const [servers, setServers] = useState<SshOverview | null>(null)
   const [homeDir, setHomeDir] = useState('')
   const [filter, setFilter] = useState('')
@@ -209,7 +211,7 @@ export default function Home(props: Props) {
     <TitleBar onError={props.notify}
       left={<span className="brand"><StillMark /><span className="brand-word" aria-label="Still"><i aria-hidden="true">[</i>still<i aria-hidden="true">]</i></span></span>}
       right={<>
-        <IconButton glyph={theme.kind === 'dark' ? Sun : Moon} label={theme.kind === 'dark' ? 'Light theme' : 'Dark theme'} onClick={props.onToggleTheme} />
+        <button type="button" className="icon-btn" title={theme.kind === 'dark' ? 'Light theme' : 'Dark theme'} aria-label={theme.kind === 'dark' ? 'Light theme' : 'Dark theme'} onClick={props.onToggleTheme}><SwapIcon first={Moon} second={Sun} on={theme.kind === 'dark'} motion="turn" /></button>
         <button className="quiet-link" onClick={() => props.onSettings()}>Settings</button>
       </>} />
 
@@ -284,6 +286,7 @@ export default function Home(props: Props) {
           </div>
         </section>
       </div>
+      {version && <span className="home-version">Still {version}</span>}
     </main>
 
     {deleting && <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onDeleted={() => { setDeleting(null); void refresh(); props.notify('Moved ' + deleting.name + ' to the trash.') }} notify={props.notify} />}
