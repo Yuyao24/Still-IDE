@@ -525,6 +525,15 @@ select.field { padding-block: 5px; }
 .search-field .field { padding-right: 70px; }
 .search-toggles { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); display: flex; gap: 1px; }
 .search-results { padding-top: 2px; }
+/* What a search or Quick open left out, and the way to go on. */
+.more-link { font-size: 12px; line-height: 1.5; color: var(--ink); text-align: left; text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; text-decoration-color: var(--muted); }
+.more-link:hover { text-decoration-color: currentColor; }
+.more-link[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.search-notes { margin: 0 20px 8px; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.search-notes p { margin: 0; }
+.search-notes p + p { margin-top: 8px; }
+.search-notes .more-link { display: block; }
+.more-note { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; margin: 0; padding: 9px 8px 5px; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .search-file { display: flex; align-items: center; gap: 6px; width: calc(100% - 12px); margin: 0 6px; height: 25px; padding: 0 6px; border-radius: 3px; text-align: left; color: var(--ink); font-size: 12px; min-width: 0; }
 .search-file:hover, .search-hit:hover { background: var(--hover); }
 .search-file .help { flex: 1; min-width: 0; }

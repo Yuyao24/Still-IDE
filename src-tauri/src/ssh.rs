@@ -1816,14 +1816,27 @@ pub async fn ssh_files(app: AppHandle, store: State<'_, Store>, id: String, root
     blocking(move || Ok(files_remote(&crate::remote_fs::Ssh { app: &app, host: &host }, &root)?.into_iter().map(|path| RemoteEntry { name: path.rsplit('/').next().unwrap_or(&path).into(), path, directory: false }).collect())).await
 }
 
-/// The project's files (names only; `find` doesn't follow links).
+/// More of the project's files: `limit` of them after the first `skip`, and whether there are still more.
+#[tauri::command]
+pub async fn ssh_find_files(app: AppHandle, store: State<'_, Store>, id: String, root: String, skip: usize, limit: usize) -> Result<(Vec<String>, bool)> {
+    let host = find_host(&store, &id)?;
+    blocking(move || find_remote(&crate::remote_fs::Ssh { app: &app, host: &host }, &root, skip, limit)).await
+}
+
+/// The project's first files (names only; `find` doesn't follow links).
 pub(crate) fn files_remote(runner: &dyn crate::remote_fs::Runner, root: &str) -> Result<Vec<String>> {
+    Ok(find_remote(runner, root, 0, crate::workspace::LISTED)?.0)
+}
+
+pub(crate) fn find_remote(runner: &dyn crate::remote_fs::Runner, root: &str, skip: usize, limit: usize) -> Result<(Vec<String>, bool)> {
     let script = format!(
-        "cd -- {} && find . -maxdepth 8 \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | head -n 4000",
-        quote(root)
+        "cd -- {} && find . \\( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ -o -name target \\) -prune -o -type f -print 2>/dev/null | tail -n +{} | head -n {}",
+        quote(root), skip + 1, limit + 1
     );
-    let out = runner.run(&script, None, 40)?;
-    Ok(String::from_utf8_lossy(&out).lines().filter_map(|line| line.strip_prefix("./")).map(str::to_owned).collect())
+    let out = runner.run(&script, None, 60)?;
+    let text = String::from_utf8_lossy(&out);
+    let more = text.lines().count() > limit;
+    Ok((text.lines().take(limit).filter_map(|line| line.strip_prefix("./")).map(str::to_owned).collect(), more))
 }
 
 #[tauri::command]

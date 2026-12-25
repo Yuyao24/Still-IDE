@@ -43,6 +43,7 @@ import type { OpenOptions } from './Home'
 import { Explorer, PackagesPanel, Palette, SourceControl, isVirtual, symbolsFor, type PaletteItem } from './Panels'
 import { HostDialog, OpenRemoteDialog, RemotePanel, blankHost } from './Remote'
 import { SearchPanel } from './Search'
+import { useFinder } from './fileFinder'
 import { BranchMenu } from './BranchMenu'
 import { NewFileWindow } from './NewFileWindow'
 import { copyName, ignoreLine } from './newFile'
@@ -196,6 +197,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const shownDirectories = useMemo(() => workspace.file ? { '': (directories[''] ?? []).filter(entry => entry.path === workspace.file) } : directories, [directories, workspace.file])
   const [expanded, setExpanded] = useState(new Set<string>())
   const [files, setFiles] = useState<Entry[]>([])
+  const { finder, start: startFinder, more: findMore, stop: stopFinder } = useFinder(fs)
   // Member suggestions for `robot.`: classes defined in other files are found here.
   const classLookup = useRef({ tabs: [] as Tab[], files: [] as Entry[] })
   useEffect(() => {
@@ -2843,14 +2845,23 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })
   }
 
+  // Counts openings and closings, so a slow list doesn't start a look after the palette is closed.
+  const paletteOpening = useRef(0)
   function openPalette(query: string) {
     returnedFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setPalette(query)
     const id = generation.current
-    void fs.files().then(result => { if (generation.current === id) setFiles(onlyLoose(result)) }).catch(error => { if (!remote) notify(error) })
+    const opening = ++paletteOpening.current
+    void fs.files().then(result => {
+      if (generation.current !== id) return
+      setFiles(onlyLoose(result))
+      if (!workspace.file && opening === paletteOpening.current) startFinder(result.length)
+    }).catch(error => { if (!remote) notify(error) })
   }
 
   function closePalette() {
+    paletteOpening.current++
+    stopFinder()
     setPalette(null)
     const previous = returnedFocus.current
     requestAnimationFrame(() => {
@@ -3391,7 +3402,6 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     { id: 'output', label: 'Show process output', icon: CodeXml, action: () => showDrawer('output') },
     { id: 'problems', label: 'Show compiler problems', icon: CircleAlert, action: () => showDrawer('problems') },
   ]
-  const fileItems: PaletteItem[] = files.map(file => ({ id: file.path, label: file.name, detail: parentPath(file.path), path: file.path, action: () => { void openFile(file.path) } }))
   const drawerTabs = [
     { key: 'terminal', label: 'Terminal', glyph: TerminalSquare },
     { key: 'output', label: 'Output', glyph: CodeXml },
@@ -4145,7 +4155,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
     </FullView>}
     {idleShown && <Idle leaving={!idle} sources={tabs.filter(tab => !tab.diff).map(tab => ({ path: tab.path, project: workspace.name, text: tab.contents, edited: edits[tab.path]?.at(-1)?.time }))} onWake={wake} />}
-    {palette !== null && <Palette commands={commands} files={fileItems} start={palette} onClose={closePalette} symbols={findSymbols} />}
+    {palette !== null && <Palette commands={commands} files={files} finder={finder} onMore={findMore} onOpen={path => { void openFile(path) }} start={palette} onClose={closePalette} symbols={findSymbols} />}
     {dialog && <Dialog dialog={dialog} close={() => setDialog(null)} />}
     {(() => {
       const asked = tabs.find(tab => tab.id === saveAsk), theirs = asked && onDisk(asked)

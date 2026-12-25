@@ -1,11 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -124,33 +124,104 @@ pub fn list_directory(root_path: String, path: String) -> Result<Vec<Entry>> {
     list(&base, &folder)
 }
 
+/// Where a walk through the project stopped, so it can go on from there later.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Rest {
+    /// The file to go on with; its folder is only partly done.
+    file: Option<String>,
+    /// Folders still to do, the next one last.
+    folders: Vec<String>,
+}
+
+/// Goes through the project's files, folder by folder, without following links.
+struct Walk {
+    base: PathBuf,
+    pending: Vec<PathBuf>,
+    entries: std::vec::IntoIter<Entry>,
+}
+
+impl Walk {
+    fn new(base: &Path, from: &Path) -> Self {
+        Walk { base: base.to_path_buf(), pending: vec![from.to_path_buf()], entries: Vec::new().into_iter() }
+    }
+
+    /// Goes on where an earlier walk stopped. Folders that are gone by now are passed over.
+    fn resume(base: &Path, rest: Rest) -> Result<Self> {
+        let place = |folder: &str| -> Option<PathBuf> {
+            if folder.is_empty() { return Some(base.to_path_buf()) }
+            resolve(base, folder).ok().map(|_| base.join(folder))
+        };
+        let mut entries = Vec::new();
+        if let Some(file) = &rest.file {
+            relative(file)?;
+            let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+            if let Some(folder) = place(folder) {
+                entries = list(base, &folder).unwrap_or_default();
+                // Its folders are already waiting.
+                entries.retain(|entry| !entry.directory);
+                let name = name.to_lowercase();
+                let at = entries.iter().position(|entry| entry.path == *file)
+                    .or_else(|| entries.iter().position(|entry| entry.name.to_lowercase() > name))
+                    .unwrap_or(entries.len());
+                entries.drain(..at);
+            }
+        }
+        Ok(Walk { base: base.to_path_buf(), pending: rest.folders.iter().filter_map(|folder| place(folder)).collect(), entries: entries.into_iter() })
+    }
+
+    /// What is left to do, or None at the end of the project.
+    fn rest(mut self) -> Option<Rest> {
+        let file = self.next()?.path;
+        let folders = self.pending.iter().filter_map(|folder| folder.strip_prefix(&self.base).ok())
+            .map(|folder| folder.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")).collect();
+        Some(Rest { file: Some(file), folders })
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Entry;
+
+    fn next(&mut self) -> Option<Entry> {
+        loop {
+            for entry in self.entries.by_ref() {
+                if !entry.directory { return Some(entry) }
+                self.pending.push(self.base.join(&entry.path));
+            }
+            let folder = self.pending.pop()?;
+            self.entries = list(&self.base, &folder).unwrap_or_default().into_iter();
+        }
+    }
+}
+
+/// The project's first files. The interface takes a full list as a sign that there may be more (see find_files).
+pub(crate) const LISTED: usize = 4000;
+
 #[tauri::command]
 pub async fn list_files(root_path: String) -> Result<Vec<Entry>> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = root(&root_path)?;
-        let mut pending = vec![base.clone()];
-        let mut files = Vec::new();
-        let mut visited = 0;
-        while let Some(folder) = pending.pop() {
-            let Ok(entries) = list(&base, &folder) else {
-                continue;
-            };
-            for entry in entries {
-                if entry.directory {
-                    pending.push(base.join(&entry.path));
-                } else {
-                    files.push(entry);
-                }
-                visited += 1;
-                if visited >= 4000 {
-                    return Ok(files);
-                }
-            }
-        }
-        Ok(files)
+        Ok(Walk::new(&base, &base).take(LISTED).collect())
     })
     .await
     .map_err(err)?
+}
+
+#[derive(Serialize)]
+pub struct Found {
+    files: Vec<String>,
+    rest: Option<Rest>,
+}
+
+/// The project's files, `limit` at a time: pass back `rest` for the next ones.
+#[tauri::command]
+pub async fn find_files(root_path: String, rest: Option<Rest>, limit: usize) -> Result<Found> {
+    tauri::async_runtime::spawn_blocking(move || find_in(&root(&root_path)?, rest, limit)).await.map_err(err)?
+}
+
+fn find_in(base: &Path, rest: Option<Rest>, limit: usize) -> Result<Found> {
+    let mut walk = match rest { Some(rest) => Walk::resume(base, rest)?, None => Walk::new(base, base) };
+    let files = walk.by_ref().take(limit).map(|entry| entry.path).collect();
+    Ok(Found { files, rest: walk.rest() })
 }
 
 #[tauri::command]
@@ -499,16 +570,33 @@ pub struct Match {
     pub(crate) line: usize,
     column: usize,
     pub(crate) preview: String,
+    /// How many characters of the line come before the preview.
+    skipped: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct SearchResult {
     pub(crate) matches: Vec<Match>,
     files: usize,
+    /// Something was left out: the search stopped early, or found too much.
     pub(crate) truncated: bool,
+    /// How many files it went through.
+    scanned: usize,
+    /// Where to go on, if it stopped before the end of the project.
+    rest: Option<Rest>,
+    /// Text files left out because of their size.
+    large: Vec<String>,
 }
 
+/// A search goes through this many files, then asks before going on.
+const SEARCHED: usize = 20_000;
+const MAX_MATCHES: usize = 2000;
+/// Larger files are only searched when asked to.
+const LARGE: u64 = 1024 * 1024;
+
+/// `rest`: go on where an earlier search stopped. `only`: search just these files, whatever their size.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_workspace(
     root_path: String,
     query: String,
@@ -516,24 +604,62 @@ pub async fn search_workspace(
     case_sensitive: bool,
     whole_word: bool,
     folder: Option<String>,
+    rest: Option<Rest>,
+    only: Option<Vec<String>>,
 ) -> Result<SearchResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = root(&root_path)?;
-        let from = search_from(&base, folder.as_deref().unwrap_or(""))?;
-        search_in(&base, &from, &query, regex, case_sensitive, whole_word, &mut |_, full| {
-            if full.metadata().map(|meta| meta.len() > 1024 * 1024).unwrap_or(true) {
-                return None;
-            }
-            fs::read_to_string(full).ok()
-        })
+        if query.is_empty() {
+            return Ok(SearchResult::default());
+        }
+        let matcher = matcher(&query, regex, case_sensitive, whole_word)?;
+        if let Some(only) = only {
+            return Ok(search_large(&base, &only, &matcher));
+        }
+        let walk = match rest {
+            Some(rest) => Walk::resume(&base, rest)?,
+            None => Walk::new(&base, &search_from(&base, folder.as_deref().unwrap_or(""))?),
+        };
+        Ok(search_project(&base, walk, &matcher, SEARCHED))
     })
     .await
     .map_err(err)?
 }
 
+/// Your Search panel's search: files over 1 MB are left out, and named in the result.
+fn search_project(base: &Path, walk: Walk, matcher: &Regex, limit: usize) -> SearchResult {
+    let mut large = Vec::new();
+    let result = search_walk(base, walk, matcher, limit, &mut |path, full| {
+        if full.metadata().ok()?.len() > LARGE {
+            if looks_like_text(full) { large.push(path.to_string()) }
+            return None;
+        }
+        fs::read_to_string(full).ok()
+    });
+    SearchResult { large, ..result }
+}
+
+/// Pictures, archives and the like are never searched, so there is no need to mention them.
+fn looks_like_text(path: &Path) -> bool {
+    let mut start = Vec::new();
+    fs::File::open(path).and_then(|file| file.take(8192).read_to_end(&mut start)).is_ok() && !start.contains(&0)
+}
+
 /// Where a search starts: the whole project, or one folder in it.
 fn search_from(base: &Path, folder: &str) -> Result<PathBuf> {
     if folder.is_empty() { Ok(base.to_path_buf()) } else { resolve(base, folder) }
+}
+
+fn matcher(query: &str, regex: bool, case_sensitive: bool, whole_word: bool) -> Result<Regex> {
+    let mut pattern = if regex { query.to_string() } else { regex::escape(query) };
+    if whole_word {
+        pattern = format!(r"\b(?:{pattern})\b");
+    }
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|_| "This regular expression is not valid.".to_string())
 }
 
 /// The search loop shared by your Search panel and the assistant's search. `from` is the project's
@@ -550,55 +676,190 @@ pub(crate) fn search_in(
     read: &mut dyn FnMut(&str, &Path) -> Option<String>,
 ) -> Result<SearchResult> {
     if query.is_empty() {
-        return Ok(SearchResult { matches: Vec::new(), files: 0, truncated: false });
+        return Ok(SearchResult::default());
     }
-    let mut pattern = if regex { query.to_string() } else { regex::escape(query) };
-    if whole_word {
-        pattern = format!(r"\b(?:{pattern})\b");
-    }
-    let matcher = RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|_| "This regular expression is not valid.".to_string())?;
-    let mut pending = vec![from.to_path_buf()];
-    let mut matches = Vec::new();
-    let mut files = 0;
-    let mut scanned = 0;
-    while let Some(folder) = pending.pop() {
-        let Ok(entries) = list(base, &folder) else { continue };
-        for entry in entries {
-            if entry.directory {
-                pending.push(base.join(&entry.path));
-                continue;
-            }
-            scanned += 1;
-            if scanned > 20000 {
-                return Ok(SearchResult { matches, files, truncated: true });
-            }
-            let full = base.join(&entry.path);
-            let Some(text) = read(&entry.path, &full) else { continue };
-            if text.contains('\0') {
-                continue;
-            }
-            let mut found = false;
-            for (index, line) in text.lines().enumerate() {
-                if let Some(hit) = matcher.find(line) {
-                    found = true;
-                    let start = line[..hit.start()].chars().count();
-                    let preview: String = line.trim_end().chars().take(240).collect();
-                    matches.push(Match { path: entry.path.clone(), line: index + 1, column: start + 1, preview });
-                    if matches.len() >= 2000 {
-                        return Ok(SearchResult { matches, files: files + 1, truncated: true });
-                    }
-                }
-            }
-            if found {
-                files += 1;
+    Ok(search_walk(base, Walk::new(base, from), &matcher(query, regex, case_sensitive, whole_word)?, SEARCHED, read))
+}
+
+fn search_walk(base: &Path, mut walk: Walk, matcher: &Regex, limit: usize, read: &mut dyn FnMut(&str, &Path) -> Option<String>) -> SearchResult {
+    let mut result = SearchResult::default();
+    for entry in walk.by_ref().take(limit) {
+        result.scanned += 1;
+        let Some(text) = read(&entry.path, &base.join(&entry.path)) else { continue };
+        if text.contains('\0') {
+            continue;
+        }
+        let before = result.matches.len();
+        for (index, line) in text.lines().enumerate() {
+            let Some(found) = match_in(matcher, &entry.path, index + 1, line) else { continue };
+            result.matches.push(found);
+            if result.matches.len() >= MAX_MATCHES {
+                return SearchResult { files: result.files + 1, truncated: true, ..result };
             }
         }
+        if result.matches.len() > before {
+            result.files += 1;
+        }
     }
-    Ok(SearchResult { matches, files, truncated: false })
+    let rest = walk.rest();
+    SearchResult { truncated: rest.is_some(), rest, ..result }
+}
+
+fn match_in(matcher: &Regex, path: &str, number: usize, line: &str) -> Option<Match> {
+    let hit = matcher.find(line)?;
+    let start = line[..hit.start()].chars().count();
+    // Far along a long line, the preview starts shortly before the match.
+    let skipped = if start > 200 { start - 40 } else { 0 };
+    let preview = line.trim_end().chars().skip(skipped).take(240).collect();
+    Some(Match { path: path.to_string(), line: number, column: start + 1, preview, skipped })
+}
+
+/// Searches large files piece by piece, so they never have to fit in memory. A line longer than a
+/// piece is searched in parts.
+fn search_large(base: &Path, paths: &[String], matcher: &Regex) -> SearchResult {
+    const PIECE: u64 = 16 * 1024 * 1024;
+    let mut result = SearchResult::default();
+    for path in paths {
+        let Ok(file) = resolve(base, path).and_then(|full| fs::File::open(full).map_err(err)) else { continue };
+        result.scanned += 1;
+        let mut reader = BufReader::with_capacity(1 << 16, file);
+        let (mut number, mut matched, mut piece) = (1, 0, Vec::new());
+        loop {
+            piece.clear();
+            if !matches!(reader.by_ref().take(PIECE).read_until(b'\n', &mut piece), Ok(size) if size > 0) { break }
+            let ended = piece.ends_with(b"\n");
+            if let Some(found) = match_in(matcher, path, number, String::from_utf8_lossy(&piece).trim_end_matches(['\n', '\r'])) {
+                // One result a line, also for a line in parts.
+                if result.matches.last().is_none_or(|last| last.path != *path || last.line != number) {
+                    result.matches.push(found);
+                    matched += 1;
+                }
+            }
+            if result.matches.len() >= MAX_MATCHES {
+                return SearchResult { files: result.files + 1, truncated: true, ..result };
+            }
+            if ended { number += 1 }
+        }
+        if matched > 0 {
+            result.files += 1;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(name: &str, files: &[&str]) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+            let path = std::env::temp_dir().join(format!("still-walk-{name}-{}-{nanos:x}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            let folder = Folder(path.canonicalize().unwrap());
+            for file in files { folder.write(file, "word\n") }
+            folder
+        }
+        fn write(&self, path: &str, text: &str) {
+            fs::create_dir_all(self.0.join(path).parent().unwrap()).unwrap();
+            fs::write(self.0.join(path), text).unwrap();
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    const FILES: &[&str] = &["a/1.txt", "a/2.txt", "a/b/3.txt", "a/b/4.txt", "c/5.txt", "c/d/6.txt", "7.txt", "8.txt", "9.txt"];
+
+    fn sorted(mut paths: Vec<String>) -> Vec<String> { paths.sort(); paths }
+
+    #[test]
+    fn every_file_is_found_once_however_often_the_walk_stops() {
+        let folder = Folder::new("pages", FILES);
+        fs::create_dir_all(folder.0.join("empty/deeper")).unwrap();
+        for limit in 1..=FILES.len() + 1 {
+            let (mut found, mut rest) = (Vec::new(), None);
+            loop {
+                let page = find_in(&folder.0, rest, limit).unwrap();
+                assert!(page.files.len() <= limit && !page.files.is_empty());
+                found.extend(page.files);
+                rest = page.rest;
+                if rest.is_none() { break }
+                assert!(found.len() < FILES.len(), "says it's done when it is");
+            }
+            assert_eq!(sorted(found), sorted(FILES.iter().map(|path| path.to_string()).collect()), "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn a_walk_goes_on_after_files_and_folders_are_deleted() {
+        let folder = Folder::new("deleted", FILES);
+        let first = find_in(&folder.0, None, 1).unwrap();
+        assert_eq!(first.files, ["7.txt"]);
+        fs::remove_file(folder.0.join("8.txt")).unwrap();
+        fs::remove_dir_all(folder.0.join("a")).unwrap();
+        assert_eq!(sorted(find_in(&folder.0, first.rest, 100).unwrap().files), ["9.txt", "c/5.txt", "c/d/6.txt"]);
+    }
+
+    #[test]
+    fn a_walk_never_goes_on_outside_the_project() {
+        let folder = Folder::new("outside", &["project/a.txt", "secret/b.txt"]);
+        let base = folder.0.join("project");
+        let rest = |file: Option<&str>, folders: &[&str]| Some(Rest { file: file.map(str::to_string), folders: folders.iter().map(|path| path.to_string()).collect() });
+        assert!(find_in(&base, rest(Some("../secret/b.txt"), &[]), 10).is_err());
+        assert!(find_in(&base, rest(None, &["../secret", "/"]), 10).unwrap().files.is_empty());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(folder.0.join("secret"), base.join("link")).unwrap();
+            assert!(find_in(&base, rest(Some("link/b.txt"), &["link"]), 10).unwrap().files.is_empty());
+            let matcher = matcher("word", false, false, false).unwrap();
+            assert!(search_large(&base, &["link/b.txt".into(), "../secret/b.txt".into()], &matcher).matches.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_search_that_stops_says_so_and_goes_on() {
+        let folder = Folder::new("search", FILES);
+        let matcher = matcher("word", false, false, false).unwrap();
+        let first = search_project(&folder.0, Walk::new(&folder.0, &folder.0), &matcher, 4);
+        assert_eq!((first.matches.len(), first.files, first.scanned, first.truncated), (4, 4, 4, true));
+        let second = search_project(&folder.0, Walk::resume(&folder.0, first.rest.unwrap()).unwrap(), &matcher, 5);
+        assert_eq!((second.matches.len(), second.scanned, second.truncated), (5, 5, false));
+        assert!(second.rest.is_none());
+        let paths = first.matches.iter().chain(&second.matches).map(|item| item.path.clone()).collect();
+        assert_eq!(sorted(paths), sorted(FILES.iter().map(|path| path.to_string()).collect()));
+    }
+
+    #[test]
+    fn large_text_files_are_named_and_searched_when_asked() {
+        let folder = Folder::new("large", &["small.txt"]);
+        let filler = "filler line\n".repeat(100_000);
+        folder.write("log.txt", &format!("{filler}the word\r\n{filler}another word"));
+        folder.write("picture.bin", &format!("\0{filler}word"));
+        folder.write("one-line.js", &format!("{}word{}", "é".repeat(700_000), "x".repeat(1000)));
+        let matcher = matcher("word", false, false, false).unwrap();
+        let first = search_project(&folder.0, Walk::new(&folder.0, &folder.0), &matcher, 100);
+        assert_eq!(first.matches.len(), 1);
+        assert_eq!(first.large, ["log.txt", "one-line.js"], "only text files");
+        assert!(!first.truncated && first.scanned == 4);
+        let more = search_large(&folder.0, &first.large, &matcher);
+        assert_eq!(more.matches.iter().map(|item| (item.path.as_str(), item.line, item.column)).collect::<Vec<_>>(), [("log.txt", 100_001, 5), ("log.txt", 200_002, 9), ("one-line.js", 1, 700_001)]);
+        assert_eq!(more.matches[0].preview, "the word");
+        assert_eq!(more.files, 2);
+        let long = &more.matches[2];
+        assert_eq!(long.preview.chars().skip(long.column - 1 - long.skipped).take(4).collect::<String>(), "word", "the preview shows the match");
+    }
+
+    #[test]
+    fn too_many_results_are_cut_and_said() {
+        let folder = Folder::new("many", &[]);
+        folder.write("a.txt", &"word\n".repeat(MAX_MATCHES + 5));
+        let matcher = matcher("word", false, false, false).unwrap();
+        for result in [search_project(&folder.0, Walk::new(&folder.0, &folder.0), &matcher, 100), search_large(&folder.0, &["a.txt".into()], &matcher)] {
+            assert_eq!((result.matches.len(), result.files, result.truncated), (MAX_MATCHES, 1, true));
+        }
+    }
 }
 
 #[cfg(test)]
