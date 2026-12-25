@@ -31,6 +31,7 @@ mod terminal;
 mod uninstall;
 mod run_env;
 mod safe_fs;
+mod saved_secrets;
 mod sensitive;
 mod workspace;
 mod write_lock;
@@ -42,6 +43,9 @@ fn main() {
         return;
     }
     run_env::keep_default_store();
+    if uninstall::before_uninstall_mode() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

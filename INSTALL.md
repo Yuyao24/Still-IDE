@@ -15,9 +15,14 @@ need any developer tools on your computer:
    Linux: the `.deb` or `.AppImage`). It downloads as a single file.
 3. Run it. It installs for your user only, with no administrator rights needed.
 
+The release also keeps the files of the version before, for updates already
+under way; take the ones with the highest number.
+
 Each run under **Actions → Build Still** also keeps a copy under **Artifacts**;
 GitHub always zips those, and the zip holds just the installer. Tagged versions
-(like `v0.4.0`) are published as their own releases too.
+(like `v0.4.0`) are published as their own releases too. Installers built from
+any other branch than `main` are for trying things out: their version ends in
+`-test`, and the next build of `main` replaces them as a normal update.
 To update, Still checks for a newer build by itself and offers **Restart to
 update** (Settings → About has **Check for updates**). You can also download the
 newer installer and run it over the old one; your settings and projects are kept.
@@ -139,6 +144,8 @@ touches your code**.
 | The app itself (installed program, `.app` bundle, `.deb` package or `~/.local/bin/still-ide`) | Your projects folder and every project in it |
 | Start menu, desktop and application-menu entries, icons | Projects you created or opened elsewhere |
 | Uninstall registry entries (Windows) | Your SSH keys and everything in `~/.ssh` |
+| Saved API keys, database passwords and run variables (Windows Credential Manager, macOS Keychain, Linux keyring) | Your GitHub sign-in, which Git keeps |
+| The `still` command and, on Windows, the “Open with Still” entries | |
 | Settings, custom themes and saved servers (`config.json`) | Git, Python, Java, Node and other tools |
 | Web view storage, caches and logs | The Still source folder (unless you ask, see below) |
 | SSH connection-sharing sockets in the temp folder | |
@@ -173,9 +180,14 @@ powershell -ExecutionPolicy Bypass -File uninstall\uninstall.ps1
 ```
 
 The script shows the same list and asks for confirmation. On Linux, removing a
-`.deb` or `.rpm` package asks for your password. Windows also lists Still under
-**Settings → Apps**, but that entry only removes the program; the script also
-removes Still's settings and caches.
+`.deb` or `.rpm` package asks for your password, and saved run variables are only
+found if `secret-tool` is installed; uninstalling from inside Still always finds
+them.
+
+Windows also lists Still under **Settings → Apps**. That removes the program, the
+`still` command and the “Open with Still” entries. It keeps settings, saved
+passwords and API keys unless you tick **Delete settings, saved passwords and API
+keys too**.
 
 ### Cleaning up the build
 
