@@ -8,7 +8,7 @@ import {
   Check, ChevronLeft, ChevronRight, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
   FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, History, House, Moon, Package,  Pencil, Play, Plus,
   RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, ClipboardPaste, Eraser, MessageSquareText, TextSelect, Sun, TerminalSquare, Trash2, WrapText, X,
-  Camera, Eye, PenLine, LayoutGrid, Maximize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
+  Camera, Eye, PenLine, LayoutGrid, Maximize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText, Bell as BellIcon, ChevronDown,
 } from 'lucide-react'
 import {
   agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
@@ -72,6 +72,13 @@ import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, dra
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
+import { notices, watchSave, writeProblem, type Notify } from './notices'
+import { Bell } from './NoticeList'
+import { OpenTabs } from './OpenTabs'
+import { CloseTerminal, restart, type RestartWork } from './Restart'
+import { fittingTabs, useDrawerFit, useTabOverflow } from './fit'
+import { tabHints } from './tabHints'
+import { looksBusy } from './terminals'
 
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
@@ -87,7 +94,7 @@ type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
 const defaultDocView = (kind: DocKind): DocView => kind === 'tex' || kind === 'svg' ? 'split' : kind === 'notebook' ? 'preview' : 'edit'
-type Job = { id: string; kind: 'run' | 'git' | 'packages'; action: string; path?: string; detail?: string }
+type Job = { id: string; kind: 'run' | 'git' | 'packages'; action: string; path?: string; detail?: string; started: number }
 type Edit = { time: number; line: number }
 type Islands = { side: Side | null; graph: boolean; drawer: boolean }
 const layouts: { id: string; label: string; islands?: Islands }[] = [
@@ -131,6 +138,16 @@ function storedSize(key: string, fallback: number) {
   return Number.isFinite(value) && value > 0 ? value : fallback
 }
 
+/** One terminal in the bottom panel's row; without `onPick` only as wide as one. */
+function SessionTab({ session, label, active, onPick, onClose }: { session: TerminalSession; label: string; active?: boolean; onPick?: () => void; onClose?: () => void }) {
+  const words = <>{session.ssh && <Icon glyph={Server} size={11} />}<span>{label}</span></>
+  if (!onPick) return <span className="session"><span className="session-name">{words}</span><i /></span>
+  return <div className={'session' + (active ? ' is-active' : '') + (session.exited ? ' exited' : '')}>
+    <button type="button" role="tab" aria-selected={active} className="session-name" title={label === session.label ? undefined : session.label + ': ' + label} onClick={onPick}>{words}</button>
+    <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" onClick={() => onClose?.()} />
+  </div>
+}
+
 interface Props {
   workspace: Workspace
   initial?: OpenOptions
@@ -140,10 +157,10 @@ interface Props {
   trusted: boolean
   onSettings: (section?: SettingsSection) => void
   onToggleTheme: () => void
-  notify: (message: unknown) => void
+  notify: Notify
 }
 
-export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onSettings, onToggleTheme, notify: toast }: Props) {
+export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onSettings, onToggleTheme, notify }: Props) {
   const { settings, theme, update } = useSettings()
   const settingsRef = useRef(settings)
   settingsRef.current = settings
@@ -188,7 +205,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [drawer, setDrawer] = useState<Drawer>('output')
   const [drawerOpen, setDrawerOpen] = useState(bars ? bars.drawer : Boolean(workspace.sample) || remote)
   const [drawerHeight, setDrawerHeight] = useState(() => storedSize('still.drawer.height', 242))
+  // The height it was set at belongs to a window this high; in a lower one the panel takes the same share.
+  const [drawerAt, setDrawerAt] = useState(() => storedSize('still.drawer.at', 733))
   const [sessions, setSessions] = useState<TerminalSession[]>([])
+  /** The programs running in the terminals, by session. */
+  const [programs, setPrograms] = useState<Record<string, string>>({})
+  const [closing, setClosing] = useState<{ id: string; name: string } | null>(null)
   const [activeSession, setActiveSession] = useState('')
   const sessionsRef = useRef<TerminalSession[]>([])
   const [frame, setFrame] = useState({ width: window.innerWidth, height: window.innerHeight })
@@ -372,6 +394,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     setTabs(next)
     return next
   }, [])
+  /** For the events of a job: whether its output can be seen now. */
+  const jobSeen = useRef(false)
+  jobSeen.current = focusMode ? focusOutput : drawerOpen && (drawer === 'output' || drawer === 'debug' || drawer === 'tests') && !fullView && (!maximized || maximized === 'terminal')
+  const focusModeRef = useRef(focusMode)
+  focusModeRef.current = focusMode
+  const branchRef = useRef(status.branch)
+  branchRef.current = status.branch
   const latest = useRef({ selected, expanded })
   latest.current = { selected, expanded }
   /** Panes that hold text not yet handed to the tab store (a notebook between keystrokes and its
@@ -436,7 +465,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const sideMax = Math.max(160, Math.min(520, frame.width <= 690 ? Math.floor(frame.width * .3) : frame.width <= 790 ? Math.floor(frame.width * .34) : frame.width - 360))
   const workspaceWidth = Math.min(sideWidth, sideMax)
   const drawerMax = Math.max(128, frame.height - 220)
-  const actualDrawerHeight = Math.min(drawerHeight, drawerMax)
+  const actualDrawerHeight = Math.max(128, Math.min(Math.round(drawerHeight * Math.min(1, frame.height / drawerAt)), drawerMax))
   const tabSize = settings.tabSize === 'auto' ? (active ? defaultIndent(active.path) : 4) : settings.tabSize
   const doc = mainTab && !mainTab.diff ? docKind(mainTab.path) : null
   const docView: DocView = doc ? active?.view ?? defaultDocView(doc) : 'edit'
@@ -458,7 +487,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
   const host = remote ? [...(servers?.saved ?? []), ...(servers?.imported ?? [])].find(item => item.id === workspace.remote) : undefined
 
-  const notify = useCallback((error: unknown) => toast(errorText(error)), [toast])
+  // What the notifications of this project offered can't be done once it closes.
+  useEffect(() => () => notices.retire(), [])
   const [idle, wake] = useIdle(settings.idleMinutes, Boolean(dialog || palette !== null || shot))
   const record = settings.journal
   const journalEntries = useJournal()
@@ -473,7 +503,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return new Promise<boolean>(done => setTrustRequest(previous => { previous?.done(false); return { what, button, done } }))
   }
   async function trustFolder() {
-    try { await trust.answer(workspace, true); trustedRef.current = true; return true } catch (error) { notify(error); return false }
+    try { await trust.answer(workspace, true); trustedRef.current = true; return true } catch (error) { notify.fail(error); return false }
   }
   const latestRecord = useRef(record)
   latestRecord.current = record
@@ -531,7 +561,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     addEventListener('focus', back)
     return () => removeEventListener('focus', back)
   }, [])
-  useEffect(() => { localStorage.setItem('still.drawer.height', String(drawerHeight)) }, [drawerHeight])
+  useEffect(() => { localStorage.setItem('still.drawer.height', String(drawerHeight)); localStorage.setItem('still.drawer.at', String(drawerAt)) }, [drawerHeight, drawerAt])
   useEffect(() => {
     const resize = () => setFrame({ width: window.innerWidth, height: window.innerHeight })
     addEventListener('resize', resize)
@@ -579,7 +609,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.packages(workspace.root)
       if (generation.current === id) setPackageState(result)
-    } catch (error) { if (generation.current === id) notify(error) }
+    } catch (error) { if (generation.current === id) notify.fail(error) }
   }
 
   async function refreshRuntimes(id = generation.current) {
@@ -587,11 +617,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.runtimes(workspace.root)
       if (generation.current === id) setRuntimes(result)
-    } catch (error) { if (generation.current === id) notify(error) }
+    } catch (error) { if (generation.current === id) notify.fail(error) }
   }
 
   async function refreshServers() {
-    try { setServers(await ssh.hosts()) } catch (error) { notify(error) }
+    try { setServers(await ssh.hosts()) } catch (error) { notify.fail(error) }
   }
 
   async function directory(path: string, id = generation.current, quiet = false) {
@@ -604,14 +634,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         if (before && before.length === result.length && before.every((entry, index) => entry.path === result[index].path && entry.directory === result[index].directory)) return previous
         return { ...previous, [path]: result }
       })
-    } catch (error) { if (generation.current === id && !quiet) notify(error) }
+    } catch (error) { if (generation.current === id && !quiet) notify.fail(error) }
   }
 
   async function refreshFiles(folders: Iterable<string> = latest.current.expanded, id = generation.current) {
     try {
       await Promise.all(['', ...folders].map(path => directory(path, id)))
       if (!remote) { const result = await fs.files(); if (generation.current === id) setFiles(onlyLoose(result)) }
-    } catch (error) { if (generation.current === id) notify(error) }
+    } catch (error) { if (generation.current === id) notify.fail(error) }
   }
 
   /** What the disk looked like when each open tab was last compared with it. */
@@ -812,12 +842,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const unflushed = new Set(flush.failed.map(item => item.path))
     commitTabs(previous => [...previous.map(tab => { const item = restored.find(entry => entry.id === tab.id); return item ? restoreDraft(tab, item, unflushed.has(tab.path)) : tab }), ...restored.filter(item => !previous.some(tab => tab.id === item.id))])
     setSelected(previous => previous && !restored.some(item => item.id === previous) ? previous : restored[0].id)
-    notify('Brought back unsaved changes in ' + (restored.length === 1 ? fileName(restored[0].path) : restored.length + ' files') + '.'
+    notify.done('Brought back unsaved changes in ' + (restored.length === 1 ? fileName(restored[0].path) : restored.length + ' files') + '.'
       + (changed ? ' ' + (changed === 1 ? 'One file' : changed + ' files') + ' changed on disk since: choose which version to keep.' : ''))
   }
   useEffect(() => {
     if (!desktop || workspace.sample || !backupsReady.current) return
-    const timer = setTimeout(() => { void writeBackup(backupEntries()).catch(() => {}) }, 700)
+    const timer = setTimeout(() => { void watchSave('backup:' + backupKey, writeBackup(backupEntries()), 'Unsaved changes aren’t being kept', 'Save your files before you close Still.') }, 700)
     return () => clearTimeout(timer)
   }, [tabs])
   // If the window fails, the error screen keeps the edits made since the last backup. (Not before the kept
@@ -839,6 +869,43 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (crash.keepEdits === keep) crash.keepEdits = null
       if (crash.stopJob === stop) crash.stopJob = null
     }
+  }, [])
+
+  // ---- Restarting to update: what would be lost or stop, and getting ready for it ----
+  const beforeRestart = useRef<typeof restart>(restart)
+  beforeRestart.current = {
+    look: async (): Promise<RestartWork> => {
+      flushPendingFor(null)
+      const keeps = settingsRef.current.hotExit && !workspace.sample
+      const files = tabsRef.current.filter(tab => !tab.diff && !tab.binary && dirty(tab)).map(tab => ({ path: tab.path, kept: keeps && tab.everSensitive === false }))
+      const started = (time: number) => { const minutes = Math.floor((Date.now() - time) / 60000); return minutes < 1 ? 'just now' : minutes < 60 ? minutes + (minutes === 1 ? ' minute ago' : ' minutes ago') : 'over an hour ago' }
+      const now = activeJob.current
+      const running = now ? [{ name: now.kind === 'git' ? 'Git ' + now.action : now.kind === 'packages' ? 'A package change' : now.path ? fileName(now.path) : 'A process', where: 'Started ' + (now.action === 'run' ? 'from Run, ' : '') + started(now.started) }] : []
+      return { files, keeps: settingsRef.current.hotExit, running: [...running, ...(await busyTerminals()).map(item => ({ name: item.name || 'A program, by the look of it', where: 'In ' + item.label }))] }
+    },
+    prepare: async save => {
+      const flush = flushPendingFor(null)
+      if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return false }
+      await Promise.all([...saving.current.values()].map(task => task.catch(() => {})))
+      if (save && !await saveAllOrStop('so Still didn’t restart')) return false
+      if (workspace.sample) return true
+      if (!settingsRef.current.hotExit) { await backups.write(backupKey, []).catch(() => {}); return true }
+      try {
+        const report = await writeBackup(backupEntries())
+        const lost = report.dropped.filter(item => tabsRef.current.some(tab => tab.path === item.path && tab.everSensitive === false))
+        if (lost.length) notify.fail('Still didn’t restart', { detail: lost.map(item => fileName(item.path)).join(', ') + ' may hold secrets, so its unsaved edits aren’t kept. Save it first.' })
+        return !lost.length
+      } catch (error) {
+        notify.fail('Still didn’t restart', { detail: 'Your unsaved changes couldn’t be kept. ' + writeProblem(error) })
+        return false
+      }
+    },
+  }
+  useEffect(() => {
+    const look = () => beforeRestart.current.look!()
+    const prepare = (save: boolean) => beforeRestart.current.prepare!(save)
+    Object.assign(restart, { look, prepare })
+    return () => { if (restart.look === look) Object.assign(restart, { look: null, prepare: null }) }
   }, [])
 
   // Trusted, or no longer: what was read with (or without) the project's own tools is read again.
@@ -899,7 +966,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     leave(() => {
       void pickFolder('Open a project folder').then(async path => {
         if (path) onSwitch(await home.open(path))
-      }).catch(notify)
+      }).catch(notify.fail)
     }, 'Switch project?')
   }
 
@@ -908,11 +975,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     leave(() => {
       void pickFile('Open a file').then(async path => {
         if (path) onSwitch(await home.openFile(path))
-      }).catch(notify)
+      }).catch(notify.fail)
     }, 'Switch project?')
   }
   function openFolderAsProject() {
-    leave(() => { void home.open(workspace.root).then(onSwitch).catch(notify) }, 'Open the whole folder?')
+    leave(() => { void home.open(workspace.root).then(onSwitch).catch(notify.fail) }, 'Open the whole folder?')
   }
   // A single file opens in the editor straight away.
   useEffect(() => { if (workspace.file) void openFile(workspace.file) }, [workspace.root, workspace.file])
@@ -927,7 +994,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       list: [...paths.map(path => path + ' \u2014 may hold secrets, not kept'), ...unchecked.map(path => path + ' \u2014 kept, checked before it comes back')], label: 'Save and close',
       action: () => {
         void (async () => {
-          for (const tab of tabsRef.current.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab, true).catch(notify)
+          for (const tab of tabsRef.current.filter(item => paths.includes(item.path) && dirty(item))) await storeRef.current(tab, true).catch(notify.fail)
           if (tabsRef.current.some(item => paths.includes(item.path) && dirty(item))) { notify('Some files weren’t saved, so Still stayed open.'); return }
           approvalAndClose()
         })()
@@ -938,7 +1005,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   function approvalAndClose() {
     windowCloseApproved.current = true
-    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; notify(error) })
+    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; notify.fail(error) })
   }
 
   useEffect(() => {
@@ -965,7 +1032,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           else approvalAndClose()
         } else askDiscard('Close Still?', unsavedWarning() ?? 'Open files have unsaved changes.', () => { void backups.write(backupKey, []).catch(() => {}); approvalAndClose() })
       }
-    }).then(stop => { if (closed) stop(); else unlisten = stop }).catch(notify)
+    }).then(stop => { if (closed) stop(); else unlisten = stop }).catch(notify.fail)
     return () => { closed = true; unlisten?.() }
   }, [])
 
@@ -986,6 +1053,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (payload.kind !== 'exit') return
       activeJob.current = null
       setJob(null)
+      if (!jobSeen.current) {
+        const failed = payload.code !== 0 && payload.code !== null && payload.code !== undefined
+        const show = { label: 'Show output', run: () => { if (focusModeRef.current) setFocusOutput(true); else { uncover(); showDrawer('output') } } }
+        if (failed && current.action !== 'debug') {
+          const name = current.kind === 'git' ? 'Git ' + current.action : current.kind === 'packages' ? 'The package change' : current.path ? fileName(current.path) : 'The process'
+          notify(current.kind === 'run' ? name + ' stopped with code ' + payload.code : name + ' didn’t work', { kind: 'warn', detail: '', actions: [show] })
+        } else if (current.kind === 'git' && current.action === 'push' && payload.code === 0) notify.done('Pushed ' + (branchRef.current ?? 'your commits') + '.', { detail: '', icon: GitBranch })
+      }
       if (current.kind === 'run') {
         setDiagnostics(payload.diagnostics)
         if (current.action === 'run' && current.path) {
@@ -1013,7 +1088,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     }).then(stop => {
       if (cancelled) stop()
       else { unsubscribe = stop; setJobReady(true) }
-    }).catch(notify)
+    }).catch(notify.fail)
     return () => { cancelled = true; unsubscribe?.() }
   }, [])
 
@@ -1051,7 +1126,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!tabsRef.current.some(tab => tab.id === path) || !(latest.current.selected || panes.length > 1)) {
       if (!latest.current.selected && panes.length <= 1) { await openFile(path); return }
       const binary = binaryKind(path)
-      const file = binary ? { contents: '', sensitive: false } : await fs.readChecked(path).catch(error => { notify(error); return null })
+      const file = binary ? { contents: '', sensitive: false } : await fs.readChecked(path).catch(error => { notify.fail(error); return null })
       if (file === null) return
       commitTabs(previous => previous.some(tab => tab.id === path) ? previous : [...previous, binary ? { ...fileTab(path, '', undefined, false), binary } : fileTab(path, file.contents, undefined, file.sensitive)])
       expandParents(path)
@@ -1071,7 +1146,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!next) return
     // The pane's notebook hands over its pending text before it goes; if it can't, the pane stays.
     const shown = tabsRef.current.find(tab => tab.id === (pane === focusedRef.current ? latest.current.selected : paneTabsRef.current[pane]))
-    if (shown) { const flush = flushPendingFor([shown.path]); if (!flush.ok) { notify(new FlushError(flush.failed).message); return } }
+    if (shown) { const flush = flushPendingFor([shown.path]); if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return } }
     const order = paneIds(layoutRef.current)
     setLayout(next)
     delete handles.current[pane]
@@ -1160,7 +1235,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     for (const tab of tabs) {
       if (!tab.binary || binaries[tab.path]) continue
       const path = tab.path
-      void fs.readBinary(path).then(data => setBinaries(previous => ({ ...previous, [path]: fromBase64(data) }))).catch(notify)
+      void fs.readBinary(path).then(data => setBinaries(previous => ({ ...previous, [path]: fromBase64(data) }))).catch(notify.fail)
     }
   }, [tabs])
   const texWorks = desktop && !remote
@@ -1170,7 +1245,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!trustedRef.current) { setTexResults(previous => ({ ...previous, [path]: { pdf: null, engine: null, seconds: 0, errors: [], log: '', restricted: true } })); return }
     setTexBusy(previous => previous.includes(path) ? previous : [...previous, path])
     // A failed compile keeps showing the last PDF that worked.
-    void tex.compile(workspace.root, path).then(result => setTexResults(previous => ({ ...previous, [path]: { ...result, pdf: result.pdf ?? previous[path]?.pdf ?? null } }))).catch(notify)
+    void tex.compile(workspace.root, path).then(result => setTexResults(previous => ({ ...previous, [path]: { ...result, pdf: result.pdf ?? previous[path]?.pdf ?? null } }))).catch(notify.fail)
       .finally(() => setTexBusy(previous => previous.filter(item => item !== path)))
   }
   // A LaTeX file shown with its preview is compiled when it first appears (and again on each save).
@@ -1210,7 +1285,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       activate(path)
       expandParents(path)
     }).catch(error => {
-      if (generation.current === id) { pendingJump.current = null; notify(error) }
+      if (generation.current === id) { pendingJump.current = null; notify.fail(error) }
     }).finally(() => { if (generation.current === id) opening.current.delete(path) })
     opening.current.set(path, task)
     return task
@@ -1252,7 +1327,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
       uncover()
       activate(key)
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
 
   function closeTabs(close: Tab[]) {
@@ -1270,7 +1345,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
    *  if a pane can't hand over its text, nothing closes. */
   function closeTabsSafely(select: () => Tab[], title: string) {
     const flush = flushPendingFor([...new Set(select().map(tab => tab.path))])
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     const chosen = select()
     const unsaved = chosen.filter(dirty)
     if (!unsaved.length) { closeTabs(chosen); return }
@@ -1346,7 +1421,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         bump({ added })
         if (record && !workspace.sample) journal.add({ kind: 'edit', project: workspace.name, root: workspace.root, path: target.path, text: 'Edited ' + fileName(target.path), detail: '+' + added + ' −' + removed, added, removed })
       }
-      if (!remote && !workspace.sample) void history.save(workspace.root, target.path, target.contents, target.everSensitive !== false, base).catch(() => {})
+      if (!remote && !workspace.sample) keepHistory(target.path, target.contents, target.everSensitive !== false, base)
+      notices.settle('save:' + key)
       tellServers([{ path: target.path, type: 'changed' }])
       if (docKind(target.path) === 'tex') compileTex(target.path)
       testsAfterSave(target.path)
@@ -1369,6 +1445,32 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try { await task } finally { if (saving.current.get(key) === task) saving.current.delete(key) }
   }
 
+  /** A copy for local history. Larger ones it doesn't take, which is no failure. */
+  function keepHistory(path: string, text: string, sensitive: boolean, before?: string) {
+    if (new TextEncoder().encode(text).length > historyLimit) return
+    void watchSave('history:' + workspace.root, history.save(workspace.root, path, text, sensitive, before), 'Local history isn’t being kept', 'Your files are saved, but earlier versions aren’t.')
+  }
+
+  /** Says that a file wasn't saved, and offers what helps. */
+  function saveFailed(tab: Tab | undefined, error: unknown) {
+    const about = tab && 'save:' + tab.id
+    if (!tab || waiting(error) || changedOutside(error)) { notify.fail(error, { about }); return }
+    notify.fail(fileName(tab.path) + ' couldn’t be saved', {
+      about, detail: writeProblem(error) + ' Your edits are safe in this tab.',
+      actions: [
+        { label: 'Try again', run: () => { const now = tabsRef.current.find(item => item.id === tab.id); if (now) void saveRef.current(now) } },
+        { label: 'Save as…', run: () => { uncover(); setSaveAsFor(tab.id) } },
+      ],
+    })
+  }
+  // A closed tab has nothing left to save.
+  const openIds = useRef<string[]>([])
+  useEffect(() => {
+    const ids = tabs.map(tab => tab.id)
+    for (const id of openIds.current) if (!ids.includes(id)) notices.settle('save:' + id)
+    openIds.current = ids
+  }, [tabs])
+
   const storeRef = useRef(store)
   storeRef.current = store
 
@@ -1378,15 +1480,17 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const tab = from?.compare ? tabsRef.current.find(item => item.id === from.path) : from
     try { await store(tab, true) } catch (error) {
       if (tab && error instanceof ConflictError && !isNotebookPath(error.path)) { setSaveAsk(tab.id); return }
-      notify(error)
+      saveFailed(tab, error)
       // The disk's version can't be shown (it isn't text), so there's nothing to compare: another name is left.
       const now = tabsRef.current.find(item => item.id === tab?.id)
       if (now && changedOutside(error) && !hasConflict(now) && !now.gone) setSaveAsFor(now.id)
     }
   }
+  const saveRef = useRef(saveNow)
+  saveRef.current = saveNow
   /** Saves before running, debugging or profiling a file. False if it couldn't, after saying why. */
   async function savedFirst(tab: Tab) {
-    try { await store(tab); return true } catch (error) { notify(error); return false }
+    try { await store(tab); return true } catch (error) { saveFailed(tab, error); return false }
   }
 
   /** Saves every file with unsaved changes; returns those that weren't saved and why. */
@@ -1403,19 +1507,21 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   /** Save all (menu, palette, shortcut): says which files weren't saved. */
   async function saveAllCommand() {
     const failed = await saveEach(false, true)
-    if (failed.length === 1) notify(failed[0].error)
-    else if (failed.length) notify(failed.length + ' files weren\u2019t saved: ' + failed.map(item => fileName(item.tab.path) + (item.error instanceof ConflictError ? isNotebookPath(item.tab.path) ? ' (versions waiting)' : ' (changed outside Still)' : '')).join(', ') + '.')
+    if (failed.length === 1) saveFailed(failed[0].tab, failed[0].error)
+    else if (failed.length) notify.fail(failed.length + ' files weren\u2019t saved: ' + failed.map(item => fileName(item.tab.path) + (item.error instanceof ConflictError ? isNotebookPath(item.tab.path) ? ' (versions waiting)' : ' (changed outside Still)' : '')).join(', ') + '.')
   }
   /** Auto save: files with versions waiting, deleted ones, and those whose pane couldn't hand over its
    *  text, wait quietly for the person; other failures are shown. */
   async function autoSaveAll() {
-    for (const item of await saveEach(true)) if (!waiting(item.error)) notify(item.error)
+    // Said once: it tries again after every pause in typing.
+    for (const item of await saveEach(true)) if (!waiting(item.error) && !notices.reported('save:' + item.tab.id)) saveFailed(item.tab, item.error)
   }
   /** Before something that needs every file on disk (stash, tests): true only if everything is saved. */
-  async function saveAllOrStop() {
-    const failed = await saveEach(false)
+  async function saveAllOrStop(what = 'so Still stopped') {
+    const failed = await saveEach(false, what !== 'so Still stopped')
     if (!failed.length) return true
-    notify(failed.length === 1 ? failed[0].error : failed.length + ' files couldn\u2019t be saved (' + failed.map(item => fileName(item.tab.path)).join(', ') + '), so Still stopped.')
+    if (failed.length === 1) saveFailed(failed[0].tab, failed[0].error)
+    else notify.fail(failed.length + ' files couldn\u2019t be saved (' + failed.map(item => fileName(item.tab.path)).join(', ') + '), ' + what + '.')
     return false
   }
 
@@ -1443,7 +1549,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const id = generation.current
     await createFile(path)
     if (generation.current !== id) return
-    if (text) await fs.save(path, text, '').catch(notify)
+    if (text) await fs.save(path, text, '').catch(notify.fail)
     // The window has done its part and closes; the file opens behind it.
     uncover()
     void openFile(path).then(() => {
@@ -1463,7 +1569,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         if (generation.current !== id) return
         setExpanded(previous => new Set([...previous, path, parentPath(path)].filter(Boolean)))
         void refreshFiles(new Set([...latest.current.expanded, path, parentPath(path)].filter(Boolean)), id)
-      }).catch(notify) },
+      }).catch(notify.fail) },
     })
   }
 
@@ -1506,7 +1612,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         if (moving.current.has(entry.path)) return
         // Pending pane text lands in its tab before the tab follows the file to its new path.
         const flush = flushPendingFor(tabsRef.current.filter(tab => tab.path === entry.path || tab.path.startsWith(entry.path + '/') || updates.some(update => update.path === tab.path)).map(tab => tab.path))
-        if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+        if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
         moving.current.add(entry.path)
         void ownChange(() => fs.rename(entry.path, to).finally(() => moving.current.delete(entry.path)).then(async () => {
           const moved = (path: string) => path === entry.path ? to : path.startsWith(entry.path + '/') ? to + path.slice(entry.path.length) : null
@@ -1536,13 +1642,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           }
           if (updates.length) { tellServers(updates.map(update => ({ path: update.path, type: 'changed' as const }))); notify(`Updated imports in ${updates.length - failed} file${updates.length - failed === 1 ? '' : 's'}${failed ? `; ${failed} couldn’t be changed` : ''}.`) }
           void refreshGit()
-        }).catch(notify))
+        }).catch(notify.fail))
   }
 
   function deleteEntry(entry: Entry) {
     const affected = () => tabsRef.current.filter(tab => !tab.diff && (tab.path === entry.path || tab.path.startsWith(entry.path + '/')))
     const flush = flushPendingFor(affected().map(tab => tab.path))
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     // Unsaved work in open files is lost with the file, so that always asks first.
     const unsaved = affected().filter(dirty)
     const run = () => {
@@ -1551,8 +1657,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         closeTabs(tabsRef.current.filter(tab => !tab.diff && (tab.path === entry.path || tab.path.startsWith(entry.path + '/'))))
         void refreshFiles()
         void refreshGit()
-        if (!remote && desktop) notify(entry.name + ' was moved to the trash.')
-      }).catch(notify))
+        if (!remote && desktop) notify.done(entry.name + ' was moved to the trash.')
+      }).catch(notify.fail))
     }
     if (settings.confirmDelete || remote || unsaved.length) setDialog({
       title: 'Delete ' + entry.name + '?', label: remote ? 'Delete permanently' : 'Move to trash', danger: true, action: run,
@@ -1570,7 +1676,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   const closeMenu = useCallback(() => setMenu(null), [])
-  function copyText(text: string) { void clipboard.write(text).then(() => notify('Copied ' + text)).catch(notify) }
+  function copyText(text: string) { void clipboard.write(text).then(() => notify.done('Copied ' + text)).catch(notify.fail) }
   const absolute = (path: string) => {
     const separator = workspace.root.includes('\\') ? '\\' : '/'
     return path ? workspace.root.replace(/[\\/]$/, '') + separator + path.split('/').join(separator) : workspace.root
@@ -1585,18 +1691,18 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   async function copyOne(entry: Entry, folder: string, id: number) {
     if (generation.current !== id) return
     const flush = flushPendingFor(tabsRef.current.map(tab => tab.path).filter(path => path === entry.path || path.startsWith(entry.path + '/')))
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     try {
       if (entry.directory && (folder === entry.path || folder.startsWith(entry.path + '/'))) throw new Error('A folder can’t be copied into itself.')
       const name = copyName(entry.name, entry.directory, (await fs.list(folder)).map(item => item.name))
       const unsaved = tabsRef.current.some(tab => !tab.diff && dirty(tab) && (tab.path === entry.path || tab.path.startsWith(entry.path + '/')))
       await fs.copy(entry.path, (folder ? folder + '/' : '') + name)
       if (generation.current !== id) return
-      if (unsaved) notify('Copied as last saved. Your unsaved changes aren’t in the copy.')
+      if (unsaved) notify.done('Copied as last saved. Your unsaved changes aren’t in the copy.')
       if (folder) setExpanded(previous => new Set([...previous, folder]))
       void refreshFiles(new Set([...latest.current.expanded, folder].filter(Boolean)), id)
       void refreshGit(id)
-    } catch (error) { if (generation.current === id) notify(error) }
+    } catch (error) { if (generation.current === id) notify.fail(error) }
   }
   function paste(folder: string) {
     if (!clip) return
@@ -1610,7 +1716,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   async function openSinceCommit(change: Change) {
     const id = generation.current
     const flush = flushPendingFor([change.path])
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     try {
       const open = tabsRef.current.find(tab => tab.path === change.path && !tab.diff)
       const [before, after] = await Promise.all([
@@ -1623,7 +1729,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff: { before: normalize(before ?? ''), after }, staged: false }
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
       activate(key)
-    } catch (error) { if (generation.current === id) notify(error) }
+    } catch (error) { if (generation.current === id) notify.fail(error) }
   }
 
   /** What the menus of the sidebar, the tabs and source control all offer for a file or folder. What
@@ -1636,7 +1742,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       changes: change && change.worktree !== '?' && change.index !== 'A' && !binaryKind(path) && (() => { void openSinceCommit(change) }),
       copyPath: () => copyText(remote ? (workspace.root + '/' + path).replace(/\/$/, '') : absolute(path)),
       copyRelative: path !== '' && (() => copyText(path)),
-      reveal: desktop && !remote && (() => { void home.reveal(absolute(directory ? path : parentPath(path))).catch(notify) }),
+      reveal: desktop && !remote && (() => { void home.reveal(absolute(directory ? path : parentPath(path))).catch(notify.fail) }),
     }
   }
 
@@ -1701,7 +1807,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     setTimeout(reveal)
   }
 
-  const previewChange = (change: Change, staged: boolean) => { void api.diff(workspace.root, change, staged).then(diff => setGitPreview({ path: change.path, diff, staged })).catch(notify) }
+  const previewChange = (change: Change, staged: boolean) => { void api.diff(workspace.root, change, staged).then(diff => setGitPreview({ path: change.path, diff, staged })).catch(notify.fail) }
   function gitRowMenu(event: ReactMouseEvent, change: Change, staged: boolean, openChanges: () => void) {
     const untracked = change.worktree === '?'
     const gone = (staged && change.worktree.trim() ? change.worktree : staged ? change.index : change.worktree) === 'D'
@@ -1727,22 +1833,22 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       })
       if (!exists) void refreshFiles()
       await refreshGit()
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
 
   function terminalMenu(event: ReactMouseEvent, session: TerminalSession, term: Xterm) {
     const text = term.getSelection()
     const keys = (key: string) => mod === '⌘' ? mod + '+' + key : mod + '+Shift+' + key
     const items = grouped([
-      text !== '' && { label: 'Copy', icon: Copy, shortcut: keys('C'), action: () => { void clipboard.write(text).catch(notify); term.focus() } },
-      !session.exited && { label: 'Paste', icon: ClipboardPaste, shortcut: keys('V'), action: () => { void clipboard.read().then(pasted => { if (pasted) term.paste(pasted); term.focus() }).catch(notify) } },
+      text !== '' && { label: 'Copy', icon: Copy, shortcut: keys('C'), action: () => { void clipboard.write(text).catch(notify.fail); term.focus() } },
+      !session.exited && { label: 'Paste', icon: ClipboardPaste, shortcut: keys('V'), action: () => { void clipboard.read().then(pasted => { if (pasted) term.paste(pasted); term.focus() }).catch(notify.fail) } },
       { label: 'Select all', icon: TextSelect, action: () => { term.selectAll(); term.focus() } },
     ], [
       text.trim() !== '' && { label: 'Ask the assistant about this', icon: MessageSquareText, action: () => { setChatQuote(text); setRightOpen(true); if (focusMode) setFocusMode(false); if (maximized) setMaximized(null) } },
     ], [
       { label: 'Clear', icon: Eraser, action: () => { term.clear(); term.focus() } },
       { label: 'New terminal', icon: Plus, shortcut: mod + '+Shift+`', action: () => { if (remote) remoteSession(); else newSession() } },
-      { label: 'Close this terminal', icon: X, action: () => closeSession(session.id) },
+      { label: 'Close this terminal', icon: X, action: () => { void endSession(session.id) } },
     ])
     setMenu({ x: event.clientX, y: event.clientY, items, width: 270, onLeave: () => term.focus() })
   }
@@ -1830,7 +1936,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (result.text === null) { if (!quiet) notify(result.hint ?? (result.tool ? result.tool + " couldn't format this file. Check it for syntax errors." : 'No formatter for this file.')); return false }
       handle.replaceAll(result.text)
       return true
-    } catch (error) { if (!quiet) notify(error); return false }
+    } catch (error) { if (!quiet) notify.fail(error); return false }
   }
 
   // Blame for the active file (who last changed each line), refreshed after edits settle and after Git changes.
@@ -1859,14 +1965,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       // waiting edit, so nothing typed a moment ago is overwritten.
       if (isNotebookPath(path) && !open.diff) {
         const flush = flushPendingFor([path])
-        if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+        if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
         const current = tabsRef.current.find(tab => tab.id === open.id)
         if (current) edited(current, text, current.contents)
       } else editor.current?.replaceAll(text)
     }
     if (active?.path === path) requestAnimationFrame(apply)
     else void openFile(path).then(() => setTimeout(apply, 350))
-    notify(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
+    notify.done(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
   }
 
   /** A deleted file is back: shown in the tree and opened. */
@@ -1879,7 +1985,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     void refreshGit()
     reloadFromDisk()
     await openFile(path)
-    notify(path === from ? fileName(path) + ' is back in ' + (parentPath(path) || workspace.name) + '.' : fileName(from) + ' was restored as ' + path + '.')
+    notify.done(path === from ? fileName(path) + ' is back in ' + (parentPath(path) || workspace.name) + '.' : fileName(from) + ' was restored as ' + path + '.')
   }
 
   function searchFor(query: string, folder = '') {
@@ -1902,7 +2008,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const best = matches.find(match => match.path === active.path) ?? matches.find(match => /\b(def|class|function|fn|func|struct|interface|record)\b/.test(match.preview)) ?? matches[0]
       if (best) jumpTo({ path: best.path, line: best.line, column: best.column })
       else notify('No definition found for ' + name + '.')
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
 
   const mainMenuItems = useRef<MenuEntry[] | null>(null)
@@ -1923,7 +2029,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         item('Open file…', () => openPalette(''), mod + '+P'),
         item('Open folder…', chooseFolder, mod + '+O'),
         item('Open file…', chooseFile, mod + '+Shift+O'),
-        { label: 'Open recent', disabled: !recent.length, items: recent.length ? recent.map(project => item(project.name, () => leave(() => { void home.open(project.path).then(onSwitch).catch(notify) }, 'Switch project?'))) : [item('Nothing yet', () => {}, undefined, { disabled: true })] },
+        { label: 'Open recent', disabled: !recent.length, items: recent.length ? recent.map(project => item(project.name, () => leave(() => { void home.open(project.path).then(onSwitch).catch(notify.fail) }, 'Switch project?'))) : [item('Nothing yet', () => {}, undefined, { disabled: true })] },
         'separator',
         item('Save', () => { void saveNow(active) }, mod + '+S', { disabled: !active || !(dirty(active) || active.compare) }),
         item('Save all', () => { void saveAllCommand() }, mod + '+Shift+S', { disabled: !tabs.some(dirty) }),
@@ -1940,7 +2046,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         'separator',
         item('Cut', () => { handle?.command('cut') }, mod + '+X', { disabled: !editing }),
         item('Copy', () => { handle?.command('copy') }, mod + '+C', { disabled: !active }),
-        item('Paste', () => { void clipboard.read().then(text => { editor.current?.insert(text); editor.current?.focus() }).catch(notify) }, mod + '+V', { disabled: !editing }),
+        item('Paste', () => { void clipboard.read().then(text => { editor.current?.insert(text); editor.current?.focus() }).catch(notify.fail) }, mod + '+V', { disabled: !editing }),
         item('Select all', () => { handle?.command('selectAll') }, mod + '+A', { disabled: !active }),
         'separator',
         item('Find', () => handle?.find(), mod + '+F', { disabled: !active }),
@@ -1994,7 +2100,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         item('Debug', () => { void startDebug() }, 'F5', { disabled: Boolean(debugWhy) || !active || Boolean(job) }),
         item('Toggle breakpoint', () => { if (active) { const list = breakpoints[active.path] ?? []; changeBreakpoints(active.path, list.includes(cursor.line) ? list.filter(line => line !== cursor.line) : [...list, cursor.line]) } }, 'F9', { disabled: !active || Boolean(active.diff) }),
         ...(!remote ? [item(mode === 'Java' ? 'Compile' : 'Check', () => { void run(true) }, mod + '+Shift+Enter', { disabled: !runnable || Boolean(job) })] : []),
-        item('Stop', () => { if (job) void invoke('stop_job', { id: job.id }).catch(notify) }, undefined, { disabled: !job }),
+        item('Stop', () => { if (job) void invoke('stop_job', { id: job.id }).catch(notify.fail) }, undefined, { disabled: !job }),
         'separator',
         item('Show output', () => showDrawer('output')),
         item('New terminal', () => { setDrawer('terminal'); setDrawerOpen(true); if (desktop) { remote ? remoteSession() : newSession() } }, mod + '+Shift+`'),
@@ -2027,7 +2133,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       'separator',
       item('Settings…', () => onSettings(), mod + '+,'),
       item('Home', goHome, mod + '+Shift+H'),
-      ...(desktop ? ['separator' as const, item('Quit', () => { void getCurrentWindow().close().catch(notify) })] : []),
+      ...(desktop ? ['separator' as const, item('Quit', () => { void getCurrentWindow().close().catch(notify.fail) })] : []),
     ]
     mainMenuItems.current = items
     setMenu({ x: box.left, y: box.bottom + 6, items })
@@ -2038,11 +2144,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       await ownChange(async () => {
         await api.stash(workspace.root, action, index, message)
-        notify(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
+        notify.done(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
         await refreshGit()
         await refreshOpenTabs(false, undefined, true)
       })
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   // Files changed on disk under the open tabs (another program, a script, Git).
   const looking = useRef(false)
@@ -2088,7 +2194,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         { label: 'Apply and keep', action: () => { void runStash('apply', entry.index) } },
         { label: 'Drop', danger: true, action: () => { void runStash('drop', entry.index) } },
       ] })) })
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   function changeMarkerMenu(tab: Tab, pane: string, line: number, event: MouseEvent) {
     const base = heads[tab.path]
@@ -2115,8 +2221,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         if (handle) handle.replaceAll(reverted); else edited(tab, reverted, b.toString())
       } },
       ...(!remote && desktop ? [{ label: 'Stage just this ' + what, action: () => { void (async () => {
-        try { await store(tab); await api.applyPatch(workspace.root, patch, true); notify('Staged.'); await refreshGit() }
-        catch (error) { notify("Couldn't stage that change by itself: " + String(error)) }
+        try { await store(tab); await api.applyPatch(workspace.root, patch, true); notify.done('Staged.'); await refreshGit() }
+        catch (error) { notify.fail("Couldn't stage that change by itself: " + String(error)) }
       })() } }] : []),
       ...(old.text.length ? [{ label: 'Copy the previous version', action: () => copyText(old.text.join('\n')) }] : []),
     ] })
@@ -2161,10 +2267,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!handle) return
     const point = at ?? handle.caretPoint() ?? { x: 400, y: 300 }
     let fixes: Awaited<ReturnType<EditorHandle['quickFixes']>> = null
-    try { fixes = await handle.quickFixes() } catch (error) { notify(error); return }
+    try { fixes = await handle.quickFixes() } catch (error) { notify.fail(error); return }
     if (fixes === null) { notify(active && lspLanguage(active.path) ? 'Quick fixes come from a language server. Install one (Settings → Editor) to get them.' : 'No quick fixes for this kind of file.'); return }
     if (!fixes.length) { notify('No quick fixes here.'); return }
-    setMenu({ x: point.x, y: point.y, items: fixes.slice(0, 14).map(fix => ({ label: fix.title, action: () => { void fix.run().catch(notify) } })) })
+    setMenu({ x: point.x, y: point.y, items: fixes.slice(0, 14).map(fix => ({ label: fix.title, action: () => { void fix.run().catch(notify.fail) } })) })
   }
   /** Ctrl+Shift+R: extract variable or function, and the language server's refactorings. */
   async function showRefactors(at?: { x: number; y: number }) {
@@ -2172,9 +2278,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!handle || !active || active.diff) return
     const point = at ?? handle.caretPoint() ?? { x: 400, y: 300 }
     let items: Awaited<ReturnType<EditorHandle['refactors']>> = []
-    try { items = await handle.refactors() } catch (error) { notify(error); return }
+    try { items = await handle.refactors() } catch (error) { notify.fail(error); return }
     if (!items.length) { notify(handle.selection() ? 'No refactorings for this selection. Select a whole expression to extract a variable' + (mode === 'Python' ? ', or whole lines to extract a function.' : '.') : 'Select an expression or some lines first, then refactor.'); return }
-    setMenu({ x: point.x, y: point.y, items: items.slice(0, 16).map(item => ({ label: item.title, action: () => { void Promise.resolve(item.run()).catch(notify) } })) })
+    setMenu({ x: point.x, y: point.y, items: items.slice(0, 16).map(item => ({ label: item.title, action: () => { void Promise.resolve(item.run()).catch(notify.fail) } })) })
   }
   useEffect(() => { refactorHook.notify = message => notify(message) })
   const coveragePercents = useMemo(() => {
@@ -2187,7 +2293,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   useEffect(() => {
     const open = (event: Event) => {
       const { x, y } = (event as CustomEvent<{ x: number; y: number }>).detail
-      setMenu({ x, y, items: [{ label: 'Hide the sticky header', action: () => { update({ stickyScroll: false }); toast('Sticky header is off. Turn it back on in Settings → Editor, or with “Toggle sticky header”.') } }] })
+      setMenu({ x, y, items: [{ label: 'Hide the sticky header', action: () => { update({ stickyScroll: false }); notify('Sticky header is off. Turn it back on in Settings → Editor, or with “Toggle sticky header”.') } }] })
     }
     window.addEventListener('still-sticky-menu', open)
     return () => window.removeEventListener('still-sticky-menu', open)
@@ -2208,7 +2314,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const items: MenuEntry[] = [
       { label: 'Cut', shortcut: mod + '+X', disabled: !selectedText || readOnly, action: () => { handle?.command('cut') } },
       { label: 'Copy', shortcut: mod + '+C', disabled: !selectedText, action: () => { handle?.command('copy') } },
-      { label: 'Paste', shortcut: mod + '+V', disabled: readOnly, action: () => { void clipboard.read().then(text => { editor.current?.insert(text); editor.current?.focus() }).catch(notify) } },
+      { label: 'Paste', shortcut: mod + '+V', disabled: readOnly, action: () => { void clipboard.read().then(text => { editor.current?.insert(text); editor.current?.focus() }).catch(notify.fail) } },
       { label: 'Select all', shortcut: mod + '+A', action: () => { handle?.command('selectAll') } },
       'separator',
       ...(!readOnly ? [
@@ -2232,7 +2338,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       ...(!remote && desktop ? [{ label: 'History of this file…', action: () => openHistory(active.path) }] : []),
       { label: 'Copy relative path', action: () => copyText(active.path) },
       { label: 'Show in files', action: () => { showSide('explorer'); expandParents(active.path) } },
-      ...(desktop && !remote ? [{ label: 'Reveal in file manager', action: () => { void home.reveal(absolute(parentPath(active.path))).catch(notify) } }] : []),
+      ...(desktop && !remote ? [{ label: 'Reveal in file manager', action: () => { void home.reveal(absolute(parentPath(active.path))).catch(notify.fail) } }] : []),
     ]
     setMenu({ x: event.clientX, y: event.clientY, items })
   }
@@ -2247,18 +2353,56 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (side === 'search') { setSearchFocus(value => value + 1); setSearchSeed(previous => previous?.folder ? { ...previous, folder: '' } : previous) }
   }
 
+  function putSessions(next: TerminalSession[]) { sessionsRef.current = next; setSessions(next) }
+  /** "Terminal 1", with the lowest number that is free. `bare`: the first one has no number ("build-server"). */
+  function sessionName(base: string, bare = false) {
+    for (let number = 1; ; number++) {
+      const name = bare && number === 1 ? base : base + ' ' + number
+      if (!sessionsRef.current.some(item => item.label === name)) return name
+    }
+  }
+  /** The terminals in which something runs, or seems to (then without a name). */
+  async function busyTerminals() {
+    if (!desktop || !sessionsRef.current.length) return []
+    const states = await invoke<Record<string, { state: 'idle' | 'program' | 'unknown'; name?: string }>>('terminal_running').catch(() => null)
+    return sessionsRef.current.filter(item => !item.exited).flatMap(({ id, label }) => {
+      const now = states?.[id]
+      if (now?.state === 'program') return [{ id, label, name: now.name ?? '' }]
+      return now?.state !== 'idle' && looksBusy(id) ? [{ id, label, name: '' }] : []
+    })
+  }
+  /** Closes a terminal, asking first if something runs in it. */
+  async function endSession(id: string) {
+    const busy = sessionsRef.current.some(item => item.id === id && !item.exited) ? (await busyTerminals()).find(item => item.id === id) : undefined
+    if (busy) setClosing({ id, name: busy.name })
+    else closeSession(id)
+  }
+  // While the terminals show, their tabs name the program that runs in them.
+  const watchPrograms = desktop && drawerOpen && drawer === 'terminal' && sessions.some(item => !item.exited)
+  useEffect(() => {
+    if (!watchPrograms) return
+    let live = true
+    const look = () => {
+      if (document.hidden) return
+      void invoke<Record<string, { state: string; name?: string }>>('terminal_running').then(states => {
+        if (!live || !states) return
+        const next = Object.fromEntries(Object.entries(states).flatMap(([id, item]) => item.state === 'program' && item.name ? [[id, item.name]] : []))
+        setPrograms(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
+      }).catch(() => {})
+    }
+    const timer = setInterval(look, 2000)
+    look()
+    return () => { live = false; clearInterval(timer) }
+  }, [watchPrograms])
+
   /** `folder`: where a shell on this computer starts, relative to the project. */
   function newSession(sshHost?: SshHost, remotePath?: string, folder = '') {
     const id = crypto.randomUUID()
-    const shellName = (settings.terminalShell || runtimes?.shell || 'shell').split(/[\\/]/).at(-1)!.replace(/\.exe$/i, '')
     const inContainer = !sshHost && containerOn
     if (inContainer && container?.state !== 'running') { notify('Start the dev container first (Dev container in the status bar).'); }
-    const base = sshHost ? sshHost.name : inContainer ? 'container' : shellName
-    const taken = sessionsRef.current.filter(item => item.label === base || item.label.startsWith(base + ' ')).length
-    const label = taken ? base + ' ' + (taken + 1) : base
+    const label = sshHost ? sessionName(sshHost.name, true) : inContainer ? sessionName('Container', true) : sessionName('Terminal')
     const session: TerminalSession = sshHost ? { id, label, ssh: sshHost.id, remotePath } : inContainer ? { id, label, container: true } : { id, label, cwd: folder ? absolute(folder) : undefined }
-    sessionsRef.current = [...sessionsRef.current, session]
-    setSessions(sessionsRef.current)
+    putSessions([...sessionsRef.current, session])
     setActiveSession(id)
     return session
   }
@@ -2266,9 +2410,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function remoteSession(folder = '') {
     const hostId = workspace.remote!
     const id = crypto.randomUUID()
-    const session: TerminalSession = { id, label: workspace.hostName ?? 'ssh', ssh: hostId, remotePath: workspace.root + (folder ? '/' + folder : '') }
-    sessionsRef.current = [...sessionsRef.current, session]
-    setSessions(sessionsRef.current)
+    const session: TerminalSession = { id, label: sessionName(workspace.hostName ?? 'ssh', true), ssh: hostId, remotePath: workspace.root + (folder ? '/' + folder : '') }
+    putSessions([...sessionsRef.current, session])
     setActiveSession(id)
   }
 
@@ -2288,8 +2431,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const previous = sessionsRef.current
     const index = previous.findIndex(item => item.id === id)
     const next = previous.filter(item => item.id !== id)
-    sessionsRef.current = next
-    setSessions(next)
+    putSessions(next)
     if (activeSession === id) setActiveSession(next[Math.min(index, next.length - 1)]?.id ?? '')
     if (!next.length) terminal.current = null
   }
@@ -2397,7 +2539,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!container?.config) return
     const seen = 'still.container.seen.' + workspace.root
     try { if (localStorage.getItem(seen)) return; localStorage.setItem(seen, '1') } catch { return }
-    toast('This project has a dev container. Use “Dev container” in the status bar to run, test and open terminals inside it.')
+    notify('This project has a dev container. Use “Dev container” in the status bar to run, test and open terminals inside it.')
   }, [container?.config])
   function chooseContainer(value: boolean) {
     setContainerUse(value)
@@ -2421,10 +2563,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         ? { label: 'Run on this computer instead', action: () => chooseContainer(false) }
         : { label: 'Use the dev container', action: () => { chooseContainer(true); if (!running) void startContainer(false) } },
       'separator',
-      ...(running ? [{ label: 'Stop the container', action: () => { void containers.stop(workspace.root).then(refreshContainer).catch(notify) } }]
+      ...(running ? [{ label: 'Stop the container', action: () => { void containers.stop(workspace.root).then(refreshContainer).catch(notify.fail) } }]
         : [{ label: container.state === 'stopped' ? 'Start the container' : 'Build and start the container', disabled: Boolean(job), action: () => { void startContainer(false) } }]),
       { label: 'Rebuild the container', disabled: Boolean(job), action: () => { void startContainer(true) } },
-      { label: 'New terminal in the container', disabled: !running, action: async () => { if (!await allowed('open a terminal in its dev container')) return; setDrawer('terminal'); setDrawerOpen(true); const session = { id: crypto.randomUUID(), label: 'container', container: true }; sessionsRef.current = [...sessionsRef.current, session]; setSessions(sessionsRef.current); setActiveSession(session.id) } },
+      { label: 'New terminal in the container', disabled: !running, action: async () => { if (!await allowed('open a terminal in its dev container')) return; setDrawer('terminal'); setDrawerOpen(true); const session = { id: crypto.randomUUID(), label: sessionName('Container', true), container: true }; putSessions([...sessionsRef.current, session]); setActiveSession(session.id) } },
       'separator',
       { label: 'Open ' + container.config, action: () => { void openFile(container.config) } },
     ]
@@ -2438,7 +2580,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!desktop) return
     let stop: UnlistenFn | null = null, cancelled = false
     void listen<{ id: string; path: string; data: string }>('profile-result', ({ payload }) => {
-      try { setProfile({ data: JSON.parse(payload.data) as ProfileData | MemoryData, path: payload.path }) } catch (error) { notify(error) }
+      try { setProfile({ data: JSON.parse(payload.data) as ProfileData | MemoryData, path: payload.path }) } catch (error) { notify.fail(error) }
       setProfiling(false)
       setDrawer('profile'); setDrawerOpen(true)
     }).then(unlisten => { if (cancelled) unlisten(); else stop = unlisten })
@@ -2603,7 +2745,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function debugSend(command: Record<string, unknown>) {
     const current = debugRef.current
     if (!current?.id) return
-    void invoke('debug_send', { id: current.id, command }).catch(notify)
+    void invoke('debug_send', { id: current.id, command }).catch(notify.fail)
   }
   function debugCommand(op: DebugOp) {
     const current = debugRef.current
@@ -2654,7 +2796,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
    *  (a launch ticket's proof read fresh from local storage). Resolves to the error, or null. */
   async function launch(kind: Job['kind'], action: string, command: string, args: object, extra: Pick<Job, 'path' | 'detail'> = {}, prepare?: () => Promise<object>, onJob?: (id: string) => void): Promise<string | null> {
     if (activeJob.current || !jobReady) { notify('The process runner is busy or still starting.'); return 'busy' }
-    const current: Job = { id: crypto.randomUUID(), kind, action, ...extra }
+    const current: Job = { id: crypto.randomUUID(), kind, action, started: Date.now(), ...extra }
     activeJob.current = current
     setJob(current)
     setOutput([])
@@ -2682,7 +2824,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const file = fileName(path)
     for (let pass = 0; pass < 2; pass++) {
       let resolved
-      try { resolved = await resolveLaunch(invoke, localStorage, runProject, path, request) } catch (error) { notify(error); return null }
+      try { resolved = await resolveLaunch(invoke, localStorage, runProject, path, request) } catch (error) { notify.fail(error); return null }
       // This project's own unfinished steps on old shared settings come first (they change Rust's
       // record, so the ticket is resolved again afterwards).
       const legacy = resolved.legacy
@@ -2748,7 +2890,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         await launchWithEnv(active.path, { kind: 'run', target: 'container' }, 'run', 'run', 'container_run', { rootPath: workspace.root, path: active.path, args }, { path: active.path })
       }
       else await launchWithEnv(active.path, { kind: buildOnly ? 'build' : 'run', target: 'local' }, 'run', buildOnly ? 'build' : 'run', 'run_file', { rootPath: workspace.root, path: active.path, buildOnly, args }, { path: active.path })
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
     finally { setRunningRequest(false) }
   }
 
@@ -2761,7 +2903,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (gitBusy) return
     setGitBusy(true)
     try { await api.stage(workspace.root, change, index); await refreshGit() }
-    catch (error) { notify(error) }
+    catch (error) { notify.fail(error) }
     finally { setGitBusy(false) }
   }
 
@@ -2769,7 +2911,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (gitBusy) return
     setGitBusy(true)
     try { await api.stageAll(workspace.root, unstage); await refreshGit() }
-    catch (error) { notify(error) }
+    catch (error) { notify.fail(error) }
     finally { setGitBusy(false) }
   }
 
@@ -2779,7 +2921,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (untracked) {
       // Moving it to the trash closes its tab: collect pending text first, and say if unsaved work goes too.
       const flush = flushPendingFor([change.path])
-      if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+      if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     }
     const unsaved = untracked && openTabs().some(dirty)
     setDialog({
@@ -2795,7 +2937,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           if (untracked) { forgetPath(change.path); closeTabs(openTabs()) }
           commitTabs(previous => previous.filter(tab => !(tab.diff && !tab.compare && tab.path === change.path && !tab.staged)))
           await refreshOpenTabs(false, undefined, true)
-        })).catch(notify).finally(() => setGitBusy(false))
+        })).catch(notify.fail).finally(() => setGitBusy(false))
       },
     })
   }
@@ -2805,13 +2947,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const box = from.getBoundingClientRect()
     let branches: Branches = { current: status.branch, local: status.branch ? [status.branch] : [], remote: [] }
     let url = ''
-    if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify(error); return }
+    if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify.fail(error); return }
     const checkout = (branch: string, create = false) => {
       if (tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) { notify('Save or close modified files before switching branches.'); return }
       setGitBusy(true)
       void ownChange(() => api.checkout(workspace.root, branch, create).then(async () => {
         await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
-      })).catch(notify).finally(() => setGitBusy(false))
+      })).catch(notify.fail).finally(() => setGitBusy(false))
     }
     const create = (name: string) => setDialog({ title: 'Create branch', description: 'Creates a branch from the current commit and switches to it.', input: name.replace(/\s+/g, '-'), placeholder: 'feature/new-idea', inputLabel: 'Branch name', label: 'Create and switch', action: name => checkout(name, true) })
     const at = { x: box.left, y: box.bottom + 4 }
@@ -2824,7 +2966,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         api.previewCommit()
         setCommit('')
         void refreshGit()
-        notify('Sample changes committed in this preview.')
+        notify.done('Sample changes committed in this preview.')
       } else if (action !== 'commit') notify('Remote Git operations are available in the Still desktop app.')
       return
     }
@@ -2872,7 +3014,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (generation.current !== id) return
       setFiles(onlyLoose(result))
       if (!workspace.file && opening === paletteOpening.current) startFinder(result.length)
-    }).catch(error => { if (!remote) notify(error) })
+    }).catch(error => { if (!remote) notify.fail(error) })
   }
 
   function closePalette() {
@@ -2892,7 +3034,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const id = active.id
     // Switching views unmounts the notebook: collect its pending text first, and stay if that fails.
     const flush = flushPendingFor([active.path])
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     commitTabs(previous => previous.map(tab => tab.id === id ? { ...tab, view } : tab))
   }
 
@@ -2909,7 +3051,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   function openLink(href: string) {
     if (/^(https?:|mailto:)/i.test(href)) {
-      if (desktop) void invoke('open_external', { url: href }).catch(notify)
+      if (desktop) void invoke('open_external', { url: href }).catch(notify.fail)
       else window.open(href, '_blank', 'noopener')
       return
     }
@@ -2941,7 +3083,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   async function resolveVersions(tabId: string, keep: string | null, withoutCopy = false, then?: () => void) {
     if (resolvingRef.current.has(tabId)) return
     const flush = flushPendingFor(tabsRef.current.filter(tab => tab.id === tabId).map(tab => tab.path))
-    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     const tab = tabsRef.current.find(item => item.id === tabId)
     if (!tab || !hasConflict(tab)) return
     const snapshot = { contents: tab.contents, theirs: (tab.theirs ?? []).map(item => item.id) }
@@ -3062,7 +3204,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     tellServers([{ path, type: 'created' }])
     const now = tabsRef.current.find(item => item.id === tabId)
     // Typed on during the save: that text is only in the tab, so it stays as it is.
-    if (now && now.contents !== tab.contents) { notify('Saved ' + fileName(path) + '. ' + fileName(tab.path) + ' has newer edits, so its tab stays as it is.'); return null }
+    if (now && now.contents !== tab.contents) { notify.done('Saved ' + fileName(path) + '. ' + fileName(tab.path) + ' has newer edits, so its tab stays as it is.'); return null }
     const theirs = now && onDisk(now)
     if (now?.gone) { if (!holdsVersions(now)) closeTabs([now]) }
     else if (now && theirs) showDisk(now, theirs.text, { theirs: undefined })
@@ -3088,7 +3230,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     // dropped silently. A copy goes to local history where it can be kept.
     if (!tabsRef.current.some(item => item.id === tab.id)) {
       if (contents !== base) {
-        if (!remote && !workspace.sample) void history.save(workspace.root, tab.path, contents, tab.everSensitive !== false).catch(() => {})
+        if (!remote && !workspace.sample) keepHistory(tab.path, contents, tab.everSensitive !== false)
         notify('Changes to ' + fileName(tab.path) + ' arrived after its tab closed.' + (!remote && !workspace.sample && tab.everSensitive === false ? ' A copy is in its local history.' : ' They couldn\u2019t be kept.'))
       }
       return
@@ -3158,7 +3300,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (key === 'h' && event.shiftKey) goHome()
       if (key === '`' || key === '~') { setDrawer('terminal'); setDrawerOpen(true); if (desktop) { remote ? remoteSession() : newSession() } }
       if (key === ',') onSettings()
-      if (key === 's') void (event.shiftKey ? saveAllCommand() : saveNow(active)).catch(notify)
+      if (key === 's') void (event.shiftKey ? saveAllCommand() : saveNow(active)).catch(notify.fail)
       if (key === 'o') { if (event.shiftKey) chooseFile(); else chooseFolder() }
       if (key === 'enter') void run(event.shiftKey)
       if (key === 'b') { if (focusMode) setFocusMode(false); if (maximized && maximized !== 'side') showSide(lastSide); else setSidebar(value => value ? null : lastSide) }
@@ -3417,6 +3559,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     { id: 'terminal', label: 'Show terminal', shortcut: mod + '+J', icon: TerminalSquare, action: () => showDrawer('terminal', true) },
     { id: 'new-terminal', label: 'New terminal', shortcut: mod + '+Shift+`', icon: SquareTerminal, action: () => { setDrawer('terminal'); setDrawerOpen(true); remote ? remoteSession() : newSession() } },
     { id: 'output', label: 'Show process output', icon: CodeXml, action: () => showDrawer('output') },
+    { id: 'notifications', label: 'Notifications', icon: BellIcon, action: () => { if (focusMode) setFocusMode(false); requestAnimationFrame(() => notices.open()) } },
     { id: 'problems', label: 'Show compiler problems', icon: CircleAlert, action: () => showDrawer('problems') },
   ]
   const drawerTabs = [
@@ -3432,8 +3575,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     onTerminal: (target: SshHost) => { setDrawer('terminal'); setDrawerOpen(true); newSession(target) },
     onOpenFolder: (target: SshHost) => setRemoteHost(target),
     onEdit: (target: SshHost) => setEditingHost(target),
-    onDelete: (target: SshHost) => { void ssh.remove(target.id).then(refreshServers).catch(notify) },
-    onTest: (target: SshHost) => { notify('Connecting to ' + target.name + '…'); void ssh.test(target.id).then(result => notify('Connected: ' + result)).catch(notify) },
+    onDelete: (target: SshHost) => { void ssh.remove(target.id).then(refreshServers).catch(notify.fail) },
+    onTest: (target: SshHost) => { notify('Connecting to ' + target.name + '…'); void ssh.test(target.id).then(result => notify('Connected: ' + result)).catch(notify.fail) },
   }
 
   const sideItems = ([
@@ -3467,7 +3610,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         viewports.set(pane, next)
       },
       onCursor: (next: Cursor) => { if (focusedRef.current === pane) setCursor(next) },
-      onBlur: () => { if (settings.autoSave === 'blur') void store(tabsRef.current.find(item => item.id === tab.id)).catch(error => { if (!waiting(error)) notify(error) }) },
+      onBlur: () => { if (settings.autoSave === 'blur') void store(tabsRef.current.find(item => item.id === tab.id)).catch(error => { if (!waiting(error) && !notices.reported('save:' + tab.id)) saveFailed(tab, error) }) },
       onEdit: (contents: string, base: string) => edited(tab, contents, base),
       base: !tab.diff && !remote ? heads[tab.path] ?? null : null,
       check: desktop && !remote && !tab.diff && language(tab.path) === 'Python' ? (text: string) => editorSupport.checkPython(workspace.root, text, tab.path, settings.lintWithRuff) : undefined,
@@ -3587,7 +3730,28 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const marks = active ? edits[active.path] ?? [] : []
   // Re-measured when the order changes too (a restored or dragged tab moves the active one).
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
-  const drawerSlider = useSlider(drawer + drawerOpen + sidebar)
+  const hints = useMemo(() => tabHints(tabs.map(tab => tab.path)), [tabs.map(tab => tab.path).join('|')])
+  const tabNote = (tab: Tab) => tab.diff ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
+  const tabsOver = useTabOverflow(tabSlider.ref, selected, tabs.map(tab => tab.id).join('|'))
+  const showOpenTabs = (from: HTMLElement) => setMenu({ x: 0, y: 0, items: [], panel: onClose => <OpenTabs from={from} selected={selected} tabs={tabs.map(tab => ({ id: tab.id, path: tab.path, note: tabNote(tab), unsaved: dirty(tab) }))}
+    onPick={id => { activate(id); requestAnimationFrame(() => editor.current?.focus()) }} onCloseSaved={closeSavedTabs} onClose={onClose} /> })
+  const drawerIndex = drawerTabs.findIndex(item => item.key === drawer)
+  const sessionTabs = drawer === 'terminal' ? sessions : []
+  const sessionLabel = (session: TerminalSession) => !session.exited && programs[session.id] || session.label
+  const drawerRow = useDrawerFit(drawerIndex, drawerOpen + '|' + drawerMounted + '|' + drawer + '|' + sessionTabs.map(sessionLabel).join('|') + '|' + Math.min(problems.length, 99) + '|' + maximized + focusMode)
+  const drawerShown = drawerRow.fit.tabs ? fittingTabs([...drawerTabs], Math.min(drawerRow.fit.tabs, drawerTabs.length), drawerIndex) : []
+  const drawerSlider = useSlider(drawer + drawerOpen + sidebar + drawerShown.length)
+  /** A menu whose lower edge is just above its button. */
+  function menuAbove(from: HTMLElement, items: MenuEntry[]) {
+    const box = from.getBoundingClientRect()
+    setMenu({ x: box.left, y: box.top - 8 - items.reduce((sum, item) => sum + (item === 'separator' ? 11 : 28), 12), items, from, width: 200 })
+  }
+  const drawerItems = (list: readonly (typeof drawerTabs)[number][]): MenuEntry[] => list.map(item => ({ label: item.label + (item.key === 'problems' && problems.length ? ' (' + Math.min(99, problems.length) + ')' : ''), icon: item.key === drawer ? undefined : item.glyph, checked: item.key === drawer || undefined, action: () => showDrawer(item.key, true) }))
+  const sessionMenu = (from: HTMLElement) => menuAbove(from, [
+    ...sessions.map(session => ({ label: sessionLabel(session), checked: session.id === activeSession, action: () => { setActiveSession(session.id); requestAnimationFrame(() => terminal.current?.focus()) } })), 'separator',
+    { label: 'New terminal', icon: Plus, action: () => { if (remote) remoteSession(); else newSession() } },
+    { label: 'Close this terminal', icon: X, action: () => { void endSession(activeSession) } },
+  ])
   const projectEntries = journalEntries.filter(entry => entry.root === workspace.root).slice(-5).reverse()
   // The open files in colour, for the overview. Only while it's open: colouring them all takes far too long to
   // do on each keystroke. Lines are drawn up to 1,000 characters, far past a card's edge.
@@ -3792,7 +3956,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
   return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')} style={{ '--side-span': workspaceWidth + gap + 'px' } as React.CSSProperties}>
-    <TitleBar onError={notify} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify) } : undefined}
+    <TitleBar onError={notify.fail} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify.fail) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>
         : <>
@@ -3803,7 +3967,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             setMenu({ x: box.left, y: box.bottom + 4, items: [
               { label: 'Go to Home', icon: House, shortcut: mod + '+Shift+H', action: goHome },
               { label: 'Open another folder…', icon: FolderOpen, shortcut: mod + '+O', action: chooseFolder },
-              ...(desktop && !remote ? [{ label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(workspace.root).catch(notify) } }] : []),
+              ...(desktop && !remote ? [{ label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(workspace.root).catch(notify.fail) } }] : []),
               { label: 'Copy path', icon: Copy, action: () => copyText(workspace.root) },
               'separator',
               { label: 'Journal', icon: BookOpen, action: () => setJournalOpen(true) },
@@ -3869,7 +4033,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
           onDiff={(change, index) => { void openDiff(change, index) }} onContext={(event, change, index) => gitRowMenu(event, change, index, () => { void openDiff(change, index) })} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
         {shownSide === 'packages' && <PackagesPanel key={workspace.root} state={packageState} busy={Boolean(job)} onOpen={path => { void openFile(path) }}
           onSearch={api.search} onAction={packageAction} onRefresh={() => { void refreshPackages() }} />}
         {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={() => { void refreshServers() }} {...remoteActions}
@@ -3883,7 +4047,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
       <main className="island main">
         <div className="tab-strip" onDoubleClick={event => { if (event.target === event.currentTarget || (event.target as Element).classList.contains('tab-scroll')) toggleMaximize('editor') }}>
-          <div className="tab-scroll" role="tablist" aria-label="Open files" ref={tabSlider.ref}>
+          <div className="tab-scroll" role="tablist" aria-label="Open files" ref={tabSlider.ref}
+            onWheel={event => { if (!event.deltaX && !event.shiftKey) event.currentTarget.scrollLeft += event.deltaY }}>
             {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
@@ -3898,7 +4063,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
                   activate(tabs[next].id)
                 }}>
                 {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
-                <span>{fileName(tab.path)}{tab.diff && (tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff')}</span>
+                <span>{fileName(tab.path)}{tabNote(tab)}</span>{hints.has(tab.path) && <small className="tab-hint">{hints.get(tab.path)}</small>}
               </button>
               {dirty(tab)
                 // Unsaved: a small square that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
@@ -3910,6 +4075,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {tabSlider.bar}
             <IconButton glyph={Plus} className="tab-add" label="Find and open a file" onClick={() => openPalette('')} />
           </div>
+          {tabsOver && <button type="button" className="more-btn tab-more" aria-haspopup="dialog" aria-label={'All ' + tabs.length + ' open tabs'} title="All open tabs" onClick={event => showOpenTabs(event.currentTarget)}>{tabs.length}<Icon glyph={ChevronDown} size={12} /></button>}
           {active && <div className="tab-tools">
             {!active.diff && conflictCount(active.contents) > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
             {remote && <span className="crumb-host" title={workspace.hostName + ':' + workspace.root + '/' + active.path}><Icon glyph={Server} size={12} />{workspace.hostName}</span>}
@@ -3980,28 +4146,31 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
       <div className={'slot slot-drawer' + (drawerOpen && (!maximized || maximized === 'terminal') ? ' is-open' : '')} aria-hidden={!drawerOpen || undefined}>
       {(drawerMounted || sessions.length > 0) && <section className="island drawer" style={{ height: maximized === 'terminal' ? undefined : actualDrawerHeight }} aria-label="Terminal island" inert={!drawerOpen || undefined}>
-        <SplitGrip value={actualDrawerHeight} min={128} max={drawerMax} change={setDrawerHeight} onActive={setResizing} />
-        <div className="drawer-nav">
-          <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref}>
-            {drawerTabs.map(({ key, label }) => <button key={key} type="button" role="tab" aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
+        <SplitGrip value={actualDrawerHeight} min={128} max={drawerMax} change={value => { setDrawerHeight(value); setDrawerAt(frame.height) }} onActive={setResizing} />
+        <div className="drawer-nav" ref={drawerRow.ref}>
+          {/* Everything at its full width, unseen: what fits is worked out from it. */}
+          <div className="drawer-measure" aria-hidden="true">
+            {drawerTabs.map(({ key, label }) => <span key={key} className="drawer-tab">{label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}</span>)}
+            {sessionTabs.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} />)}
+          </div>
+          {drawerShown.length ? <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref}>
+            {drawerShown.map(({ key, label }) => <button key={key} type="button" role="tab" aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
               className={'drawer-tab' + (drawer === key ? ' is-active' : '')} onClick={() => showDrawer(key, true)}>
               {label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}
             </button>)}
             {drawerSlider.bar}
-          </div>
-          {drawer === 'terminal' && sessions.length > 0 && <div className="session-tabs" role="tablist" aria-label="Terminal sessions">
-            {sessions.map(session => <div key={session.id} className={'session' + (session.id === activeSession ? ' is-active' : '') + (session.exited ? ' exited' : '')}>
-              <button role="tab" aria-selected={session.id === activeSession} onClick={() => { setActiveSession(session.id); requestAnimationFrame(() => terminal.current?.focus()) }}>
-                {session.ssh && <Icon glyph={Server} size={11} />}{session.label}
-              </button>
-              <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" onClick={() => closeSession(session.id)} />
-            </div>)}
-          </div>}
+          </div> : <button type="button" className="more-btn drawer-pick" aria-haspopup="menu" title="Show another panel" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs))}>{drawerTabs[drawerIndex]?.label}<Icon glyph={ChevronDown} size={12} /></button>}
+          {drawerShown.length > 0 && drawerShown.length < drawerTabs.length && <button type="button" className="more-btn" aria-haspopup="menu" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs.filter(item => !drawerShown.includes(item))))}>More<Icon glyph={ChevronDown} size={12} /></button>}
+          {sessionTabs.length > 0 && (drawerRow.fit.sessions ? <div className="session-tabs" role="tablist" aria-label="Terminal sessions">
+            {sessions.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} active={session.id === activeSession}
+              onPick={() => { setActiveSession(session.id); requestAnimationFrame(() => terminal.current?.focus()) }} onClose={() => { void endSession(session.id) }} />)}
+          </div> : <div className="session-tabs"><button type="button" className="more-btn" aria-haspopup="menu" title="Show another terminal" onClick={event => sessionMenu(event.currentTarget)}>
+            <span>{sessionLabel(sessions.find(item => item.id === activeSession) ?? sessions[0])}</span><Icon glyph={ChevronDown} size={12} /></button></div>)}
           <div className="drawer-actions">
             {drawer === 'terminal' && desktop && <IconButton glyph={Plus} label={'New terminal (' + mod + '+Shift+`)'} onClick={() => remote ? remoteSession() : newSession()} />}
             {/* One button: a triangle to run, a square to stop while something is running. */}
             {(job || (runnable && active)) && <button type="button" className="icon-btn" title={job ? 'Stop process' : 'Run ' + fileName(active!.path) + ' (' + mod + '+Enter)'} aria-label={job ? 'Stop process' : 'Run active file'}
-              disabled={!job && (runningRequest || !jobReady)} onClick={() => { if (job) void invoke('stop_job', { id: job.id }).catch(notify); else void run() }}><SwapIcon first={Play} second={Square} on={Boolean(job)} motion="stop" /></button>}
+              disabled={!job && (runningRequest || !jobReady)} onClick={() => { if (job) void invoke('stop_job', { id: job.id }).catch(notify.fail); else void run() }}><SwapIcon first={Play} second={Square} on={Boolean(job)} motion="stop" /></button>}
             {drawer !== 'problems' && <IconButton glyph={Trash2} label={drawer === 'terminal' ? 'Clear terminal' : 'Clear output'} onClick={() => {
               if (drawer === 'terminal') terminal.current?.clear()
               else { setOutput([]); setSampleRun(false) }
@@ -4012,14 +4181,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         </div>
         <div className="drawer-body">
           <PanelBoundary name="Terminal" hidden={drawer !== 'terminal'}><Suspense fallback={null}>{desktop && sessions.map(session => <Terminal key={session.id} session={session} root={remote ? null : session.cwd ?? workspace.root} onMenu={(event, term) => terminalMenu(event, session, term)} visible={drawerOpen && drawer === 'terminal' && session.id === activeSession}
-            theme={theme} fontSize={settings.terminalFontSize} fontFamily={settings.editorFont} cursor={settings.terminalCursor} shell={settings.terminalShell} scrollback={settings.terminalScrollback} copyOnSelect={settings.terminalCopyOnSelect}
+            theme={theme} fontSize={settings.terminalFontSize} fontFamily={settings.editorFont} cursor={settings.terminalCursor} shell={settings.terminalShell} scrollback={settings.terminalScrollback} copyOnSelect={settings.terminalCopyOnSelect} screenReader={settings.terminalScreenReader}
             onReady={value => { if (session.id === activeSession || !terminal.current) terminal.current = value }}
-            onExit={id => setSessions(previous => previous.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense></PanelBoundary>
+            onExit={id => putSessions(sessionsRef.current.map(item => item.id === id ? { ...item, exited: true } : item))} />)}</Suspense></PanelBoundary>
           {desktop && drawer === 'terminal' && !sessions.length && <div className="console-scroll"><button className="text-btn" onClick={() => remote ? remoteSession() : newSession()}><Icon glyph={Plus} size={13} />New terminal</button></div>}
           {!desktop && drawer === 'terminal' && <div className="console-scroll"><div className="console-banner"><Icon glyph={TerminalSquare} />The local shell is available in the Still desktop app.</div></div>}
           <PanelBoundary key={drawer} name={drawerTabs.find(item => item.key === drawer)?.label ?? 'lower'}>
           {drawer === 'output' && <Output entries={output} sample={sampleRun}
-            onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify) } : undefined} />}
+            onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify.fail) } : undefined} />}
           {drawer === 'problems' && <Problems items={problems} jump={jumpTo} />}
           {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
             onRun={memory => { void startProfile(memory) }} onOpen={(file, line) => { if (/^([A-Za-z]:)?[\\/]/.test(file)) notify('That function is in ' + file + ', outside the project.'); else jumpTo({ path: file, line }) }} />}
@@ -4029,10 +4198,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           {drawer === 'debug' && <DebugPanel session={debug} canDebug={!debugWhy && Boolean(active) && !job} why={debugWhy} breakpointCount={Object.values(breakpoints).reduce((sum, lines) => sum + lines.length, 0)}
             watches={watches} onStart={() => { void startDebug() }} onCommand={debugCommand} onFrame={index => debugSend({ op: 'frame', index })}
             onEval={expression => debugSend({ op: 'eval', expression })} onWatches={changeWatches} onJump={(file, line) => jumpTo({ path: file, line })}
-            output={<Output entries={output} sample={false} onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify) } : undefined} />} />}
+            output={<Output entries={output} sample={false} onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify.fail) } : undefined} />} />}
           </PanelBoundary>
           {(drawer === 'database' || dbVisited) && <div className="drawer-keep" hidden={drawer !== 'database'}>
-            <PanelBoundary name="Database"><DatabasePanel root={workspace.root} remote={remote} focus={dbFocus} notify={message => toast(message)}
+            <PanelBoundary name="Database"><DatabasePanel root={workspace.root} remote={remote} focus={dbFocus} notify={notify}
               files={async () => (await fs.files()).filter(item => !item.directory).map(item => item.path)} readFile={path => fs.read(path)} /></PanelBoundary>
           </div>}
         </div>
@@ -4043,12 +4212,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     {focusMode && focusOutput && <section className="focus-output" aria-label="Output">
       <div className="focus-output-head">
         <span>Output{job?.kind === 'run' ? ' · running' : lastRun ? ' · ' + fileName(lastRun.path) + ' · ' + (lastRun.code === null ? 'stopped' : 'exit ' + lastRun.code) : ''}</span>
-        {job && <button className="quiet-link" onClick={() => { void invoke('stop_job', { id: job.id }).catch(notify) }}>Stop</button>}
+        {job && <button className="quiet-link" onClick={() => { void invoke('stop_job', { id: job.id }).catch(notify.fail) }}>Stop</button>}
         <button className="quiet-link" onClick={() => { setOutput([]); setSampleRun(false) }}>Clear</button>
         <button className="quiet-link" onClick={() => { setFocusOutput(false); editor.current?.focus() }}>Hide <kbd>Esc</kbd></button>
       </div>
       <div className="focus-output-body">
-        <Output entries={output} sample={sampleRun} onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify) } : undefined} />
+        <Output entries={output} sample={sampleRun} onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify.fail) } : undefined} />
       </div>
     </section>}
 
@@ -4087,14 +4256,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       {!remote && <button className="status-item" title="Show runtimes and packages" onClick={() => showSide('packages')}>
         <span className={'status-dot' + (!runtime ? ' inactive' : '')} />{!desktop ? 'Browser preview' : runtime ? runtime + (mode === 'Python' && (runtimes?.pythonVenv || isVirtual(packageState)) ? ' · .venv' : '') : runtimes ? runtimeMissing : 'Detecting runtimes…'}
       </button>}
+      <Bell />
     </footer>}
 
     {overview && <Overview title={workspace.name} cards={cards} spaces={spaces} layouts={[...layouts, ...(savedLayout() ? [{ id: 'custom', label: 'Saved' }] : [])]} layout={currentLayout}
       onJump={jumpIsland} onToggle={toggleIsland} onFullscreen={fullscreenIsland} onClose={closeOverview} closing={overviewClosing}
-      onSpace={id => { setOverview(false); if (id === 'home') goHome(); else leave(() => { void home.open(id).then(onSwitch).catch(notify) }, 'Switch project?') }}
+      onSpace={id => { setOverview(false); if (id === 'home') goHome(); else leave(() => { void home.open(id).then(onSwitch).catch(notify.fail) }, 'Switch project?') }}
       onNewSpace={() => { setOverview(false); chooseFolder() }}
       onLayout={id => applyLayout(id)}
-      onSaveLayout={() => { try { localStorage.setItem('still.layout.custom', JSON.stringify(islands)) } catch { /* ignore */ } notify('Saved this layout. Pick it under Layouts as Saved.') }} />}
+      onSaveLayout={() => { try { localStorage.setItem('still.layout.custom', JSON.stringify(islands)) } catch { /* ignore */ } notify.done('Saved this layout. Pick it under Layouts as Saved.') }} />}
     {fullView === 'history' && historyFor && <FullView title={'History · ' + fileName(historyFor.path)} project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side history-side">
         <nav className="side-views" role="tablist" aria-label="History">
@@ -4102,11 +4272,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         </nav>
         <div className="history-list">
           {historyFor.tab === 'local' && (historyItems.local.length ? historyItems.local.map(item => <button key={item.id} className={'history-row' + (historyPick?.key === 'local:' + item.id ? ' is-active' : '')}
-            onClick={() => { void history.read(workspace.root, historyFor.path, item.id).then(text => setHistoryPick({ key: 'local:' + item.id, label: 'Saved ' + new Date(item.time).toLocaleString(), before: text })).catch(notify) }}>
+            onClick={() => { void history.read(workspace.root, historyFor.path, item.id).then(text => setHistoryPick({ key: 'local:' + item.id, label: 'Saved ' + new Date(item.time).toLocaleString(), before: text })).catch(notify.fail) }}>
             <b>{relativeTime(item.time)}</b><span>{new Date(item.time).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })} · {(item.size / 1024).toFixed(1)} KB</span>
           </button>) : <p className="full-empty">No saved versions yet. Still keeps a copy each time you save, for a week.</p>)}
           {historyFor.tab === 'commits' && (historyItems.commits.length ? historyItems.commits.map(commit => <button key={commit.hash} className={'history-row' + (historyPick?.key === commit.hash ? ' is-active' : '')}
-            onClick={() => { void history.showAt(workspace.root, commit.hash, commit.path).then(text => setHistoryPick({ key: commit.hash, label: commit.subject + ' · ' + commit.hash.slice(0, 7), before: text })).catch(notify) }}>
+            onClick={() => { void history.showAt(workspace.root, commit.hash, commit.path).then(text => setHistoryPick({ key: commit.hash, label: commit.subject + ' · ' + commit.hash.slice(0, 7), before: text })).catch(notify.fail) }}>
             <b>{commit.subject}</b><span>{commit.author} · {relativeTime(commit.time * 1000)} · {commit.hash.slice(0, 7)}{commit.path !== historyFor.path ? ' · was ' + fileName(commit.path) : ''}</span>
           </button>) : <p className="full-empty">{status.branch ? 'This file has no commits yet.' : 'This project is not a Git repository.'}</p>)}
         </div>
@@ -4134,7 +4304,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     {fullView === 'files' && <FullView title="Files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
         <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={filePreview?.path ?? active?.path} changes={status} symbols={[]}
-          onOpen={path => { void fs.read(path).then(text => setFilePreview({ path, text })).catch(notify) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
+          onOpen={path => { void fs.read(path).then(text => setFilePreview({ path, text })).catch(notify.fail) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
           onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />
       </div>
@@ -4157,9 +4327,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             await store(tabsRef.current.find(item => item.id === tab.id))
             await api.stage(workspace.root, { path: tab.path, index: 'U', worktree: 'U' }, false)
             await refreshGit()
-            notify(fileName(tab.path) + ' is resolved and staged.')
+            notify.done(fileName(tab.path) + ' is resolved and staged.')
             setFullView(null)
-          })().catch(notify) }} />
+          })().catch(notify.fail) }} />
       </FullView>
     })()}
     {fullView === 'git' && <FullView title="Git" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
@@ -4168,7 +4338,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           onDiff={previewChange} onContext={(event, change, index) => gitRowMenu(event, change, index, () => previewChange(change, index))}
           onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
       </div>
       <div className="full-main">
         {gitPreview ? <>
@@ -4211,6 +4381,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     {newFileIn && <NewFileWindow {...newFileIn} project={workspace.file ? fileName(workspace.root.replaceAll('\\', '/')) : workspace.name} remote={remote} list={fs.list} onCreate={makeFile} onClose={() => setNewFileIn(null)} />}
     {journalOpen && <JournalSheet root={workspace.root} onClose={() => setJournalOpen(false)}
       onOpen={entry => { if (entry.root === workspace.root && entry.path) { setJournalOpen(false); void openFile(entry.path) } }} />}
+    {closing && <CloseTerminal name={closing.name} onClose={() => setClosing(null)} onStop={() => closeSession(closing.id)} />}
     {shot && <CodeShot capture={shot} onClose={() => { setShot(null); editor.current?.focus() }} notify={notify} />}
     {editingHost && <HostDialog host={editingHost} onClose={() => setEditingHost(null)} onSaved={() => { void refreshServers() }} />}
     {remoteHost && <OpenRemoteDialog host={remoteHost} onClose={() => setRemoteHost(null)} onOpen={async path => {

@@ -50,3 +50,12 @@ export function playMaximize(button: Element | null, maximized: boolean) {
   play(button, maximized ? inward(1) : arrows(-1))
 }
 export const maximizeGlyph = (maximized: boolean) => maximized ? Minimize2 : Maximize2
+
+/** The bell swings once from its top when something arrives, its clapper sliding a little behind it. */
+export function playBell(button: Element | null) {
+  const origin = { transformOrigin: '7px 2px' }
+  play(button, [
+    ['g', [{ transform: 'none', ...origin }, { transform: 'rotate(14deg)', offset: .22, ...origin }, { transform: 'rotate(-11deg)', offset: .48, ...origin }, { transform: 'rotate(6deg)', offset: .74, ...origin }, { transform: 'none', ...origin }], 830],
+    ['path', [{ transform: 'none' }, { transform: 'translateX(-1.75px)', offset: .25 }, { transform: 'translateX(1.75px)', offset: .5 }, { transform: 'translateX(-.6px)', offset: .75 }, { transform: 'none' }], 860],
+  ])
+}

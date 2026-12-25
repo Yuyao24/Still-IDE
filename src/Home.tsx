@@ -13,6 +13,7 @@ import { entryText, JournalSheet, useJournal } from './Journal'
 import { type Resume, clock, journal, resumeFor, sameDay } from './activity'
 import { TitleBar } from './TitleBar'
 import { Icon, IconButton, Menu, Modal, SwapIcon, Toggle, relativeTime, type MenuEntry, type MenuState, overlayOpen } from './ui'
+import type { Notify } from './notices'
 
 export interface OpenOptions { venv?: boolean; file?: string; line?: number }
 
@@ -21,7 +22,7 @@ interface Props {
   onOpenRemote: (host: SshHost, path: string) => Promise<void>
   onSettings: (section?: string) => void
   onToggleTheme: () => void
-  notify: (message: unknown) => void
+  notify: Notify
   /** Plays the first-run introduction again. */
   onIntro?: () => void
 }
@@ -66,7 +67,7 @@ export default function Home(props: Props) {
   const list = useRef<HTMLDivElement>(null)
 
   async function refresh() {
-    try { setState(await home.state()) } catch (error) { props.notify(error) }
+    try { setState(await home.state()) } catch (error) { props.notify.fail(error) }
     if (desktop) void ssh.hosts().then(setServers).catch(() => {})
   }
   useEffect(() => {
@@ -80,20 +81,20 @@ export default function Home(props: Props) {
 
   async function open(path: string, resume?: Resume) {
     if (!desktop) { props.onOpen(demo); return }
-    try { props.onOpen(await home.open(path), resume ? { file: resume.path, line: resume.line } : undefined) } catch (error) { props.notify(error) }
+    try { props.onOpen(await home.open(path), resume ? { file: resume.path, line: resume.line } : undefined) } catch (error) { props.notify.fail(error) }
   }
 
   /** A single file on its own, without making its folder a project. */
   async function openLoose(path: string) {
     if (!desktop) { props.notify('Opening single files is available in the Still desktop app.'); return }
     try { const workspace = await home.openFile(path); props.onOpen(workspace, { file: workspace.file! }) }
-    catch (error) { recentFiles.remove(path); setLoose(recentFiles.list()); props.notify(error) }
+    catch (error) { recentFiles.remove(path); setLoose(recentFiles.list()); props.notify.fail(error) }
   }
   async function openFile() {
     try {
       const path = await pickFile('Open a file')
       if (path) await openLoose(path)
-    } catch (error) { props.notify(error) }
+    } catch (error) { props.notify.fail(error) }
   }
   const [loose, setLoose] = useState<RecentFile[]>(() => recentFiles.list())
 
@@ -101,7 +102,7 @@ export default function Home(props: Props) {
     try {
       const path = await pickFolder('Open a project folder')
       if (path) await open(path)
-    } catch (error) { props.notify(error) }
+    } catch (error) { props.notify.fail(error) }
   }
 
   async function chooseRoot(path?: string) {
@@ -110,7 +111,7 @@ export default function Home(props: Props) {
       if (!chosen) return
       await home.setRoot(chosen)
       await refresh()
-    } catch (error) { props.notify(error) }
+    } catch (error) { props.notify.fail(error) }
   }
 
   useEffect(() => {
@@ -142,14 +143,14 @@ export default function Home(props: Props) {
     return [
       ...(!project.missing ? [
         { label: 'Open', icon: FolderOpen, action: () => { void open(project.path) } },
-        { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(project.path).catch(props.notify) } },
+        { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(project.path).catch(props.notify.fail) } },
       ] : []),
       { label: 'Copy path', icon: Copy, action: () => { void navigator.clipboard.writeText(project.path) } },
-      { label: project.pinned ? 'Unpin from recents' : 'Pin to recents', icon: project.pinned ? PinOff : Pin, action: () => { void home.pin(project.path, !project.pinned).then(refresh).catch(props.notify) } },
+      { label: project.pinned ? 'Unpin from recents' : 'Pin to recents', icon: project.pinned ? PinOff : Pin, action: () => { void home.pin(project.path, !project.pinned).then(refresh).catch(props.notify.fail) } },
       'separator' as const,
       // A project deleted outside Still can be taken off the list; one that's there can be deleted (to the trash).
       ...(project.missing || project.location === 'external' ? [{
-        label: project.missing ? 'Remove from the list' : 'Remove from Home', icon: X, action: () => { void home.forget(project.path).then(refresh).catch(props.notify) },
+        label: project.missing ? 'Remove from the list' : 'Remove from Home', icon: X, action: () => { void home.forget(project.path).then(refresh).catch(props.notify.fail) },
       }] : []),
       ...(!project.missing && desktop ? [{ label: 'Delete project…', icon: Trash2, danger: true, action: () => setDeleting(project) }] : []),
     ]
@@ -276,7 +277,7 @@ export default function Home(props: Props) {
           <div className="proj-foot">
             {state?.projectsRoot && !term && <button className="calm-root" onClick={event => showMenu(event, [
               { label: 'Change projects folder…', icon: FolderOpen, action: () => { void chooseRoot() } },
-              { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(state.projectsRoot!).catch(props.notify) } },
+              { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(state.projectsRoot!).catch(props.notify.fail) } },
             ], true)} title={state.projectsRoot}>{shortPath(state.projectsRoot, homeDir)}</button>}
             {!term && filtered.length > 9 && <button className="calm-more" onClick={() => setShowAll(value => !value)}>{showAll ? 'Fewer' : 'All ' + filtered.length + ' projects'}</button>}
             <span className="proj-foot-gap" />
@@ -289,7 +290,7 @@ export default function Home(props: Props) {
       {version && <span className="home-version">Still {version}</span>}
     </main>
 
-    {deleting && <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onDeleted={() => { setDeleting(null); void refresh(); props.notify('Moved ' + deleting.name + ' to the trash.') }} notify={props.notify} />}
+    {deleting && <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onDeleted={() => { setDeleting(null); void refresh(); props.notify.done('Moved ' + deleting.name + ' to the trash.') }} notify={props.notify} />}
     {creating && <NewProjectDialog root={state?.projectsRoot ?? null} homeDir={homeDir} onClose={() => setCreating(false)} notify={props.notify}
       onChooseRoot={() => { void chooseRoot() }} onCreated={(workspace, options) => {
         setCreating(false)
@@ -339,7 +340,7 @@ function Location({ root, homeDir, custom, setCustom, onChooseRoot }: { root: st
 }
 
 function NewProjectDialog({ root, homeDir, onClose, onCreated, onChooseRoot, notify, initialName = '' }: {
-  initialName?: string; root: string | null; homeDir: string; onClose: () => void; onCreated: (workspace: Workspace, options: OpenOptions) => void; onChooseRoot: () => void; notify: (error: unknown) => void
+  initialName?: string; root: string | null; homeDir: string; onClose: () => void; onCreated: (workspace: Workspace, options: OpenOptions) => void; onChooseRoot: () => void; notify: Notify
 }) {
   const { settings, update } = useSettings()
   const [name, setName] = useState(initialName)
@@ -451,7 +452,7 @@ function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { ro
 
 
 /** Deleting a project moves its folder to the trash. Typing the project's name confirms it. */
-function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project: ProjectSummary; onClose: () => void; onDeleted: () => void; notify: (message: unknown) => void }) {
+function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project: ProjectSummary; onClose: () => void; onDeleted: () => void; notify: Notify }) {
   const [typed, setTyped] = useState('')
   const [busy, setBusy] = useState(false)
   const matches = typed === project.name
@@ -465,7 +466,7 @@ function DeleteProjectDialog({ project, onClose, onDeleted, notify }: { project:
       const leftover = await forgetProject(project.path, { kind: 'delete', between: () => home.remove(project.path), deleteLegacy })
       if (leftover) notify(leftover)
       onDeleted()
-    } catch (error) { notify(error); setBusy(false) }
+    } catch (error) { notify.fail(error); setBusy(false) }
   }
   return <Modal title={'Delete ' + project.name + '?'} onClose={onClose} className="delete-sheet">
     <div className="sheet-body">
