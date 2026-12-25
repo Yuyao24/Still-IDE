@@ -895,7 +895,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const started = (time: number) => { const minutes = Math.floor((Date.now() - time) / 60000); return minutes < 1 ? 'just now' : minutes < 60 ? minutes + (minutes === 1 ? ' minute ago' : ' minutes ago') : 'over an hour ago' }
       const now = activeJob.current
       const running = now ? [{ name: now.kind === 'git' ? 'Git ' + now.action : now.kind === 'packages' ? 'A package change' : now.path ? fileName(now.path) : 'A process', where: 'Started ' + (now.action === 'run' ? 'from Run, ' : '') + started(now.started) }] : []
-      return { files, keeps: settingsRef.current.hotExit, running: [...running, ...(await busyTerminals()).map(item => ({ name: item.name || 'A program, by the look of it', where: 'In ' + item.label }))] }
+      return { files, keeps: settingsRef.current.hotExit, running: [...running, ...(await busyTerminals()).map(item => ({ name: item.name || 'A program, by the look of it', where: 'In ' + item.label }))], open: await openTransactions() }
     },
     prepare: async save => {
       const flush = flushPendingFor(null)
@@ -969,7 +969,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const leaving = useRef(false)
   function leave(action: () => void, title: string) {
     if (busyGuard() || leaving.current) return
-    if (!desktop || !sessionsRef.current.some(item => !item.exited)) { leaveFiles(action, title); return }
+    if (!desktop || (!sessionsRef.current.some(item => !item.exited) && !dbUsed.current)) { leaveFiles(action, title); return }
     leaving.current = true
     void nothingStops(title, 'Leaving the project', 'Stop and leave', () => leaveFiles(action, title))
       .then(nothing => { leaving.current = false; if (nothing) leaveFiles(action, title) })
@@ -1026,21 +1026,31 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })
   }
 
-  /** Asks before something stops the programs that run: "Closing Still", "Leaving the project". Resolves to
-   *  whether nothing runs, so there was nothing to ask. */
+  /** The databases with an open transaction, which closing the project undoes. */
+  async function openTransactions() {
+    if (!desktop || !dbUsed.current) return []
+    return await invoke<string[] | null>('db_open_transactions').catch(() => null) ?? []
+  }
+
+  /** Asks before something stops the programs that run, or undoes open database transactions: "Closing
+   *  Still", "Leaving the project". Resolves to whether there was nothing to ask. */
   async function nothingStops(title: string, what: string, label: string, proceed: () => void) {
     // A terminal that doesn't answer must not hold this up: then its screen is judged instead.
-    const terminals = await busyTerminals(2000)
+    const [terminals, open] = await Promise.all([busyTerminals(2000), openTransactions()])
     const job = activeJob.current?.kind === 'run' ? activeJob.current : null
     const running = [...(job ? [{ label: 'Run', name: job.path ? fileName(job.path) : 'A program', place: '' }] : []), ...terminals.map(item => ({ ...item, place: ' in ' + item.label }))]
-    if (!running.length) return true
+    if (!running.length && !open.length) return true
     const [first] = running
     setDialog({
       title,
-      description: running.length > 1 ? 'Programs are still running. ' + what + ' stops them.'
-        : (first.name ? first.name + ' is' : 'Something may be') + ' still running' + first.place + '. ' + what + ' stops it.',
-      list: running.length > 1 ? running.map(item => item.label + ': ' + (item.name || 'a program, by the look of it')) : undefined,
-      label, action: proceed,
+      description: [
+        running.length > 1 ? 'Programs are still running. ' + what + ' stops them.'
+          : first ? (first.name ? first.name + ' is' : 'Something may be') + ' still running' + first.place + '. ' + what + ' stops it.' : '',
+        open.length > 1 ? 'Database transactions are still open. ' + what + ' undoes their changes. To keep them, run COMMIT in each first.'
+          : open.length ? 'A transaction is still open in ' + open[0] + '. ' + what + ' undoes its changes. To keep them, run COMMIT first.' : '',
+      ].filter(Boolean).join(' '),
+      list: running.length > 1 || open.length > 1 ? [...running.map(item => item.label + ': ' + (item.name || 'a program, by the look of it')), ...open.map(name => name + ': open transaction')] : undefined,
+      label: running.length ? label : label.replace('Stop', 'Undo'), action: proceed,
     })
     return false
   }
@@ -2665,6 +2675,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // ---- Database tab: stays mounted once opened, so SQL and results survive switching tabs ----
   const [dbFocus, setDbFocus] = useState<{ path: string; nonce: number } | null>(null)
   const [dbVisited, setDbVisited] = useState(false)
+  // Without the database panel no transaction can be open, so there's nothing to look up.
+  const dbUsed = useRef(false)
+  dbUsed.current = dbVisited
   // Closing the project undoes a database transaction that's still open, so its file isn't left locked.
   useEffect(() => () => { if (desktop) void invoke('db_undo_open').catch(() => {}) }, [])
   useEffect(() => { if (drawer === 'database') setDbVisited(true) }, [drawer])

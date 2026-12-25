@@ -283,7 +283,7 @@ export default function App() {
   const downloaded = useRef<Update | null>(null)
   const askRestart = async (update: Update) => {
     const work = await restart.look?.()
-    if (work && (work.files.length || work.running.length)) setRestarting(work)
+    if (work && (work.files.length || work.running.length || work.open.length)) setRestarting(work)
     else await updateNow(update, null, false)
   }
   const updateNow = async (update: Update, agreed: RestartWork | null, save: boolean) => {
