@@ -53,7 +53,7 @@ const look = EditorView.theme({
   '&': { backgroundColor: 'var(--editor)', color: 'var(--ink)', fontSize: 'var(--editor-font-size)', height: '100%' },
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: 'var(--editor-line-height)', fontFeatureSettings: 'var(--font-features)', fontVariantLigatures: 'var(--ligatures)', overflow: 'auto' },
-  '.cm-content': { padding: '20px 0 32px', caretColor: 'var(--ink)' },
+  '.cm-content': { padding: '20px 0 32px', caretColor: 'var(--ink)', '--line-guide': 'color-mix(in srgb, var(--ink) 13%, transparent)' },
   '.cm-line': { padding: '0 28px 0 14px' },
   '.cm-gutters': { backgroundColor: 'var(--editor)', color: 'var(--muted)', borderRight: '0', fontSize: 'calc(var(--editor-font-size) - 2px)' },
   '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 22px', minWidth: '46px', color: 'var(--line-number)' },
@@ -160,8 +160,7 @@ const look = EditorView.theme({
   '.cm-sticky': { position: 'absolute', top: '0', left: '0', right: '0', zIndex: '6', overflow: 'hidden', background: 'var(--editor-solid, var(--editor))', boxShadow: '0 1px 0 var(--line), 0 6px 12px -10px var(--shadow)', fontFamily: 'var(--font-mono)', lineHeight: 'var(--editor-line-height)' },
   '.cm-sticky-line': { position: 'relative', zIndex: '1', display: 'flex', alignItems: 'center', cursor: 'pointer', whiteSpace: 'pre', overflow: 'hidden', background: 'var(--editor-solid, var(--editor))' },
   '.cm-sticky-line:last-child': { zIndex: '0' },
-  '.cm-rulers': { position: 'absolute', top: '0', left: '0', width: '0', pointerEvents: 'none', zIndex: '0' },
-  '.cm-ruler': { position: 'absolute', top: '0', bottom: '0', width: '0', borderLeft: '1px solid color-mix(in srgb, var(--ink) 13%, transparent)' },
+  '.cm-size-probe': { position: 'absolute', top: '0', left: '0', visibility: 'hidden', pointerEvents: 'none', whiteSpace: 'pre' },
   '.cm-sticky-line:hover': { background: 'var(--hover)' },
   '.cm-sticky-number': { flex: 'none', boxSizing: 'border-box', width: 'var(--sticky-left)', paddingRight: '26px', textAlign: 'right', color: 'var(--muted)', fontSize: '0.86em' },
   '.cm-sticky-code': { paddingLeft: '14px', overflow: 'hidden', textOverflow: 'ellipsis' },
@@ -374,16 +373,26 @@ function configure(options: EditorOptions, path: string): Extension {
   ]
 }
 
-/** When the editor font size, line height or font changes (Settings, Ctrl+= / Ctrl+-), measure the lines again,
- *  as CodeMirror does once web fonts load. Otherwise the gutter and the current-line highlight keep the old
- *  line heights and drift away from the text. */
-const remeasureOnFont = ViewPlugin.fromClass(class {
-  constructor(readonly view: EditorView) { addEventListener('still-editor-font', this.refresh) }
-  refresh = () => {
-    (this.view as unknown as { viewState: { mustMeasureContent: boolean | 'refresh' } }).viewState.mustMeasureContent = 'refresh'
-    this.view.requestMeasure()
+/** CodeMirror keeps the line heights and character width it measured, and the gutter is drawn from them. When the
+ *  text's real size changes without it hearing of it (a font that loads late, Settings, Ctrl+= / Ctrl+-, an editor
+ *  shown again), the line numbers and the current-line highlight drift away from the text. A hidden line of text
+ *  in the editor's own font changes size with it, so the lines are measured again whenever that happens. */
+const remeasure = ViewPlugin.fromClass(class {
+  probe = document.createElement('div')
+  observer: ResizeObserver
+  constructor(readonly view: EditorView) {
+    this.probe.className = 'cm-size-probe'
+    this.probe.setAttribute('aria-hidden', 'true')
+    this.probe.textContent = '0'.repeat(20)
+    view.scrollDOM.appendChild(this.probe)
+    this.observer = new ResizeObserver(entries => {
+      // The editor or its text changed size: a plain measure is enough, and also draws the lines that came into view.
+      if (entries.some(entry => entry.target === this.probe)) (view as unknown as { viewState: { mustMeasureContent: boolean | 'refresh' } }).viewState.mustMeasureContent = 'refresh'
+      view.requestMeasure()
+    })
+    for (const element of [this.probe, view.contentDOM, view.scrollDOM]) this.observer.observe(element)
   }
-  destroy() { removeEventListener('still-editor-font', this.refresh) }
+  destroy() { this.observer.disconnect(); this.probe.remove() }
 })
 
 /** How wide this file's code is, for centring it when the sidebar is hidden (Settings → Appearance → Layout).
@@ -416,7 +425,7 @@ const codeWidth = ViewPlugin.fromClass(class {
   }
   apply() {
     const gutters = this.view.dom.querySelector<HTMLElement>('.cm-gutters')?.offsetWidth ?? 0
-    this.view.dom.style.setProperty('--code-width', Math.round(gutters + this.chars * this.view.defaultCharacterWidth + 12) + 'px')
+    this.view.dom.style.setProperty('--code-width', `calc(${gutters + 12}px + ${this.chars}ch)`)
   }
   destroy() { clearTimeout(this.timer) }
 })
@@ -488,34 +497,12 @@ const centerCaret = EditorState.transactionExtender.of(transaction => {
   return keyboard ? { effects: EditorView.scrollIntoView(transaction.newSelection.main.head, { y: 'center' }) } : null
 })
 
-/** Line guides: a thin vertical line at a column (80, 100, 120…), like other editors' rulers. */
-function lineGuides(columns: number[]) {
-  return ViewPlugin.fromClass(class {
-    dom: HTMLDivElement
-    constructor(readonly view: EditorView) {
-      this.dom = document.createElement('div')
-      this.dom.className = 'cm-rulers'
-      this.dom.setAttribute('aria-hidden', 'true')
-      view.scrollDOM.appendChild(this.dom)
-      this.measure()
-    }
-    update(update: ViewUpdate) { if (update.geometryChanged || update.docChanged) this.measure() }
-    measure() {
-      this.view.requestMeasure({
-        read: view => {
-          const content = view.contentDOM
-          const style = getComputedStyle(content.querySelector('.cm-line') ?? content)
-          return { left: content.offsetLeft + (parseFloat(style.paddingLeft) || 0), char: view.defaultCharacterWidth, height: Math.max(view.scrollDOM.clientHeight, content.offsetHeight) }
-        },
-        write: ({ left, char, height }) => {
-          this.dom.style.height = height + 'px'
-          this.dom.innerHTML = columns.map(column => `<div class="cm-ruler" style="left:${left + column * char}px" title="${column} characters"></div>`).join('')
-        },
-      })
-    }
-    destroy() { this.dom.remove() }
-  })
-}
+/** Line guides: a thin vertical line at a column (80, 100, 120…), like other editors' rulers. They are part of the
+ *  code's own background and placed in characters (ch), so they stay on their column while the code moves, when its
+ *  font changes, and out of sight when wrapped lines never reach that far. */
+const lineGuides = (columns: number[]) => EditorView.contentAttributes.of({
+  style: `background: ${columns.map(column => `linear-gradient(var(--line-guide), var(--line-guide)) calc(14px + ${column}ch) 0 / 1px 100% no-repeat`).join(', ')}`,
+})
 
 const indentGuides = ViewPlugin.fromClass(class {
   decorations: DecorationSet
@@ -525,7 +512,6 @@ const indentGuides = ViewPlugin.fromClass(class {
     const builder = new RangeSetBuilder<Decoration>()
     const doc = view.state.doc
     const unit = Math.max(1, getIndentUnit(view.state))
-    const charWidth = view.defaultCharacterWidth
     // The indentation a blank line takes: the smaller of the lines around it (looking a little way).
     const around = (number: number, step: 1 | -1) => {
       for (let at = number + step, seen = 0; at >= 1 && at <= doc.lines && seen < 200; at += step, seen++) {
@@ -544,7 +530,7 @@ const indentGuides = ViewPlugin.fromClass(class {
         if (levels > 0) {
           let decoration = cache.get(levels)
           if (!decoration) {
-            const xs = Array.from({ length: levels }, (_, index) => `calc(14px + ${((index + 1) * unit * charWidth).toFixed(2)}px)`)
+            const xs = Array.from({ length: levels }, (_, index) => `calc(14px + ${(index + 1) * unit}ch)`)
             decoration = Decoration.line({ attributes: { class: 'cm-guided', style: `background-image: ${xs.map(() => 'linear-gradient(var(--indent-guide), var(--indent-guide))').join(', ')}; background-size: ${xs.map(() => '1.5px 100%').join(', ')}; background-position: ${xs.map(x => x + ' 0').join(', ')}` } })
             cache.set(levels, decoration)
           }
@@ -818,7 +804,7 @@ function setup(): Extension {
   return [
     highlightSpecialChars(), history(), dropCursor(), EditorState.allowMultipleSelections.of(true),
     indentOnInput(), syntaxHighlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
-    crosshairCursor(), look, fadingScrollbars, remeasureOnFont, caretGuard, codeWidth,
+    crosshairCursor(), look, fadingScrollbars, remeasure, caretGuard, codeWidth,
     keymap.of([
       { key: 'F2', run: view => serverCommands.rename(view) || renameOccurrences(view) },
       { key: 'F12', run: view => { const handler = definitionHandlers.get(view); if (!handler) return false; handler(); return true } },
