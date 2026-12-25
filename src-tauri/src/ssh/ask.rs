@@ -142,7 +142,7 @@ impl Route {
     fn follow(&mut self, from: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>, depth: usize) {
         let hops = match (&from.proxyjump, &from.proxycommand) {
             (Some(jumps), _) => Some(jumps.split(',').map(|jump| if jump.starts_with("ssh://") { jump.to_owned() } else { format!("ssh://{jump}") }).collect()),
-            (None, Some(line)) => proxy_hops(line),
+            (None, Some(line)) => proxy_hops(line, &from.user),
             (None, None) => return,
         };
         let Some(hops) = hops.filter(|_| depth < 5) else {
@@ -169,8 +169,15 @@ impl Route {
     }
 }
 
+/// ssh options that change neither where a connection goes nor the name it is asked under.
+fn harmless_option(option: &str) -> bool {
+    let name = option.split('=').next().unwrap_or_default().to_ascii_lowercase();
+    option.contains('=')
+        && ["stricthostkeychecking", "userknownhostsfile", "connecttimeout", "serveraliveinterval", "serveralivecountmax", "loglevel", "identityfile", "identitiesonly", "forwardagent", "compression", "batchmode", "tcpkeepalive"].contains(&name.as_str())
+}
+
 /// The servers a proxy command signs in to. None when that isn't certain, as for a script.
-fn proxy_hops(line: &str) -> Option<Vec<String>> {
+fn proxy_hops(line: &str, remote_user: &str) -> Option<Vec<String>> {
     let plain = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "@._-:/\\".contains(c));
     let passes = |word: &str| matches!(word, "%h:%p" | "[%h]:%p" | "%h" | "%p");
     let mut words = line.split_whitespace().skip_while(|word| *word == "exec");
@@ -185,14 +192,17 @@ fn proxy_hops(line: &str) -> Option<Vec<String>> {
     }
     let (mut user, mut port, mut host) = (None, None, None);
     while let Some(word) = words.next() {
-        match word {
-            "-q" | "-T" | "-a" | "-x" | "-4" | "-6" => {}
+        let word = word.strip_prefix("%r@").map_or_else(|| word.to_owned(), |host| format!("{remote_user}@{host}"));
+        match word.as_str() {
+            "-q" | "-T" | "-a" | "-A" | "-x" | "-C" | "-4" | "-6" => {}
+            "-i" => { words.next()?; }
+            "-o" => { words.next().filter(|word| harmless_option(word))?; }
             "-W" => { words.next().filter(|word| passes(word))?; }
             "-l" => user = Some(words.next().filter(|word| plain(word))?),
             "-p" => port = Some(words.next().filter(|word| plain(word))?),
-            _ if host.is_none() && plain(word) && !word.starts_with('-') && !word.contains([':', '/', '\\']) => host = Some(word),
+            _ if host.is_none() && plain(&word) && !word.starts_with('-') && !word.contains([':', '/', '\\']) => host = Some(word.clone()),
             // What runs on the jump host: "nc %h %p".
-            _ if host.is_some() && matches!(word, "nc" | "netcat" | "ncat") => {
+            _ if host.is_some() && matches!(word.as_str(), "nc" | "netcat" | "ncat") => {
                 if !words.all(passes) { return None }
                 break;
             }
@@ -200,7 +210,11 @@ fn proxy_hops(line: &str) -> Option<Vec<String>> {
         }
     }
     let host = host?;
-    let user = if host.contains('@') { String::new() } else { user.map(|user| format!("{user}@")).unwrap_or_default() };
+    let user = match user {
+        Some(_) if host.contains('@') => return None,
+        Some(user) => format!("{user}@"),
+        None => String::new(),
+    };
     Some(vec![format!("ssh://{user}{host}{}", port.map(|port| format!(":{port}")).unwrap_or_default())])
 }
 
@@ -355,8 +369,11 @@ mod tests {
         let command = |line: &str| Route::new(&Destination { proxycommand: Some(line.into()), ..to("ann", "db") }, &resolve);
         assert_eq!(key("ann@db's password:", &command("ssh -W %h:%p same"), true), None);
         assert!(key("ann@db's password:", &command("ssh -W %h:%p bastion"), true).is_some());
-        for line in ["ssh -W %h:%p ann@same", "/usr/bin/ssh -q -l ann -p 2222 same nc %h %p", "ssh -o X=y -W %h:%p bastion", "ssh -W %h:%p \"bastion\"", "./jump.sh %h", "ssh -W %h:%p %r@bastion", "nc %h %p; ssh same", "ssh -J same -W %h:%p bastion"] {
+        for line in ["ssh -W %h:%p ann@same", "/usr/bin/ssh -q -l ann -p 2222 same nc %h %p", "ssh -o Port=2 -W %h:%p bastion", "ssh -l ann -W %h:%p bob@same", "ssh -W %h:%p %r@same", "ssh -W %h:%p \"bastion\"", "./jump.sh %h", "nc %h %p; ssh same", "ssh -J same -W %h:%p bastion"] {
             assert_eq!(key("ann@db's password:", &command(line), true), None, "{line}");
+        }
+        for line in ["ssh -A -i ~/.ssh/k -o StrictHostKeyChecking=no -W %h:%p bastion", "ssh -W %h:%p %r@bastion"] {
+            assert!(key("ann@db's password:", &command(line), true).is_some(), "{line}");
         }
         assert!(key("ann@db's password:", &command("nc -X 5 -x proxy:1080 %h %p"), true).is_some());
         assert_eq!(memory_key(&read("ann@db's password:"), true, &|| None), None, "unknown route");

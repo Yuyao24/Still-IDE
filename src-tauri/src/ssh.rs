@@ -606,7 +606,8 @@ fn bridge(app: &AppHandle) -> Option<(u16, String)> {
 /// Answers one authenticated request: fills in the saved password, or asks the person.
 fn answer_prompt(app: &AppHandle, request: PromptRequest, mut writer: std::net::TcpStream) {
     let answer = match (app.try_state::<Prompts>(), app.try_state::<Passwords>()) {
-        (Some(prompts), Some(passwords)) => answer_for(&prompts, &passwords, &request, route(app, &request.host), ask::names_askers(), &|event| {
+        // Not for a server that was removed meanwhile.
+        (Some(prompts), Some(passwords)) if find_host(&app.state::<Store>(), &request.host).is_ok() => answer_for(&prompts, &passwords, &request, route(app, &request.host), ask::names_askers(), &|event| {
             let _ = tauri::Emitter::emit(app, "ssh-prompt", event);
         }),
         _ => None,
@@ -741,6 +742,16 @@ fn apply_prompt_env(cmd: &mut Command, exe: Option<PathBuf>, relay: Option<(u16,
             // No helper to run: point at one that can't exist, so each prompt simply fails.
             cmd.env("SSH_ASKPASS", std::env::temp_dir().join("still-askpass-unavailable"));
             None
+        }
+    }
+}
+
+/// Refuses what an attempt still asks after its ssh was stopped: the ssh signing in to a jump host is
+/// a process of its own, and only notices a little later.
+fn end_attempt(app: &AppHandle, attempt: &Option<String>) {
+    if let (Some(attempt), Some(prompts)) = (attempt, app.try_state::<Prompts>()) {
+        if let Ok(mut attempts) = prompts.attempts.lock() {
+            attempts.entry(attempt.clone()).or_default().cancelled = true;
         }
     }
 }
@@ -1429,6 +1440,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
     let mut stderr = child.stderr.take().unwrap();
     let Some(child) = workers.track(child) else { return Err(NotStarted::Unavailable) };
     if !workers.set_current(&host.id, &child, before) {
+        end_attempt(app, &attempt);
         child.end(Some(&workers));
         return Err(failed(CLOSED.into()));
     }
@@ -1508,12 +1520,14 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
         }
         return Ok(Worker { child, stdin, replies, next: 1, _seat: link.seat });
     }
+    let was_cancelled = cancelled(app, &attempt);
+    end_attempt(app, &attempt);
     child.end(Some(&workers));
     if workers.closings(&host.id) != before {
         return Err(failed(CLOSED.into()));
     }
     let stderr = errors.lock().map(|text| text.clone()).unwrap_or_default();
-    if cancelled(app, &attempt) {
+    if was_cancelled {
         Err(failed("Login cancelled.".into()))
     } else if workers.is_stopping() {
         Err(NotStarted::Unavailable)
@@ -1607,7 +1621,7 @@ fn exec_or(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>
     if closings() != before {
         return Err(Failed::connection(CLOSED));
     }
-    exec_once(app, host, script, input, timeout)
+    exec_once(app, host, script, input, timeout, before)
 }
 
 /// Forget a server's connection (after a password change or when it is removed).
@@ -1628,7 +1642,7 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
 }
 
 /// Run a short script on the server with a one-off ssh command.
-fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> std::result::Result<Vec<u8>, Failed> {
+fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64, before: u64) -> std::result::Result<Vec<u8>, Failed> {
     let closing = || Failed::connection("Still is closing.");
     let workers = app.try_state::<Workers>().ok_or_else(closing)?;
     if workers.is_stopping() {
@@ -1663,10 +1677,12 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
         if let Some(status) = child.try_wait() {
             break status;
         }
-        if workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
+        let closed = workers.closings(&host.id) != before;
+        if closed || workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
+            end_attempt(app, &attempt);
             let stopping = workers.is_stopping();
             child.end(Some(&workers));
-            return Err(if stopping { closing() } else { Failed::command("The server took too long to answer.") });
+            return Err(if stopping { closing() } else if closed { Failed::connection(CLOSED) } else { Failed::command("The server took too long to answer.") });
         }
         thread::sleep(Duration::from_millis(15));
     };
@@ -2568,7 +2584,7 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
         let args = own_args(&host)?;
         let mut cmd = command(program(), &std::env::temp_dir());
         cmd.args(&args).args(["-N", "-o", "ExitOnForwardFailure=yes", "-L", &format!("127.0.0.1:{local}:127.0.0.1:{remote_port}"), "--"]).arg(destination(&host));
-        use_prompts(&app, &mut cmd, &host);
+        let attempt = use_prompts(&app, &mut cmd, &host);
         let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(err)?;
         // Ready once the local end accepts connections (the login may ask for a password first).
         let started = std::time::Instant::now();
@@ -2577,6 +2593,12 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
                 let mut text = String::new();
                 if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut text); }
                 return Err(format!("Could not forward port {remote_port}: {}", explain(&text).message));
+            }
+            if workers.closings(&host_id) != before {
+                end_attempt(&app, &attempt);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CLOSED.into());
             }
             if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], local)), Duration::from_millis(200)).is_ok() { break }
             if started.elapsed() > Duration::from_secs(90) { let _ = child.kill(); let _ = child.wait(); return Err("The server took too long to answer.".into()) }
