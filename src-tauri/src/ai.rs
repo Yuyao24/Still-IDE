@@ -116,7 +116,7 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
             cmd.args(["-c", &command_line]);
             cmd
         };
-        cmd.stdin(Stdio::null());
+        cmd.stdin(Stdio::null()).envs(crate::git_account::terminal_env(root));
         // The limit covers the whole command: programs it leaves behind that keep its output open are
         // waited for only until then, and are stopped with it.
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(120).clamp(5, 900));

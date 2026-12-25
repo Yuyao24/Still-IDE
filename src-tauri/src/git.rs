@@ -1,4 +1,5 @@
 use crate::{
+    git_account,
     process::{check, command, Jobs},
     trust,
     workspace::{err, relative, resolve, root, Result},
@@ -19,6 +20,7 @@ pub(crate) fn git(cwd: &Path) -> Command {
         command.args(["-c", "core.fsmonitor=false"]);
         trust::confine(&mut command, cwd);
     }
+    git_account::with_helper(&mut command);
     command.arg("--literal-pathspecs").env("GIT_TERMINAL_PROMPT", "0");
     command
 }
@@ -176,7 +178,7 @@ fn on_a_server(address: &str) -> bool {
 
 /// What `git config --list --show-scope -z` printed: whether each setting is the person's own (and not
 /// the project's), its key and its value.
-fn entries(listing: &str) -> impl Iterator<Item = (bool, &str, &str)> {
+pub(crate) fn entries(listing: &str) -> impl Iterator<Item = (bool, &str, &str)> {
     let mut fields = listing.split_terminator('\0');
     std::iter::from_fn(move || {
         let (scope, entry) = (fields.next()?, fields.next()?);
@@ -378,6 +380,7 @@ pub struct GitStatus {
 pub async fn git_status(root_path: String) -> Result<GitStatus> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        git_account::refresh(&cwd);
         let output = background_git(&cwd)
             .args(["rev-parse", "--show-prefix"])
             .output()
@@ -558,6 +561,7 @@ pub fn git_action(
                     .map(str::trim)
                     .filter(|message| !message.is_empty())
                     .ok_or("Enter a commit message.")?;
+                git_account::commit_as(&mut cmd, &cwd);
                 cmd.args(["commit", "-m", message]);
             }
             "push" => {
@@ -805,6 +809,7 @@ pub async fn git_stash(root_path: String, action: String, index: Option<u32>, me
         match action.as_str() {
             "push" => {
                 let mut cmd = acting_git(&cwd, false, &[])?;
+                git_account::commit_as(&mut cmd, &cwd);
                 cmd.args(["stash", "push", "--include-untracked"]);
                 if let Some(message) = message.as_deref().map(str::trim).filter(|value| !value.is_empty()) { cmd.args(["-m", message]); }
                 let before = commit_at(&cwd, "refs/stash");
@@ -1064,30 +1069,50 @@ pub async fn git_commit_detail(root_path: String, hash: String) -> Result<Commit
 pub struct GitIdentity {
     name: String,
     email: String,
-    helper: String,
+    /// The name and signing are in git's global settings, for commits outside Still too.
+    everywhere: bool,
 }
 
-fn global_git() -> Command {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let mut command = command("git", &home);
+/// Git outside any project, without anything of Still's.
+pub(crate) fn plain_git() -> Command {
+    let mut command = command("git", &home_dir());
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
-fn global_value(key: &str) -> String {
+/// Git outside any project, with the credential helper that has the sign-in.
+pub(crate) fn global_git() -> Command {
+    let mut command = plain_git();
+    git_account::with_helper(&mut command);
+    command
+}
+
+pub(crate) fn global_value(key: &str) -> String {
     global_git().args(["config", "--global", "--get", key]).output().ok().filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default()
 }
 
-/// Who commits are made as (git's global user.name and user.email), and which credential helper keeps passwords.
-#[tauri::command]
-pub async fn git_identity() -> Result<GitIdentity> {
-    tauri::async_runtime::spawn_blocking(|| Ok(GitIdentity { name: global_value("user.name"), email: global_value("user.email"), helper: global_value("credential.helper") }))
-        .await
-        .map_err(err)?
+fn identity_now() -> GitIdentity {
+    let account = git_account::account();
+    let (name, email) = account.shown();
+    GitIdentity { name, email, everywhere: account.everywhere() }
 }
 
-fn credential(action: &str, input: &str) -> Result<()> {
+/// Who commits made in Still are made as, and whether that goes for all of git.
+#[tauri::command]
+pub async fn git_identity() -> Result<GitIdentity> {
+    tauri::async_runtime::spawn_blocking(identity_now).await.map_err(err)
+}
+
+/// Uses the name and signing for every commit on this computer, or only for those made in Still.
+/// Only the main window may do this.
+#[tauri::command]
+pub async fn git_identity_everywhere(webview: tauri::Webview, everywhere: bool) -> Result<GitIdentity> {
+    crate::ai_http::main_window_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || git_account::set_everywhere(everywhere).map(|()| identity_now())).await.map_err(err)?
+}
+
+pub(crate) fn credential(action: &str, input: &str) -> Result<()> {
     use std::io::Write;
     let mut child = global_git().args(["credential", action]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(err)?;
     child.stdin.take().ok_or("Couldn't talk to git.")?.write_all(input.as_bytes()).map_err(err)?;
@@ -1096,34 +1121,26 @@ fn credential(action: &str, input: &str) -> Result<()> {
 }
 
 /// Signs git in to a GitHub account: commits are made with this name and email, and pushes to
-/// github.com use the token, which git's own credential helper keeps (the system's credential store).
+/// github.com use the token, which git's own credential helper keeps (the system's credential store,
+/// or without one the place the person chose: `keep`).
 /// Only the main window may do this (Step 9).
 #[tauri::command]
-pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>) -> Result<()> {
+pub async fn github_account_set(webview: tauri::Webview, login: String, name: String, email: String, token: Option<String>, keep: Option<git_account::Keep>) -> Result<()> {
     // Wiped when dropped, whether or not the window may do this.
     let token = token.map(zeroize::Zeroizing::new);
     crate::ai_http::main_window_only(&webview)?;
-    github_account_store(login, name, email, token).await
+    github_account_store(login, name, email, token, keep).await
 }
 
 /// What `github_account_set` does, for Rust callers (the GitHub sign-in in ai_http.rs).
-pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>) -> Result<()> {
+pub(crate) async fn github_account_store(login: String, name: String, email: String, token: Option<zeroize::Zeroizing<String>>, keep: Option<git_account::Keep>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         if name.trim().is_empty() || email.trim().is_empty() || email.contains('\n') || name.contains('\n') { return Err("A name and an email are needed.".into()) }
-        check(global_git().args(["config", "--global", "user.name", name.trim()]).output().map_err(err)?)?;
-        check(global_git().args(["config", "--global", "user.email", email.trim()]).output().map_err(err)?)?;
         if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
             if token.contains('\n') || login.contains('\n') { return Err("That token doesn't look right.".into()) }
-            // Without a helper git keeps nothing: use the system's usual one.
-            if global_value("credential.helper").is_empty() {
-                let helper = if cfg!(windows) { "manager" } else if cfg!(target_os = "macos") { "osxkeychain" } else { "store" };
-                check(global_git().args(["config", "--global", "credential.helper", helper]).output().map_err(err)?)?;
-            }
-            credential("reject", "protocol=https\nhost=github.com\n\n").ok();
-            let input = zeroize::Zeroizing::new(format!("protocol=https\nhost=github.com\nusername={}\npassword={}\n\n", login.trim(), token.trim()));
-            credential("approve", &input)?;
+            git_account::sign_in(login.trim(), token.trim(), keep)?;
         }
-        Ok(())
+        git_account::set_identity(name.trim(), email.trim())
     })
     .await
     .map_err(err)?
@@ -1134,7 +1151,7 @@ pub(crate) async fn github_account_store(login: String, name: String, email: Str
 #[tauri::command]
 pub async fn github_account_clear(webview: tauri::Webview) -> Result<()> {
     crate::ai_http::main_window_only(&webview)?;
-    tauri::async_runtime::spawn_blocking(|| credential("reject", "protocol=https\nhost=github.com\n\n")).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(git_account::sign_out).await.map_err(err)?
 }
 
 // ---- Signed commits ----------------------------------------------------------------------------------
@@ -1187,7 +1204,7 @@ fn protect_failed(reason: &str) -> String {
     format!("Couldn't restrict who can read the signing key file ({reason}), so Still didn't turn signing on or change your git settings.")
 }
 
-fn home_dir() -> std::path::PathBuf {
+pub(crate) fn home_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
@@ -1226,12 +1243,18 @@ fn public_key_only(text: &str) -> String {
 }
 
 fn signing_now() -> Signing {
-    let key = global_value("user.signingkey");
-    let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
+    let (key, enabled) = match git_account::account().own_signing() {
+        Some(key) => (key.to_owned(), !key.is_empty()),
+        None => {
+            let key = global_value("user.signingkey");
+            let enabled = global_value("commit.gpgsign") == "true" && global_value("gpg.format") == "ssh" && !key.is_empty();
+            (key, enabled)
+        }
+    };
     Signing { enabled, public_key: if key.is_empty() { String::new() } else { signing_key_text(&key) }, github: String::new(), verified: String::new(), protection: protection_now(&key) }
 }
 
-/// Makes Still's signing key if there isn't one, and has git sign every commit with it. Returns the public key.
+/// Makes Still's signing key if there isn't one, and has git sign commits with it. Returns the public key.
 fn signing_enable() -> Result<String> {
     signing_enable_with(crate::key_protect::protect)
 }
@@ -1257,9 +1280,7 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
     let key = std::fs::read_to_string(&public).map_err(err)?.trim().to_string();
     if !key.starts_with("ssh-ed25519 ") { return Err("The signing key couldn't be read.".into()) }
     let path = public.to_string_lossy().replace('\\', "/");
-    for (name, value) in [("gpg.format", "ssh"), ("user.signingkey", path.as_str()), ("commit.gpgsign", "true")] {
-        check(global_git().args(["config", "--global", name, value]).output().map_err(err)?)?;
-    }
+    git_account::set_signing(&path)?;
     Ok(key)
 }
 
@@ -1270,6 +1291,9 @@ fn signing_enable_with(protect: impl Fn(&Path) -> std::result::Result<(), String
 pub(crate) fn github_account_token() -> std::result::Result<Option<zeroize::Zeroizing<String>>, ()> {
     credential_fill(credential_fill_command(), CREDENTIAL_LIMIT)
 }
+
+/// Whether git has a sign-in for github.com. Err: it couldn't be asked or didn't answer.
+pub(crate) fn credential_kept() -> std::result::Result<bool, ()> { github_account_token().map(|token| token.is_some()) }
 
 /// How long git (and any credential helper it starts) may take to answer.
 const CREDENTIAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1721,7 +1745,7 @@ pub async fn git_signing_set(webview: tauri::Webview, enable: bool, title: Strin
     crate::ai_http::main_window_only(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         if !enable {
-            check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().map_err(err)?)?;
+            git_account::set_signing("")?;
             return Ok(signing_now());
         }
         let key = signing_enable()?;
@@ -1769,19 +1793,50 @@ pub async fn git_signing_check(webview: tauri::Webview, login: Option<String>) -
 }
 
 #[cfg(test)]
-mod signing_tests {
+pub(crate) mod signing_tests {
     use super::*;
 
-    /// These tests change HOME and git's global settings for the process: one at a time.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How many tests are using the process's own HOME, or -1 while one test has changed it. Git reads
+    /// the settings there, and on Windows it can't while another test's git is writing them.
+    static HOME_USERS: (std::sync::Mutex<i32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    /// For a test that runs git with the HOME there is: none changes it while this is held. A test may
+    /// hold more than one.
+    pub(crate) struct UsualHome(());
+
+    impl UsualHome {
+        pub(crate) fn hold() -> Self { count_home(|users| *users >= 0, 1); UsualHome(()) }
+    }
+
+    impl Drop for UsualHome {
+        fn drop(&mut self) { count_home(|_| true, -1); }
+    }
+
+    /// While HOME is changed, for one test at a time.
+    struct ChangedHome;
+
+    impl ChangedHome {
+        fn hold() -> Self { count_home(|users| *users == 0, -1); ChangedHome }
+    }
+
+    impl Drop for ChangedHome {
+        fn drop(&mut self) { count_home(|_| true, 1); }
+    }
+
+    fn count_home(ready: impl Fn(&i32) -> bool, change: i32) {
+        let (users, changed) = &HOME_USERS;
+        let mut users = changed.wait_while(users.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), |users| !ready(users)).unwrap_or_else(|poisoned| poisoned.into_inner());
+        *users += change;
+        changed.notify_all();
+    }
 
     /// Runs `body` with a fresh home folder (its path has a space, as in "C:\\Users\\First Last")
     /// and git reading only that home's global settings. Restores everything afterwards.
-    fn with_home(name: &str, body: impl FnOnce(&Path)) {
-        let _lock = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub(crate) fn with_home(name: &str, body: impl FnOnce(&Path)) {
+        let _changed = ChangedHome::hold();
         let home = std::env::temp_dir().join(format!("still signing {name} {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(home.join(".still-test")).unwrap();
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "USERPROFILE", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "GIT_CONFIG_COUNT"].iter().map(|key| (*key, std::env::var_os(key))).collect();
         std::env::set_var("HOME", &home);
         std::env::remove_var("USERPROFILE");
@@ -1816,7 +1871,10 @@ mod signing_tests {
         git(&["config", "user.email", "test@example.com"]);
         std::fs::write(home.join("allowed"), format!("test@example.com {key}\n")).unwrap();
         git(&["config", "gpg.ssh.allowedSignersFile", &home.join("allowed").to_string_lossy()]);
-        git(&["commit", "-q", "--allow-empty", "-m", "signed"]);
+        let mut commit = global_git();
+        commit.current_dir(&repo);
+        git_account::commit_as(&mut commit, &repo);
+        check(commit.args(["commit", "-q", "--allow-empty", "-m", "signed"]).output().unwrap()).unwrap();
         git(&["log", "-1", "--format=%G?"]).trim() == "G"
     }
 
@@ -1965,8 +2023,9 @@ mod signing_tests {
         assert_eq!(signing_enable().unwrap(), key);
         // A commit made now is signed with it, and verifies against it.
         assert!(signed_commit_verifies(home, &key));
+        assert_eq!(git_signing_settings(), [const { String::new() }; 3], "git's own settings stay as they are");
         // Turning it off stops signing.
-        check(global_git().args(["config", "--global", "commit.gpgsign", "false"]).output().unwrap()).unwrap();
+        git_account::set_signing("").unwrap();
         assert!(!signing_now().enabled);
 
         // The upload: a stand-in for GitHub's API answers as it would.
@@ -2481,6 +2540,7 @@ mod project_program_tests {
     struct Repo {
         dir: PathBuf,
         ran: PathBuf,
+        _home: super::signing_tests::UsualHome,
     }
 
     impl Drop for Repo {
@@ -2493,7 +2553,7 @@ mod project_program_tests {
         fn new(name: &str) -> Self {
             let base = std::env::temp_dir().join(format!("still-git-programs-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
-            let repo = Repo { dir: base.join("project"), ran: base.join("ran") };
+            let repo = Repo { dir: base.join("project"), ran: base.join("ran"), _home: super::signing_tests::UsualHome::hold() };
             make(&repo.dir);
             repo
         }
@@ -3121,6 +3181,7 @@ mod kept_work_tests {
         base: PathBuf,
         dir: PathBuf,
         server: PathBuf,
+        _home: super::signing_tests::UsualHome,
     }
 
     impl Drop for Clone {
@@ -3155,6 +3216,7 @@ mod kept_work_tests {
 
     impl Clone {
         fn new(name: &str) -> Self {
+            let home = super::signing_tests::UsualHome::hold();
             let base = std::env::temp_dir().join(format!("still-kept-work-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             let (server, dir) = (base.join("server"), base.join("project"));
@@ -3169,7 +3231,7 @@ mod kept_work_tests {
             own(&dir);
             // A restricted folder may not fetch from this computer.
             trust::trust_for_test(&dir);
-            Clone { base, dir, server }
+            Clone { base, dir, server, _home: home }
         }
 
         fn root(&self) -> String {

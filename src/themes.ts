@@ -52,6 +52,23 @@ export function luminance(hex: string) {
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
+export function contrast(a: string, b: string) {
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+  return (light + .05) / (dark + .05)
+}
+
+/** The colour, moved toward the text colour (and past it, if need be) until it reads well on the background: 4.5:1. */
+export function readable(color: string, ink: string, background: string) {
+  const furthest = luminance(background) > .18 ? '#000000' : '#ffffff'
+  for (const [from, to] of [[color, ink], [ink, furthest]]) {
+    for (let amount = 0; amount <= 20; amount++) {
+      const next = amount ? mix(from, to, amount / 20) : from
+      if (contrast(next, background) >= 4.5) return next
+    }
+  }
+  return furthest
+}
+
 export type ResolvedColors = Required<ThemeColors>
 
 export function resolve(theme: Theme): { colors: ResolvedColors; terminal: Required<TerminalColors> } {
@@ -118,8 +135,12 @@ export function applySyntax(theme: Theme) {
 
 /** A theme as CSS variables: for the whole app, or for a picture of it in another theme. */
 export function themeVariables(theme: Theme): Record<string, string> {
+  const { colors } = resolve(theme)
   return {
-    ...Object.fromEntries(Object.entries(resolve(theme).colors).map(([key, value]) => ['--' + kebab(key), value])),
+    // Small text that has to stay readable in every theme: line numbers, and the caption on a chosen card.
+    '--line-number': readable(colors.muted, colors.ink, colors.editor),
+    '--caption': readable(colors.secondary, colors.ink, colors.accentFill),
+    ...Object.fromEntries(Object.entries(colors).map(([key, value]) => ['--' + kebab(key), value])),
     '--comment-style': theme.italicComments === false ? 'normal' : 'italic',
   }
 }

@@ -22,8 +22,23 @@ export interface SshHost {
   identityFile?: string | null; jump?: string | null; forwards: string[]; remotePath?: string | null; lastUsed?: number | null; source: 'saved' | 'config'
 }
 export interface SshOverview { saved: SshHost[]; imported: SshHost[]; client: string | null }
-export interface SearchMatch { path: string; line: number; column: number; preview: string }
-export interface SearchResult { matches: SearchMatch[]; files: number; truncated: boolean }
+/** 20,000 */
+export const count = (value: number) => value.toLocaleString('en-US')
+
+export interface SearchMatch { path: string; line: number; column: number; preview: string; /** Characters of the line before the preview. */ skipped?: number }
+export interface SearchResult {
+  matches: SearchMatch[]; files: number; truncated: boolean
+  /** How many files it went through; not known for a server. */
+  scanned?: number
+  /** Where to go on, if it stopped before the end of the project. */
+  rest?: unknown
+  /** Text files left out because of their size. */
+  large?: string[]
+}
+/** Goes on where a search stopped, or searches only these files, whatever their size. */
+export type SearchMore = { rest: unknown } | { only: string[] }
+/** Part of the project's files, and where to go on for the others. */
+export interface Walked { files: string[]; rest: unknown }
 export interface SearchOptions { regex: boolean; caseSensitive: boolean; wholeWord: boolean; /** Only in this folder of the project. */ folder?: string }
 export interface Branches { current: string | null; local: string[]; remote: string[] }
 export interface Commit { hash: string; subject: string; author: string; when: string }
@@ -306,7 +321,11 @@ export interface FileSystem {
   /** Copies a file or folder; never overwrites. */
   copy: (from: string, to: string) => Promise<void>
   remove: (path: string) => Promise<void>
-  search: (query: string, options: SearchOptions) => Promise<SearchResult>
+  search: (query: string, options: SearchOptions, more?: SearchMore) => Promise<SearchResult>
+  /** The project's files a part at a time, on from an earlier part's `rest` (null: from the start). */
+  find: (rest: unknown, limit: number) => Promise<Walked>
+  /** How many to ask for at once, where asking often is slow. */
+  findPage?: number
 }
 
 /** The assistant's file access, all decided in Rust (agent.rs). Not available in the browser preview. */
@@ -348,6 +367,12 @@ export function fileSystem(workspace: Workspace): FileSystem {
       copy: (from, to) => call('ssh_fs', { op: 'copy', path: from, target: to }),
       remove: path => call('ssh_fs', { op: 'delete', path, target: null }),
       search: (query, options) => call('ssh_search', { query, ...options }),
+      find: async (rest, limit) => {
+        const skip = typeof rest === 'number' ? rest : 0
+        const [files, more] = await call<[string[], boolean]>('ssh_find_files', { skip, limit })
+        return { files, rest: more ? skip + limit : null }
+      },
+      findPage: 100_000,
     }
   }
   if (desktop) return {
@@ -363,7 +388,8 @@ export function fileSystem(workspace: Workspace): FileSystem {
     rename: (from, to) => invoke('rename_path', { rootPath, from, to }),
     copy: (from, to) => invoke('copy_path', { rootPath, from, to }),
     remove: path => invoke('delete_path', { rootPath, path }),
-    search: (query, options) => invoke('search_workspace', { rootPath, query, ...options }),
+    search: (query, options, more) => invoke('search_workspace', { rootPath, query, ...options, ...more }),
+    find: (rest, limit) => invoke('find_files', { rootPath, rest, limit }),
   }
   const write = (files: Record<string, string>) => localStorage.setItem(key, JSON.stringify(files))
   return {
@@ -398,6 +424,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
       write(files)
     },
     remove: async path => { const files = disk(); delete files[path]; write(files) },
+    find: async () => ({ files: Object.keys(disk()), rest: null }),
     search: async (query, options) => {
       const matches: SearchMatch[] = []
       let pattern: RegExp
@@ -412,7 +439,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
           if (found) matches.push({ path, line: index + 1, column: found.index + 1, preview: line.trimEnd().slice(0, 240) })
         })
       }
-      return { matches, files: new Set(matches.map(item => item.path)).size, truncated: false }
+      return { matches, files: new Set(matches.map(item => item.path)).size, truncated: false, scanned: Object.keys(disk()).length }
     },
   }
 }

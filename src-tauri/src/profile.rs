@@ -1,6 +1,6 @@
 //! Profiling Python files: the program runs as usual (output, input, the Stop button) while a
-//! sampler records the main thread's call stack about every millisecond. The stacks come back as
-//! JSON for the flame graph. Sampling keeps the overhead small and shows whole call paths.
+//! sampler records the main thread's call stack about every other millisecond. The stacks come back as
+//! JSON for the flame graph. Sampling costs about a fifth more time and shows whole call paths.
 use crate::{
     process::{command, parse_args, python, Jobs},
     workspace::{relative, resolve, root, Result},

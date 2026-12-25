@@ -10,6 +10,7 @@ import { api, desktop } from './bridge'
 import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
+import type { Notify } from './notices'
 
 interface Pull { number: number; title: string; user: { login: string }; head: { ref: string }; base: { ref: string }; created_at: string; updated_at: string; draft: boolean; body: string | null; html_url: string; comments?: number }
 interface PullFile { filename: string; status: string; additions: number; deletions: number; patch?: string }
@@ -65,7 +66,7 @@ function PatchView({ patch }: { patch: string }) {
   return <pre className="pr-patch">{patch.split('\n').map((line, index) => <span key={index} className={line.startsWith('@@') ? 'is-hunk' : line.startsWith('+') ? 'is-add' : line.startsWith('-') ? 'is-del' : ''}>{line + '\n'}</span>)}</pre>
 }
 
-export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: (message: unknown) => void; onCheckout: (number: number) => Promise<void>; onLink: (url: string) => void }) {
+export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: Notify; onCheckout: (number: number) => Promise<void>; onLink: (url: string) => void }) {
   const [repo, setRepo] = useState<{ owner: string; repo: string } | null | undefined>(undefined)
   const [pulls, setPulls] = useState<Pull[] | null>(null)
   const [error, setError] = useState('')
@@ -94,7 +95,7 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
     if (!picked || !repo) return
     setFiles(null); setComments(null)
     let live = true
-    void github<PullFile[]>(prPaths.files(repo, picked.number)).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify(problem) } })
+    void github<PullFile[]>(prPaths.files(repo, picked.number)).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify.fail(problem) } })
     void github<Comment[]>(prPaths.comments(repo, picked.number)).then(list => { if (live) setComments(list) }).catch(() => { if (live) setComments([]) })
     return () => { live = false }
   }, [picked?.number])
@@ -114,7 +115,7 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
       // Only add it to the list on screen if that's still this pull request's conversation.
       if (shown.current === number) setComments(previous => [...(previous ?? []), comment])
       setReply('', number)
-    } catch (problem) { notify(problem) } finally { setBusy(false) }
+    } catch (problem) { notify.fail(problem) } finally { setBusy(false) }
   }
 
   return <>

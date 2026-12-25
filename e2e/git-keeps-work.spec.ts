@@ -26,7 +26,7 @@ async function checkOut(page: Page) {
 test('a pull request isn’t checked out over unsaved changes', async ({ page }) => {
   await typeAtEnd(page, 'mine')
   await checkOut(page)
-  await expect(page.getByText('Save or close modified files before switching branches.')).toBeVisible()
+  await expect(page.locator('.toast').getByText('Save or close modified files before switching branches.')).toBeVisible()
   expect(await calls(page, 'git_checkout_pr')).toBe(0)
 })
 
@@ -38,7 +38,7 @@ for (const [button, message] of [['Update', 'The 2 commits that aren’t in it a
     await expect(dialog).toContainText('your branch pr-7 has 2 commits that aren’t in it')
     expect('a.py' in await disk(page)).toBe(true)
     await dialog.getByRole('button', { name: button, exact: true }).click()
-    await expect(page.getByText(message)).toBeVisible()
+    await expect(page.locator('.toast').getByText(message)).toBeVisible()
     await expect(page.locator('.tab')).toHaveCount(1)
   })
 }
@@ -55,14 +55,14 @@ test('cancelling leaves the branch as it was', async ({ page }) => {
 test('a stash isn’t brought back over unsaved changes', async ({ page }) => {
   await typeAtEnd(page, 'mine')
   await palette(page, 'Git: bring back the latest stash')
-  await expect(page.getByText('Save or close modified files before bringing back a stash.')).toBeVisible()
+  await expect(page.locator('.toast').getByText('Save or close modified files before bringing back a stash.')).toBeVisible()
   expect(await calls(page, 'git_stash')).toBe(0)
 })
 
 test('a stash that conflicts says so, and the open file shows both versions', async ({ page }) => {
   await page.evaluate(() => { window.fail('git_stash', 'The stash conflicts with your files in a.py.'); window.disk['a.py'] = '<<<<<<< Updated upstream\n'; window.modified += 1000 })
   await palette(page, 'Git: bring back the latest stash')
-  await expect(page.getByText('The stash conflicts with your files in a.py.')).toBeVisible()
+  await expect(page.locator('.toast').getByText('The stash conflicts with your files in a.py.')).toBeVisible()
   await expectText(page, '<<<<<<< Updated upstream\n')
   await expect(content(page)).toBeVisible()
 })
