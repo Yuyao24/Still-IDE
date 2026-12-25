@@ -237,6 +237,7 @@ pub fn debug_start(
     pause_on: Option<String>,
 ) -> Result<()> {
     let cwd = root(&root_path)?;
+    crate::trust::require(&cwd)?;
     let file = resolve(&cwd, &path)?;
     relative(&path)?;
     let args = parse_args(args)?;

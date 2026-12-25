@@ -1,8 +1,8 @@
 //! Persistent application state: the projects folder, the list of projects
 //! opened from elsewhere, saved SSH servers, and the frontend's settings blob.
 //!
-//! Everything lives in a single `config.json` inside the app config directory,
-//! so the uninstaller knows exactly what to remove.
+//! Everything lives in a single `config.json` inside the app config directory
+//! (the trusted folders have a file of their own beside it, see trust.rs), so the uninstaller knows exactly what to remove.
 
 use crate::workspace::{err, Result};
 use serde::{Deserialize, Serialize};

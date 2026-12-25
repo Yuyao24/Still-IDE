@@ -97,8 +97,8 @@ const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk',
  *  older text can't overwrite newer text (see conflicts.ts). `theirs`: other versions waiting for a
  *  choice, shown in a banner; `onResolve` keeps one (null keeps the text on screen). `registerFlush`
  *  lets the editor collect edits still waiting for the debounce before it saves, closes or replaces. */
-export function Notebook({ text, path, rootPath, canRun, why, onChange, tabId, theirs, onResolve, registerFlush }: {
-  text: string; path: string; rootPath: string; canRun: boolean; why?: string; onChange: (text: string, base: string) => void
+export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, tabId, theirs, onResolve, registerFlush }: {
+  text: string; path: string; rootPath: string; canRun: boolean; /** Asked before Python starts. */ allow?: () => Promise<boolean>; why?: string; onChange: (text: string, base: string) => void
   tabId?: string; theirs?: Theirs[]; onResolve?: (keep: string | null) => void; registerFlush?: (tabId: string, flush: () => void) => () => void
 }) {
   const parsed = useMemo(() => parse(text), [text])
@@ -209,6 +209,7 @@ export function Notebook({ text, path, rootPath, canRun, why, onChange, tabId, t
 
   async function ensureKernel() {
     if (kernel === 'idle' || kernel === 'busy') return true
+    if (allow && !await allow()) return false
     setKernel('starting')
     try { setVersion(await invoke<string>('notebook_start', { rootPath, path, id })); setKernel('idle'); return true }
     catch (error) { setKernel('dead'); setVersion(String(error)); return false }
