@@ -13,7 +13,7 @@ import { findUpdate } from './updates'
 import { updateProblem } from './updateProblem'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
-import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
+import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, currentModel, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
 import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
 import { themeSlots, uniqueName } from './customTheme'
 import { DeleteTheme, ThemeWindow } from './ThemeWindow'
@@ -886,7 +886,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
   const [draft, setDraft] = useState('')
   const [message, setMessage] = useState('')
   const [models, setModels] = useState<string[]>(info.models)
-  const model = settings.compatModels[provider] || info.models[0]
+  const model = currentModel(provider, settings.compatModels[provider]) || info.models[0]
   const load = () => { void keys.status(provider).then(saved => saved ? compatModels(provider).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
   useEffect(() => { void keys.status(provider).then(value => { setHasKey(value); if (value) load() }).catch(() => setHasKey(false)) }, [provider])
   return <section className="settings-group">
@@ -917,6 +917,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
 function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   const { settings, update } = useSettings()
   const provider = settings.aiCompleteProvider
+  const model = currentModel(provider, settings.aiCompleteModel)
   // With a key saved for OpenAI, Gemini, DeepSeek or Kimi, list the models that key can use.
   const [fetched, setFetched] = useState<{ provider: string; models: string[] } | null>(null)
   useEffect(() => {
@@ -938,8 +939,8 @@ function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
         update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
       }}>{providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></div>
     <div className="setting-row"><span className="setting-text"><span>Suggestion model</span><small>Smaller models answer faster, which matters more here than in chat.</small></span>
-      <select className="field" style={{ width: 240 }} aria-label="Suggestion model" value={settings.aiCompleteModel} onChange={event => update({ aiCompleteModel: event.target.value })}>
-        {!choices.some(choice => choice.id === settings.aiCompleteModel) && <option value={settings.aiCompleteModel}>{settings.aiCompleteModel || 'Choose a model'}</option>}
+      <select className="field" style={{ width: 240 }} aria-label="Suggestion model" value={model} onChange={event => update({ aiCompleteModel: event.target.value })}>
+        {!choices.some(choice => choice.id === model) && <option value={model}>{model || 'Choose a model'}</option>}
         {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
       </select></div>
   </section>
