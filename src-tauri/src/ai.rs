@@ -12,6 +12,10 @@ use std::{
     io::Read,
     path::Path,
     process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::{Duration, Instant},
 };
 
@@ -98,9 +102,60 @@ fn tail(text: String, limit: usize) -> String {
     format!("…(earlier output cut)…\n{}", &text[start..])
 }
 
+/// The assistant's commands that are running, so that quitting can stop them.
+struct Running(Mutex<Vec<Arc<AtomicBool>>>);
+
+static RUNNING: Running = Running(Mutex::new(Vec::new()));
+
+impl Running {
+    fn list(&self) -> MutexGuard<'_, Vec<Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self) -> Listed<'_> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.list().push(stop.clone());
+        Listed { running: self, stop }
+    }
+
+    /// Asks every command to stop, and waits a moment until they have: what they started outlives
+    /// Still on macOS and Linux if Still is gone first. Commands started later aren't affected.
+    fn stop_all(&self) {
+        let asked = self.list().clone();
+        for stop in &asked {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && self.list().iter().any(|stop| asked.iter().any(|other| Arc::ptr_eq(stop, other))) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// One command's place in the list, for as long as it runs.
+struct Listed<'a> {
+    running: &'a Running,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.running.list().retain(|stop| !Arc::ptr_eq(stop, &self.stop));
+    }
+}
+
+/// Stops the assistant's commands when Still quits.
+pub fn stop_commands() {
+    RUNNING.stop_all();
+}
+
 /// Runs a shell command in the project folder (only after the person approved it in the chat).
 #[tauri::command]
 pub async fn ai_run_command(root_path: String, command_line: String, timeout_secs: Option<u64>) -> Result<CommandResult> {
+    run_command(&RUNNING, root_path, command_line, timeout_secs).await
+}
+
+async fn run_command(running: &'static Running, root_path: String, command_line: String, timeout_secs: Option<u64>) -> Result<CommandResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&root_path);
         if !root.is_dir() {
@@ -120,9 +175,14 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
         // The limit covers the whole command: programs it leaves behind that keep its output open are
         // waited for only until then, and are stopped with it.
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(120).clamp(5, 900));
+        // Listed before it starts, so that quitting can't miss it.
+        let listed = running.add();
         let tree = Tree::spawn(piped(&mut cmd)).map_err(err)?;
         let read = |mut output: Output| { let mut bytes = Vec::new(); let _ = output.read_to_end(&mut bytes); bytes };
-        let ended = supervise(tree, || Instant::now() > deadline, || {}, read, read);
+        let ended = supervise(tree, || listed.stop.load(Ordering::Relaxed) || Instant::now() > deadline, || {}, read, read);
+        if ended.stopped && listed.stop.load(Ordering::Relaxed) {
+            return Err("The command was stopped because Still is closing.".into());
+        }
         Ok(CommandResult {
             code: ended.code,
             stdout: tail(String::from_utf8_lossy(&ended.stdout).into_owned(), 30000),
@@ -168,6 +228,36 @@ mod command_tests {
         let (result, took) = run("echo out; echo problem >&2; exit 4");
         assert!(took < Duration::from_secs(4), "took {took:?}");
         assert_eq!((result.code, result.timed_out, result.stdout.as_str(), result.stderr.as_str()), (Some(4), false, "out\n", "problem\n"));
+    }
+
+    #[test]
+    fn quitting_stops_a_running_command_and_what_it_started() {
+        // Its own list, so the commands of tests running at the same time are left alone.
+        static HERE: Running = Running(Mutex::new(Vec::new()));
+        crate::trust::trust_for_test(&std::env::temp_dir());
+        let file = std::env::temp_dir().join(format!("still-ai-quit-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let line = format!("sleep 25 & echo $! > '{}'; wait", file.display());
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        let command = std::thread::spawn(move || tauri::async_runtime::block_on(run_command(&HERE, root, line, Some(60))));
+        let end = Instant::now() + Duration::from_secs(10);
+        let child = loop {
+            let pid = std::fs::read_to_string(&file).unwrap_or_default();
+            if pid.ends_with('\n') { break pid }
+            assert!(Instant::now() < end, "the command didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let asked = Instant::now();
+        HERE.stop_all();
+        assert!(asked.elapsed() < Duration::from_secs(3), "gave up waiting");
+        assert_child_gone(&child);
+        assert!(command.join().unwrap().is_err_and(|error| error.contains("closing")));
+        assert!(HERE.list().is_empty());
+        let _ = std::fs::remove_file(&file);
+        // With nothing running there is nothing to wait for.
+        let asked = Instant::now();
+        HERE.stop_all();
+        assert!(asked.elapsed() < Duration::from_secs(1));
     }
 
     /// The last line printed is the child's process id.

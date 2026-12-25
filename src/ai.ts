@@ -76,6 +76,57 @@ export interface Events {
   text: (delta: string) => void
   thinking: (delta: string) => void
   tool: (call: { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }) => void
+  /** Why the reply ended before it was finished, for the person (the conversation can go on). */
+  note: (text: string) => void
+}
+
+/** How many times one message may go back to the model with tool results. */
+const MAX_STEPS = { claude: 24, others: 16 }
+const stepLimitNote = (steps: number) => `The assistant stopped here because it reached its limit of ${steps} steps for one message. Send “continue” to let it go on.`
+const cutOffNote = (name: string) => `This reply is incomplete: the connection to ${name} dropped before it was finished. Send “continue”, or ask again.`
+const LENGTH_NOTE = 'This reply is incomplete: it reached the model’s length limit. Send “continue” for the rest.'
+/** Stands in the history for a reply that was cut off before it said anything. */
+const NOTHING_SAID = '(The reply was cut off.)'
+
+const isAbort = (error: unknown) => error instanceof Error && error.name === 'AbortError'
+/** A request that never got an answer, in words. The browser's own ("Failed to fetch") name neither
+ *  the cause nor the provider. */
+function unreachable(name: string, error: unknown) {
+  if (isAbort(error)) return error
+  const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof TypeError || message.startsWith('Couldn\'t reach the provider')) return new Error(`Couldn’t reach ${name}. Check your internet connection and try again.`)
+  if (message === 'The provider didn\'t answer in time.') return new Error(`${name} didn’t answer in time. Try again in a moment.`)
+  return error
+}
+/** "OpenAI answered 500", with the provider's own detail if it gave one, and what to do about it. */
+function answered(name: string, status: number, suffix = '') {
+  const said = `${name} answered ${status}${suffix}`.replace(/\.$/, '')
+  if (status >= 500) return new Error(`${said}. That is a problem at ${name}, not in Still. Try again in a moment.`)
+  if (status === 404) return new Error(`${said}. The model may not be available to you. Choose another in Settings → AI.`)
+  return new Error(suffix ? said : `${said}. It didn’t accept the request. Try a new chat, or another model in Settings → AI.`)
+}
+
+/** The lines of a streamed answer, the last one included when no line break follows it. A connection
+ *  that drops ends the lines; whoever reads them knows the answer's end mark is missing. */
+async function* streamedLines(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      let part
+      try { part = await reader.read() } catch (error) {
+        if (signal.aborted || isAbort(error)) throw error
+        break
+      }
+      if (part.done) break
+      buffer += decoder.decode(part.value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop()!
+      for (const line of lines) yield line.trim()
+    }
+    if (buffer.trim()) yield buffer.trim()
+  } finally { void reader.cancel().catch(() => {}) }
 }
 
 // The Anthropic SDK is large, so it loads the first time Claude is asked rather than with the app.
@@ -585,28 +636,55 @@ export async function askClaude(options: { settings: AiSettings; mode: Mode; his
     messages,
     stream: true,
     thread: false,
-    max_iterations: 24,
+    max_iterations: MAX_STEPS.claude,
     ...fallback,
   }, { signal: options.signal })
 
   let last: Anthropic.Beta.BetaMessage | null = null
   let wrote = false
+  /** What the history keeps of a reply that ended early. */
+  let ending: Anthropic.Beta.BetaContentBlockParam[] | null = null
   for await (const stream of runner) {
-    let fresh = true
-    for await (const event of stream) {
-      if (event.type === 'content_block_delta') {
-        // Text from separate steps starts on a new paragraph.
-        if (event.delta.type === 'text_delta') { events.text((fresh && wrote ? '\n\n' : '') + event.delta.text); fresh = false; wrote = true }
-        else if (event.delta.type === 'thinking_delta') events.thinking(event.delta.thinking)
+    let fresh = true, started = false, finished = false, said = ''
+    try {
+      for await (const event of stream) {
+        started = true
+        if (event.type === 'message_stop') finished = true
+        if (event.type === 'content_block_delta') {
+          // Text from separate steps starts on a new paragraph.
+          if (event.delta.type === 'text_delta') { events.text((fresh && wrote ? '\n\n' : '') + event.delta.text); fresh = false; wrote = true; said += event.delta.text }
+          else if (event.delta.type === 'thinking_delta') events.thinking(event.delta.thinking)
+        }
       }
+    } catch (error) {
+      // Only a connection that dropped mid-reply is a cut-off; an error Anthropic reported is shown as one.
+      if (options.signal.aborted || !started || (error instanceof Client.APIError && !(error instanceof Client.APIConnectionError))) throw error
+    }
+    if (options.signal.aborted) throw abortError()
+    if (started && !finished) {
+      // Its tool calls are never run, and neither they nor its unsigned thinking can be sent back.
+      events.note(cutOffNote('Anthropic'))
+      ending = [{ type: 'text', text: said.trim() ? said : NOTHING_SAID }]
+      break
     }
     last = await stream.finalMessage()
     // A cut-off tool call could pass validation, and a refusal can end mid-call: stop instead of running either.
     if (last.stop_reason === 'max_tokens' && last.content.some(block => block.type === 'tool_use')) throw new Error('The reply was cut off in the middle of a tool call. Try asking for a smaller step.')
-    if (last.stop_reason === 'refusal') { events.text('\n\n(Claude declined to continue with this request.)'); break }
+    if (last.stop_reason === 'max_tokens' || last.stop_reason === 'model_context_window_exceeded') events.note(LENGTH_NOTE)
+    if (last.stop_reason === 'refusal') {
+      events.text('\n\n(Claude declined to continue with this request.)')
+      // A tool call without its result would make the next request fail.
+      const kept = last.content.filter(block => block.type !== 'tool_use')
+      ending = kept.length ? kept : [{ type: 'text', text: '(Declined.)' }]
+      break
+    }
   }
+  if (!ending && (last?.stop_reason === 'tool_use' || last?.stop_reason === 'pause_turn')) events.note(stepLimitNote(MAX_STEPS.claude))
   const history = [...runner.params.messages] as ClaudeHistory
-  if (last && history.at(-1)?.role !== 'assistant') history.push({ role: 'assistant', content: last.content })
+  if (ending) {
+    if (history.at(-1)?.role === 'assistant') history.pop()
+    history.push({ role: 'assistant', content: ending })
+  }
   // Stored without approved contents, exact copies or this chat's thinking (see Redactor).
   return redactClaude(redactor, history, 'store').messages
 }
@@ -662,11 +740,17 @@ export function explain(error: unknown) {
     if (error instanceof A.PermissionDeniedError) return 'This API key is not allowed to use that model.'
     if (error instanceof A.NotFoundError) return 'That model is not available to this API key.'
     if (error instanceof A.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
-    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + safeDetail(error.message)
-    if (error instanceof A.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
-    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + safeDetail(error.message)
+    // The SDK's own message is the status and the whole JSON answer; Anthropic's sentence is inside it.
+    const detail = (failure: { error?: unknown; message: string }) => safeDetail((failure.error as { error?: { message?: unknown } } | undefined)?.error?.message) || safeDetail(failure.message)
+    if (error instanceof A.APIUserAbortError) return 'Stopped.'
+    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + detail(error)
+    if (error instanceof A.APIConnectionError) return 'Couldn’t reach Anthropic. Check your internet connection and try again.'
+    // An error in the middle of a reply has no status.
+    if (error instanceof A.APIError && (error.status === 529 || error.type === 'overloaded_error')) return 'Anthropic is too busy right now. Wait a moment and try again.'
+    if (error instanceof A.APIError) return answered('Anthropic', error.status ?? 500, ': ' + detail(error)).message
   }
-  if (error instanceof Error && error.name === 'AbortError') return 'Stopped.'
+  if (isAbort(error)) return 'Stopped.'
+  if (error instanceof TypeError && /fetch|load failed|network/i.test(error.message)) return 'Couldn’t reach the AI provider. Check your internet connection and try again.'
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -689,34 +773,35 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: OllamaMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
-  for (let round = 0; round < 16; round++) {
+  for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactOllama(redactor, messages, 'request')
     const response = await fetchForAi(settings.ollamaUrl.replace(/\/$/, '') + '/api/chat', {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: options.signal,
       body: JSON.stringify({ model: settings.ollamaModel, messages: outgoing.messages, tools, stream: true }),
+    }).catch(error => {
+      if (options.signal.aborted || isAbort(error)) throw error
+      throw new Error(`Couldn’t reach Ollama at ${settings.ollamaUrl}. Start Ollama, or check its address in Settings → AI.`)
     })
-    if (!response.ok || !response.body) throw new Error('Ollama answered ' + response.status + '. Is the model pulled and does it support tools?')
+    if (!response.ok || !response.body) throw await ollamaError(settings.ollamaModel, response)
     redactor.markDelivered(outgoing.carried)
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = '', content = ''
+    let content = '', finished = false, tooLong = false
     const calls: NonNullable<OllamaMessage['tool_calls']> = []
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newline
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).trim()
-        buffer = buffer.slice(newline + 1)
-        if (!line) continue
-        const chunk = JSON.parse(line) as { message?: { content?: string; thinking?: string; tool_calls?: typeof calls }; error?: string }
-        if (chunk.error) throw new Error(chunk.error)
-        if (chunk.message?.thinking) events.thinking(chunk.message.thinking)
-        if (chunk.message?.content) { events.text((!content && round > 0 ? '\n\n' : '') + chunk.message.content); content += chunk.message.content }
-        if (chunk.message?.tool_calls) calls.push(...chunk.message.tool_calls)
-      }
+    for await (const line of streamedLines(response.body, options.signal)) {
+      let chunk: { message?: { content?: string; thinking?: string; tool_calls?: typeof calls }; error?: string; done?: boolean; done_reason?: string }
+      try { chunk = JSON.parse(line) } catch { continue }
+      if (chunk.error) throw new Error('Ollama reported a problem: ' + safeDetail(chunk.error))
+      if (chunk.message?.thinking) events.thinking(chunk.message.thinking)
+      if (chunk.message?.content) { events.text((!content && round > 0 ? '\n\n' : '') + chunk.message.content); content += chunk.message.content }
+      if (chunk.message?.tool_calls) calls.push(...chunk.message.tool_calls)
+      if (chunk.done) { finished = true; tooLong = chunk.done_reason === 'length' }
     }
+    if (!finished) {
+      // Whatever it was about to do is not done.
+      events.note(cutOffNote('Ollama'))
+      messages.push({ role: 'assistant', content: content || NOTHING_SAID })
+      return redactOllama(redactor, messages, 'store').messages
+    }
+    if (tooLong && !calls.length) events.note(LENGTH_NOTE)
     messages.push({ role: 'assistant', content, tool_calls: calls.length ? calls : undefined })
     if (!calls.length) return redactOllama(redactor, messages, 'store').messages
     for (const call of calls) {
@@ -730,7 +815,20 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
       if (toolContext.approved) redactor.approve(message, toolContext.approved.path, toolContext.approved.contents)
     }
   }
+  events.note(stepLimitNote(MAX_STEPS.others))
   return redactOllama(redactor, messages, 'store').messages
+}
+
+async function ollamaError(model: string, response: Response) {
+  if (response.status === 404) {
+    await discard(response)
+    return new Error(`Ollama doesn’t have the model “${model}”. Get it with “ollama pull ${model}”, or choose another in Settings → AI.`)
+  }
+  const body = await readErrorBody(response)
+  let detail = ''
+  try { detail = 'text' in body ? safeDetail((JSON.parse(body.text) as { error?: unknown }).error) : '' } catch { /* not JSON */ }
+  if (/does not support tools/i.test(detail)) return new Error(`The model “${model}” can’t use tools, which the assistant needs. Choose another in Settings → AI.`)
+  return answered('Ollama', response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
 // ---- GitHub Models -------------------------------------------------------------------
@@ -806,10 +904,10 @@ export async function discard(response: Response) {
 }
 
 export async function githubModels(): Promise<GithubModel[]> {
-  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() })
+  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() }).catch(error => { throw unreachable('GitHub', error) })
   if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
-  if (!response.ok) throw new Error('GitHub answered ' + response.status)
+  if (!response.ok) throw answered('GitHub', response.status)
   const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
   return body.filter(model => !model.supported_output_modalities || model.supported_output_modalities.includes('text'))
     .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
@@ -818,10 +916,10 @@ export async function githubModels(): Promise<GithubModel[]> {
 /** The models an OpenAI-compatible provider offers the saved key (GET /models). */
 export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
   if (provider === 'github') return (await githubModels()).map(model => model.id)
-  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) })
+  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) }).catch(error => { throw unreachable(compatible[provider].label, error) })
   if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
-  if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
+  if (!response.ok) throw answered(compatible[provider].label, response.status)
   const body = await response.json() as { data?: { id: string }[] }
   return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
 }
@@ -841,7 +939,7 @@ async function compatError(provider: CompatibleProvider, response: Response) {
   const inBrackets = (text: string) => ' (' + text + ')'
   if (response.status === 402) return new Error(name + ': the account has no credit left.' + errorSuffix(body, detail, inBrackets))
   if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + errorSuffix(body, detail, inBrackets))
-  return new Error(name + ' answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
+  return answered(name, response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
@@ -856,7 +954,7 @@ async function githubError(response: Response) {
   const inBrackets = (text: string) => ' (' + text + ')'
   if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + errorSuffix(body, detail, inBrackets))
   if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + errorSuffix(body, detail, inBrackets))
-  return new Error('GitHub Models answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
+  return answered('GitHub Models', response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
 /** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
@@ -868,47 +966,49 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: ChatMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
-  for (let round = 0; round < 16; round++) {
+  const label = compatible[provider].label
+  for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactCompat(redactor, messages, 'request')
     const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
       method: 'POST', headers: compatHeaders(provider), signal: options.signal,
       body: JSON.stringify({ model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
-    })
+    }).catch(error => { throw unreachable(label, error) })
     if (!response.ok || !response.body) throw await compatError(provider, response)
     redactor.markDelivered(outgoing.carried)
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = '', content = ''
+    let content = '', finished = false, tooLong = false
     const calls: { id: string; name: string; arguments: string }[] = []
-    for (let finished = false; !finished;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newline
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).trim()
-        buffer = buffer.slice(newline + 1)
-        if (!line.startsWith('data:')) continue
-        const data = line.slice(5).trim()
-        if (data === '[DONE]') { finished = true; break }
-        let chunk: { choices?: { delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
-        try { chunk = JSON.parse(data) } catch { continue }
-        if (chunk.error) throw new Error(safeDetail(chunk.error.message) || compatible[provider].label + ' returned an error.')
-        const delta = chunk.choices?.[0]?.delta
-        if (!delta) continue
-        if (delta.reasoning_content) events.thinking(delta.reasoning_content)
-        if (delta.content) { events.text((!content && round > 0 ? '\n\n' : '') + delta.content); content += delta.content }
-        for (const call of delta.tool_calls ?? []) {
-          const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
-          if (call.id) slot.id = call.id
-          if (call.function?.name) slot.name += call.function.name
-          if (call.function?.arguments) slot.arguments += call.function.arguments
-        }
+    for await (const line of streamedLines(response.body, options.signal)) {
+      if (!line.startsWith('data:')) continue
+      const data = line.slice(5).trim()
+      if (data === '[DONE]') { finished = true; break }
+      let chunk: { choices?: { finish_reason?: string | null; delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
+      try { chunk = JSON.parse(data) } catch { continue }
+      if (chunk.error) throw new Error(label + ' reported a problem: ' + (safeDetail(chunk.error.message) || 'it gave no details. Try again in a moment.'))
+      const choice = chunk.choices?.[0]
+      if (choice?.finish_reason) { finished = true; tooLong = choice.finish_reason === 'length' }
+      const delta = choice?.delta
+      if (!delta) continue
+      if (delta.reasoning_content) events.thinking(delta.reasoning_content)
+      if (delta.content) { events.text((!content && round > 0 ? '\n\n' : '') + delta.content); content += delta.content }
+      for (const call of delta.tool_calls ?? []) {
+        const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
+        if (call.id) slot.id = call.id
+        if (call.function?.name) slot.name += call.function.name
+        if (call.function?.arguments) slot.arguments += call.function.arguments
       }
+    }
+    if (!finished) {
+      // Whatever it was about to do is not done.
+      events.note(cutOffNote(label))
+      messages.push({ role: 'assistant', content: content || NOTHING_SAID })
+      return redactCompat(redactor, messages, 'store').messages
     }
     const made = calls.filter(Boolean)
     messages.push({ role: 'assistant', content: content || null, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
-    if (!made.length) return redactCompat(redactor, messages, 'store').messages
+    if (!made.length) {
+      if (tooLong) events.note(LENGTH_NOTE)
+      return redactCompat(redactor, messages, 'store').messages
+    }
     for (const call of made) {
       const spec = specs.find(item => item.name === call.name)
       let input: Record<string, unknown> = {}
@@ -920,6 +1020,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
       if (toolContext.approved) redactor.approve(call.id, toolContext.approved.path, toolContext.approved.contents)
     }
   }
+  events.note(stepLimitNote(MAX_STEPS.others))
   return redactCompat(redactor, messages, 'store').messages
 }
 

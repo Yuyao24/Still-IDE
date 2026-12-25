@@ -288,6 +288,7 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 let _ = app.state::<terminal::TerminalState>().stop(None);
                 let _ = app.state::<process::Jobs>().stop_for_quit();
+                ai::stop_commands();
                 app.state::<lsp::Servers>().stop_all();
                 app.state::<notebook::Kernels>().stop_all();
                 app.state::<ssh::Forwards>().stop_all();
