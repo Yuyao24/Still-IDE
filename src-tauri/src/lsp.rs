@@ -4,6 +4,7 @@
 //! The protocol itself (initialize, completion, hover, rename…) is handled in the frontend.
 use crate::{
     process::command,
+    process_tree::Tree,
     tools::find,
     workspace::{err, root, Result},
 };
@@ -12,14 +13,15 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    process::{ChildStdin, Stdio},
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct Server {
     stdin: Arc<Mutex<ChildStdin>>,
-    child: Child,
+    /// The server and every program it started (a wrapper's node or Java, a build): dropping it stops them all.
+    tree: Tree,
     name: String,
 }
 
@@ -28,22 +30,8 @@ pub struct Servers(Mutex<HashMap<String, Server>>);
 
 impl Servers {
     pub fn stop_all(&self) {
-        if let Ok(mut map) = self.0.lock() {
-            for (_, mut server) in map.drain() {
-                kill(&mut server.child);
-            }
-        }
+        if let Ok(mut map) = self.0.lock() { map.clear(); }
     }
-}
-
-fn kill(child: &mut Child) {
-    // Servers started through a .cmd wrapper run node underneath; stop the whole tree.
-    #[cfg(windows)]
-    {
-        let _ = command("taskkill", Path::new(".")).args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[derive(Serialize)]
@@ -113,7 +101,7 @@ pub fn lsp_start(app: AppHandle, servers: State<Servers>, root_path: String, lan
     {
         let mut map = servers.0.lock().map_err(err)?;
         if let Some(server) = map.get_mut(&id) {
-            if matches!(server.child.try_wait(), Ok(None)) {
+            if !server.tree.exited() {
                 return Ok(Some(Started { id, name: server.name.clone() }));
             }
             map.remove(&id);
@@ -131,7 +119,7 @@ pub fn lsp_start(app: AppHandle, servers: State<Servers>, root_path: String, lan
 pub fn running(servers: &Servers, id: &str) -> Option<Started> {
     let mut map = servers.0.lock().ok()?;
     let server = map.get_mut(id)?;
-    if matches!(server.child.try_wait(), Ok(None)) { return Some(Started { id: id.to_owned(), name: server.name.clone() }) }
+    if !server.tree.exited() { return Some(Started { id: id.to_owned(), name: server.name.clone() }) }
     map.remove(id);
     None
 }
@@ -140,10 +128,10 @@ pub fn running(servers: &Servers, id: &str) -> Option<Started> {
 /// `seat` is its place on a shared SSH connection, kept until it ends.
 pub fn spawn(app: &AppHandle, servers: &Servers, id: String, name: &str, mut cmd: std::process::Command, seat: Option<crate::ssh::Seat>) -> Result<Started> {
     let app = app.clone();
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
-    let stdout = child.stdout.take().ok_or("The language server has no output.")?;
-    let stderr = child.stderr.take();
-    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("The language server takes no input.")?));
+    let mut tree = Tree::spawn(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(err)?;
+    let stdout = tree.child.stdout.take().ok_or("The language server has no output.")?;
+    let stderr = tree.child.stderr.take();
+    let stdin = Arc::new(Mutex::new(tree.child.stdin.take().ok_or("The language server takes no input.")?));
     let log = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = stderr {
         let log = log.clone();
@@ -187,11 +175,12 @@ pub fn spawn(app: &AppHandle, servers: &Servers, id: String, name: &str, mut cmd
         }
         let text = log.lock().map(|text| text.clone()).unwrap_or_default();
         let _ = events.emit("lsp-exit", Exited { id: reader_id.clone(), log: text.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n") });
-        if let Ok(mut map) = events.state::<Servers>().0.lock() {
-            if map.get_mut(&reader_id).is_some_and(|server| !matches!(server.child.try_wait(), Ok(None))) { map.remove(&reader_id); }
-        }
+        let ended = events.state::<Servers>().0.lock().ok().and_then(|mut map| {
+            if map.get_mut(&reader_id).is_some_and(|server| server.tree.exited()) { map.remove(&reader_id) } else { None }
+        });
+        drop(ended);
     });
-    servers.0.lock().map_err(err)?.insert(id.clone(), Server { stdin, child, name: name.to_owned() });
+    servers.0.lock().map_err(err)?.insert(id.clone(), Server { stdin, tree, name: name.to_owned() });
     Ok(Started { id, name: name.to_owned() })
 }
 
@@ -206,11 +195,12 @@ pub fn lsp_send(servers: State<Servers>, id: String, message: String) -> Result<
 
 #[tauri::command]
 pub fn lsp_stop(servers: State<Servers>, id: String) -> Result<()> {
-    if let Some(mut server) = servers.0.lock().map_err(err)?.remove(&id) {
-        // Ask politely first; the frontend has already sent shutdown/exit when it could.
+    if let Some(server) = servers.0.lock().map_err(err)?.remove(&id) {
+        // Ask politely first; the frontend has already sent shutdown/exit when it could. Then it and
+        // whatever it left running are stopped.
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
-            if matches!(server.child.try_wait(), Ok(None)) { kill(&mut server.child); }
+            drop(server);
         });
     }
     Ok(())

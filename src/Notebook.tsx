@@ -1,7 +1,7 @@
 // Jupyter notebooks (.ipynb): code and Markdown cells, run one at a time in a Python kernel that
 // keeps its variables between cells. Outputs (text, tables, images, errors) are saved back into
 // the notebook, so it opens the same in Jupyter, VS Code or Colab.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { undoDepth } from '@codemirror/commands'
@@ -52,7 +52,26 @@ function serialize(book: Book) {
   }, null, 1) + '\n'
 }
 
-function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: string; onChange: (text: string) => void; keys: { key: string; run: () => boolean }[]; onFocus: () => void; autoFocus?: boolean }) {
+/** Tells cells when they come near the part of the notebook on screen, and when they are far from it again. */
+class Nearby {
+  private observer?: IntersectionObserver
+  private cells = new Map<Element, (near: boolean) => void>()
+  constructor(private scroller: RefObject<HTMLElement | null>) {}
+  watch(element: Element, tell: (near: boolean) => void) {
+    if (typeof IntersectionObserver === 'undefined') { tell(true); return () => {} }
+    this.observer ??= new IntersectionObserver(entries => { for (const entry of entries) this.cells.get(entry.target)?.(entry.isIntersecting) }, { root: this.scroller.current, rootMargin: '1000px 0px' })
+    this.cells.set(element, tell)
+    this.observer.observe(element)
+    return () => { this.cells.delete(element); this.observer?.unobserve(element) }
+  }
+}
+
+/** One cell's text. Only cells near the screen (or in use) have a real editor: hundreds of them make a large
+ *  notebook slow. The others show their text in the same place and size, and `states` keeps their editor's
+ *  state, so undo and the caret are still there when they come back. */
+function CellEditor({ id, value, onChange, keys, onFocus, autoFocus, early, nearby, states }: { id: string; value: string; onChange: (text: string) => void; keys: { key: string; run: () => boolean }[]; onFocus: () => void; autoFocus?: boolean
+  /** Near the start: has its editor from the first moment. */ early: boolean; nearby: Nearby; states: Map<string, EditorState> }) {
+  const box = useRef<HTMLDivElement>(null)
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
   const latest = useRef({ onChange, keys, onFocus })
@@ -60,25 +79,39 @@ function CellEditor({ value, onChange, keys, onFocus, autoFocus }: { value: stri
   // Set while the cell follows outside text, so that change isn't reported back as the person's edit
   // (CodeMirror calls update listeners synchronously inside dispatch).
   const syncing = useRef(false)
-  useEffect(() => {
-    if (!host.current) return
+  const [near, setNear] = useState(early)
+  const [used, setUsed] = useState(Boolean(autoFocus))
+  const takeFocus = useRef(Boolean(autoFocus))
+  const kept = useRef<EditorState | null>(null)
+  const real = near || used
+  useEffect(() => box.current ? nearby.watch(box.current, setNear) : undefined, [nearby])
+  useLayoutEffect(() => {
+    if (!real || !host.current) return
     const editor = new EditorView({
       parent: host.current,
-      state: EditorState.create({ doc: value, extensions: cellExtensions('cell.py', text => { if (!syncing.current) latest.current.onChange(text) }, ['Shift-Enter', 'Mod-Enter', 'Alt-Enter', 'Escape'].map(key => ({ key, run: () => latest.current.keys.find(item => item.key === key)?.run() ?? false })), () => latest.current.onFocus()) }),
+      state: kept.current ?? EditorState.create({ doc: value, extensions: cellExtensions('cell.py', text => { if (!syncing.current) latest.current.onChange(text) }, ['Shift-Enter', 'Mod-Enter', 'Alt-Enter', 'Escape'].map(key => ({ key, run: () => latest.current.keys.find(item => item.key === key)?.run() ?? false })), () => latest.current.onFocus()) }),
     })
     view.current = editor
-    if (autoFocus) editor.focus()
-    return () => { editor.destroy(); view.current = null }
-  }, [])
+    states.delete(id)
+    if (takeFocus.current) { takeFocus.current = false; editor.focus() }
+    return () => { kept.current = editor.state; states.set(id, editor.state); view.current = null; editor.destroy() }
+  }, [real])
   // Text changed from outside (cleared, undone elsewhere): follow it.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = view.current
     if (!editor || editor.state.doc.toString() === value) return
     syncing.current = true
     try { editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value }, annotations: Transaction.addToHistory.of(false) }) }
     finally { syncing.current = false }
-  }, [value])
-  return <div className="nb-editor" ref={host} />
+  }, [value, real])
+  return <div className="nb-editor" ref={box} onFocus={() => setUsed(true)} onBlur={event => {
+    // Another window in front leaves the caret where it is.
+    if (!event.currentTarget.contains(event.relatedTarget) && !event.currentTarget.contains(document.activeElement)) setUsed(false)
+  }}>
+    {real ? <div key="editor" ref={host} />
+      // Reached with Tab from a long cell: becomes the editor, with the caret in it. (The last line needs something in it to have a height.)
+      : <div key="text" className="nb-text" tabIndex={0} role="textbox" aria-multiline="true" onFocus={() => { takeFocus.current = true }}>{value + (value === '' || value.endsWith('\n') ? '\u200b' : '')}</div>}
+  </div>
 }
 
 /** Outputs over `longOutput` lines show their first and last lines; the notebook file keeps all of them. */
@@ -112,7 +145,7 @@ function TextOutput({ text: whole, className, lead, onOpen }: { text: string; cl
   </div>
 }
 
-function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string) => void }) {
+const OutputView = memo(function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string) => void }) {
   if (output.output_type === 'stream') return <TextOutput className={'nb-out nb-stream' + (output.name === 'stderr' ? ' is-err' : '')} text={joined(output.text)} onOpen={onOpen} />
   if (output.output_type === 'error') return <TextOutput className="nb-out nb-error" lead={output.ename} text={(output.evalue ? ': ' + output.evalue : '') + (output.traceback.length ? '\n' + output.traceback.map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n') : '')} onOpen={onOpen} />
   const data = output.data
@@ -121,7 +154,55 @@ function OutputView({ output, onOpen }: { output: Output; onOpen?: (text: string
   if (data['text/html']) return <div className="nb-out nb-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(joined(data['text/html'])) }} />
   if (data['text/markdown']) return <div className="nb-out nb-html doc-markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(joined(data['text/markdown'])) }} />
   return <TextOutput className="nb-out nb-result" text={joined(data['text/plain'])} onOpen={onOpen} />
+})
+
+/** What a cell can ask of the notebook. */
+interface CellActions {
+  current: (index: number) => void; run: (cell: Cell) => void; edit: (cellId: string) => void; change: (cellId: string, change: (cell: Cell) => Cell) => void
+  move: (index: number, by: number) => void; remove: (index: number) => void; insert: (at: number, type: Cell['cell_type']) => void
+  finish: (cell: Cell, stay?: boolean) => void; next: (index: number) => void
 }
+
+/** One cell. Drawn again only when something about it changes, not at every key typed in another. */
+const CellView = memo(function CellView({ cell, index, last, current, mark, running, editing, autoFocus, canRun, act, onOpen, nearby, states }: {
+  cell: Cell; index: number; last: boolean; current: boolean; /** The number beside it. */ mark: string; running: boolean; editing: boolean; autoFocus: boolean; canRun: boolean
+  /** Always the notebook's latest, without being a reason to draw again. */ act: RefObject<CellActions>; onOpen?: (text: string) => void; nearby: Nearby; states: Map<string, EditorState>
+}) {
+  const reads = cell.cell_type === 'markdown' && !editing
+  const html = useMemo(() => !reads ? '' : cell.source.trim() ? renderMarkdown(cell.source) : '<p class="nb-empty">Empty Markdown cell. Double-click or press Enter to write.</p>', [reads, cell.source])
+  const edit = () => act.current.edit(cell.id)
+  return <section data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => act.current.current(index)} onFocus={() => act.current.current(index)}>
+    <div className="nb-gutter">
+      {cell.cell_type === 'code' && <>
+        <button className="nb-run" title="Run this cell (Shift+Enter)" disabled={!canRun} onClick={() => act.current.run(cell)}><Icon glyph={running ? Square : Play} size={11} /></button>
+        <span className="nb-count">{mark}</span>
+      </>}
+    </div>
+    <div className="nb-body">
+      {reads
+        ? <div className="nb-markdown doc-markdown" role="group" aria-label="Markdown cell" aria-description="Press Enter to edit" tabIndex={0} onDoubleClick={edit} title="Double-click or press Enter to edit"
+            onKeyDown={event => { if (event.key === 'Enter' && event.target === event.currentTarget && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { event.preventDefault(); edit() } }}
+            dangerouslySetInnerHTML={{ __html: html }} />
+        : <CellEditor id={cell.id} value={cell.source} autoFocus={autoFocus} early={index < 8} nearby={nearby} states={states} onFocus={() => act.current.current(index)} onChange={source => act.current.change(cell.id, value => ({ ...value, source }))} keys={[
+            { key: 'Shift-Enter', run: () => { act.current.finish(cell); act.current.next(index); return true } },
+            { key: 'Mod-Enter', run: () => { act.current.finish(cell, true); return true } },
+            { key: 'Alt-Enter', run: () => { act.current.finish(cell); act.current.insert(index + 1, 'code'); return true } },
+            { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { act.current.finish(cell, true); return true } return false } },
+          ]} />}
+      {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} onOpen={onOpen} />)}</div>}
+    </div>
+    <div className="nb-tools">
+      <IconButton glyph={cell.cell_type === 'code' ? Type : Code2} label={cell.cell_type === 'code' ? 'Make this a Markdown cell' : 'Make this a code cell'} onClick={() => act.current.change(cell.id, value => ({ ...value, cell_type: value.cell_type === 'code' ? 'markdown' : 'code', outputs: [] }))} />
+      <IconButton glyph={ChevronUp} label="Move up" disabled={index === 0} onClick={() => act.current.move(index, -1)} />
+      <IconButton glyph={ChevronDown} label="Move down" disabled={last} onClick={() => act.current.move(index, 1)} />
+      <IconButton glyph={Trash2} label="Delete cell" onClick={() => act.current.remove(index)} />
+    </div>
+    <div className="nb-add">
+      <button onClick={() => act.current.insert(index + 1, 'code')}><Icon glyph={Plus} size={11} />Code</button>
+      <button onClick={() => act.current.insert(index + 1, 'markdown')}><Icon glyph={Plus} size={11} />Markdown</button>
+    </div>
+  </section>
+})
 
 const sourceNames: Record<Theirs['source'], string> = { disk: 'Version on disk', agent: 'Assistant\u2019s version', pane: 'Version from another view', restored: 'Version brought back from last time' }
 
@@ -140,7 +221,6 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   tabId?: string; theirs?: Theirs[]; onResolve?: (keep: string | null) => void; registerFlush?: (tabId: string, flush: () => void) => () => void
   /** Shows a long output in a tab of its own. */ onOpenOutput?: (text: string) => void
 }) {
-  const parsed = useMemo(() => parse(text), [text])
   const [book, setBook] = useState<Book | null>(() => { const first = parse(text); return typeof first === 'string' ? null : first })
   const [current, setCurrent] = useState(0)
   const [editing, setEditing] = useState<string | null>(null)
@@ -150,6 +230,12 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   const [focusId, setFocusId] = useState<string | null>(null)
   const id = useMemo(() => 'nb-' + Math.random().toString(36).slice(2), [])
   const cellList = useRef<HTMLDivElement>(null)
+  const nearby = useMemo(() => new Nearby(cellList), [])
+  /** The state of the cell editors that aren't there now. */
+  const states = useMemo(() => new Map<string, EditorState>(), [])
+  const openRef = useRef(onOpenOutput)
+  openRef.current = onOpenOutput
+  const openOutput = useCallback((text: string) => openRef.current?.(text), [])
   const counter = useRef(Math.max(0, ...(book?.cells.map(cell => cell.execution_count ?? 0) ?? [0])))
   const bookRef = useRef(book)
   bookRef.current = book
@@ -291,7 +377,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   function focusCell(cellId: string) {
     requestAnimationFrame(() => {
       const cell = cellList.current?.querySelector(`[data-cell="${CSS.escape(cellId)}"]`)
-      cell?.querySelector<HTMLElement>('.nb-editor .cm-content, .nb-markdown')?.focus()
+      cell?.querySelector<HTMLElement>('.nb-editor .cm-content, .nb-text, .nb-markdown')?.focus()
     })
   }
   /** Runs a cell, or shows a Markdown cell as it reads again. `stay`: the keyboard doesn't go on to another cell. */
@@ -322,10 +408,10 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     const cells = bookRef.current?.cells ?? []
     if (cells.length < 2) return
     const cell = cells[index]
-    const depths = new Map([...root.current?.querySelectorAll('.cm-editor') ?? []].flatMap(element => {
+    const depths = new Map([...states].map(([id, state]) => [id, undoDepth(state)] as const).concat([...root.current?.querySelectorAll('.cm-editor') ?? []].flatMap(element => {
       const found = editorOf(element)
       return found ? [[found.cell, undoDepth(found.editor.state)] as const] : []
-    }))
+    })))
     deletedCells.set(deletedKey, [...deletedCells.get(deletedKey) ?? [], { cell, after: cells[index - 1]?.id ?? null, index, depths }].slice(-50))
     // Waiting to run: it never will. One that is running finishes first.
     if (queueRef.current.indexOf(cell.id) > 0) setQueueNow(queueRef.current.filter(item => item !== cell.id))
@@ -362,6 +448,12 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     if (restore()) { event.preventDefault(); event.stopPropagation() }
   }
 
+  const act = useRef<CellActions>(null!)
+  act.current = {
+    current: setCurrent, run: cell => { void run([cell.id]) }, edit, change: setCell, move, remove, insert, finish,
+    next: index => { if (!book || index === book.cells.length - 1) insert(index + 1, 'code'); else { setCurrent(index + 1); focusCell(book.cells[index + 1].id) } },
+  }
+
   const versions = theirs ?? []
   const banner = versions.length > 0 && <div className="nb-conflict" role="alert">
     <p>This notebook changed somewhere else while you had unsaved changes. Both are kept: choose which to keep. The others are copied to local history first.</p>
@@ -371,7 +463,7 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
         onClick={() => { flushNow(); onResolve?.(item.id) }}>Use {sourceNames[item.source].charAt(0).toLowerCase() + sourceNames[item.source].slice(1)}</button>)}
     </div>
   </div>
-  if (!book) return <div className="nb">{banner}<p className="doc-message">{typeof parsed === 'string' ? parsed : ''} Use the Edit view to see the raw file.</p></div>
+  if (!book) { const problem = parse(text); return <div className="nb">{banner}<p className="doc-message">{typeof problem === 'string' ? problem : ''} Use the Edit view to see the raw file.</p></div> }
   const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
 
   return <div className="nb" ref={root} tabIndex={-1} onKeyDownCapture={undoDelete}>
@@ -385,39 +477,10 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     {banner}
     <div className="nb-cells" ref={cellList}>
       {book.cells.map((cell, index) => {
-        const queued = queue.includes(cell.id)
         const running = queue[0] === cell.id && kernel === 'busy'
-        return <section key={cell.id} data-cell={cell.id} className={'nb-cell is-' + cell.cell_type + (index === current ? ' is-current' : '') + (running ? ' is-running' : '')} onMouseDown={() => setCurrent(index)} onFocus={() => setCurrent(index)}>
-          <div className="nb-gutter">
-            {cell.cell_type === 'code' && <>
-              <button className="nb-run" title="Run this cell (Shift+Enter)" disabled={!canRun} onClick={() => { void run([cell.id]) }}><Icon glyph={running ? Square : Play} size={11} /></button>
-              <span className="nb-count">{running ? '[*]' : queued ? '[…]' : cell.execution_count ? `[${cell.execution_count}]` : '[ ]'}</span>
-            </>}
-          </div>
-          <div className="nb-body">
-            {cell.cell_type === 'markdown' && editing !== cell.id
-              ? <div className="nb-markdown doc-markdown" role="group" aria-label="Markdown cell" aria-description="Press Enter to edit" tabIndex={0} onDoubleClick={() => edit(cell.id)} title="Double-click or press Enter to edit"
-                  onKeyDown={event => { if (event.key === 'Enter' && event.target === event.currentTarget && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { event.preventDefault(); edit(cell.id) } }}
-                  dangerouslySetInnerHTML={{ __html: cell.source.trim() ? renderMarkdown(cell.source) : '<p class="nb-empty">Empty Markdown cell. Double-click or press Enter to write.</p>' }} />
-              : <CellEditor value={cell.source} autoFocus={focusId === cell.id} onFocus={() => setCurrent(index)} onChange={source => setCell(cell.id, value => ({ ...value, source }))} keys={[
-                  { key: 'Shift-Enter', run: () => { finish(cell); if (index === book.cells.length - 1) insert(index + 1, 'code'); else { setCurrent(index + 1); focusCell(book.cells[index + 1].id) } return true } },
-                  { key: 'Mod-Enter', run: () => { finish(cell, true); return true } },
-                  { key: 'Alt-Enter', run: () => { finish(cell); insert(index + 1, 'code'); return true } },
-                  { key: 'Escape', run: () => { if (cell.cell_type === 'markdown') { finish(cell, true); return true } return false } },
-                ]} />}
-            {cell.cell_type === 'code' && cell.outputs.length > 0 && <div className="nb-outputs">{cell.outputs.map((output, number) => <OutputView key={number} output={output} onOpen={onOpenOutput} />)}</div>}
-          </div>
-          <div className="nb-tools">
-            <IconButton glyph={cell.cell_type === 'code' ? Type : Code2} label={cell.cell_type === 'code' ? 'Make this a Markdown cell' : 'Make this a code cell'} onClick={() => setCell(cell.id, value => ({ ...value, cell_type: value.cell_type === 'code' ? 'markdown' : 'code', outputs: [] }))} />
-            <IconButton glyph={ChevronUp} label="Move up" disabled={index === 0} onClick={() => move(index, -1)} />
-            <IconButton glyph={ChevronDown} label="Move down" disabled={index === book.cells.length - 1} onClick={() => move(index, 1)} />
-            <IconButton glyph={Trash2} label="Delete cell" onClick={() => remove(index)} />
-          </div>
-          <div className="nb-add">
-            <button onClick={() => insert(index + 1, 'code')}><Icon glyph={Plus} size={11} />Code</button>
-            <button onClick={() => insert(index + 1, 'markdown')}><Icon glyph={Plus} size={11} />Markdown</button>
-          </div>
-        </section>
+        return <CellView key={cell.id} cell={cell} index={index} last={index === book.cells.length - 1} current={index === current} running={running}
+          mark={running ? '[*]' : queue.includes(cell.id) ? '[…]' : cell.execution_count ? `[${cell.execution_count}]` : '[ ]'}
+          editing={editing === cell.id} autoFocus={focusId === cell.id} canRun={canRun} act={act} onOpen={onOpenOutput && openOutput} nearby={nearby} states={states} />
       })}
     </div>
   </div>

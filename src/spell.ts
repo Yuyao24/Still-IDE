@@ -22,9 +22,9 @@ const wanted = (): Dictionary[] => variant === 'both' ? ['us', 'uk'] : [variant]
 const ready = () => wanted().every(id => checkers[id])
 
 function loadOne(id: Dictionary): Promise<Checker> {
-  // The two share an affix file (both are SCOWL's English, release 2020.12.07); only the word lists differ.
-  loading[id] ??= Promise.all([import('nspell'), import('./spell/en.aff?raw'), id === 'us' ? import('./spell/en.dic?raw') : import('./spell/en-gb.dic?raw')]).then(([module, aff, dic]) => {
-    const checker = module.default({ aff: aff.default, dic: dic.default })
+  // Both are SCOWL's English, release 2020.12.07: they share an affix file and nearly all words (en-common.dic).
+  loading[id] ??= Promise.all([import('nspell'), import('./spell/en.aff?raw'), import('./spell/en-common.dic?raw'), id === 'us' ? import('./spell/en.dic?raw') : import('./spell/en-gb.dic?raw')]).then(([module, aff, common, dic]) => {
+    const checker = module.default({ aff: aff.default, dic: common.default + dic.default })
     for (const word of added) checker.add(word)
     checkers[id] = checker
     return checker

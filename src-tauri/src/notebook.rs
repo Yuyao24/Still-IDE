@@ -3,12 +3,13 @@
 //! DataFrames), errors and matplotlib figures as JSON lines.
 use crate::{
     process::{command, python},
+    process_tree::Tree,
     workspace::{err, relative, resolve, root, Result},
 };
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Stdio},
+    process::{ChildStdin, Stdio},
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -76,7 +77,8 @@ for line in sys.stdin:
 
 struct Kernel {
     stdin: ChildStdin,
-    child: Child,
+    /// Python and every program its cells started: dropping it stops them all.
+    tree: Tree,
     /// The project it was started for.
     project: std::path::PathBuf,
 }
@@ -86,9 +88,7 @@ pub struct Kernels(Arc<Mutex<HashMap<String, Kernel>>>);
 
 impl Kernels {
     pub fn stop_all(&self) {
-        if let Ok(mut map) = self.0.lock() {
-            for (_, mut kernel) in map.drain() { let _ = kernel.child.kill(); let _ = kernel.child.wait(); }
-        }
+        if let Ok(mut map) = self.0.lock() { map.clear(); }
     }
 }
 
@@ -101,12 +101,14 @@ pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String
     let file = resolve(&cwd, &path)?;
     let folder = file.parent().unwrap_or(&cwd).to_path_buf();
     let (interpreter, version, _) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
-    if let Some(mut old) = kernels.0.lock().map_err(err)?.remove(&id) { let _ = old.child.kill(); }
-    let mut child = command(&interpreter, &folder).env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1").args(["-u", "-c", KERNEL])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
-    let stdin = child.stdin.take().ok_or("The kernel takes no input.")?;
-    let stdout = child.stdout.take().ok_or("The kernel has no output.")?;
-    let stderr = child.stderr.take();
+    // Outside the lock: stopping takes a moment.
+    let old = kernels.0.lock().map_err(err)?.remove(&id);
+    drop(old);
+    let mut tree = Tree::spawn(command(&interpreter, &folder).env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1").args(["-u", "-c", KERNEL])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(err)?;
+    let stdin = tree.child.stdin.take().ok_or("The kernel takes no input.")?;
+    let stdout = tree.child.stdout.take().ok_or("The kernel has no output.")?;
+    let stderr = tree.child.stderr.take();
     let events = app.clone();
     let kernel_id = id.clone();
     std::thread::spawn(move || {
@@ -117,9 +119,10 @@ pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String
             }
         }
         let _ = events.emit("notebook-event", serde_json::json!({ "id": kernel_id, "kind": "exit" }));
-        if let Ok(mut map) = events.state::<Kernels>().0.lock() {
-            if map.get_mut(&kernel_id).is_some_and(|kernel| !matches!(kernel.child.try_wait(), Ok(None))) { map.remove(&kernel_id); }
-        }
+        let ended = events.state::<Kernels>().0.lock().ok().and_then(|mut map| {
+            if map.get_mut(&kernel_id).is_some_and(|kernel| kernel.tree.exited()) { map.remove(&kernel_id) } else { None }
+        });
+        drop(ended);
     });
     // Anything the kernel itself prints to stderr (outside a cell) is shown with the next cell.
     if let Some(stderr) = stderr {
@@ -131,7 +134,7 @@ pub fn notebook_start(app: AppHandle, kernels: State<Kernels>, root_path: String
             }
         });
     }
-    kernels.0.lock().map_err(err)?.insert(id, Kernel { stdin, child, project: cwd });
+    kernels.0.lock().map_err(err)?.insert(id, Kernel { stdin, tree, project: cwd });
     Ok(version)
 }
 
@@ -141,7 +144,7 @@ pub fn notebook_run(kernels: State<Kernels>, id: String, cell: String, code: Str
     let kernel = map.get_mut(&id).ok_or("The kernel is not running.")?;
     // The person may have stopped trusting the folder since.
     if let Err(refused) = crate::trust::require(&kernel.project) {
-        let _ = kernel.child.kill();
+        kernel.tree.kill();
         return Err(refused);
     }
     let line = serde_json::json!({ "cell": cell, "code": code }).to_string();
@@ -156,7 +159,7 @@ pub fn notebook_interrupt(kernels: State<Kernels>, id: String) -> Result<bool> {
     let kernel = map.get(&id).ok_or("The kernel is not running.")?;
     #[cfg(unix)]
     {
-        let status = std::process::Command::new("kill").args(["-INT", &kernel.child.id().to_string()]).status().map_err(err)?;
+        let status = std::process::Command::new("kill").args(["-INT", &kernel.tree.child.id().to_string()]).status().map_err(err)?;
         return Ok(status.success());
     }
     #[cfg(not(unix))]
@@ -168,9 +171,40 @@ pub fn notebook_interrupt(kernels: State<Kernels>, id: String) -> Result<bool> {
 
 #[tauri::command]
 pub fn notebook_stop(kernels: State<Kernels>, id: String) -> Result<()> {
-    if let Some(mut kernel) = kernels.0.lock().map_err(err)?.remove(&id) {
-        let _ = kernel.child.kill();
-        let _ = kernel.child.wait();
-    }
+    let kernel = kernels.0.lock().map_err(err)?.remove(&id);
+    drop(kernel);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Restarting or closing a notebook stops what its cells started too (F-138).
+    #[test]
+    fn stopping_the_kernel_stops_what_its_cells_started() {
+        let folder = std::env::temp_dir().join(format!("still-kernel-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let Some((interpreter, _, _)) = python(&folder) else { return };
+        let mut tree = Tree::spawn(command(&interpreter, &folder).args(["-u", "-c", KERNEL]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())).unwrap();
+        let mut stdin = tree.child.stdin.take().unwrap();
+        let output = BufReader::new(tree.child.stdout.take().unwrap());
+        // A server of its own, as `subprocess.Popen` in a cell starts one, that holds the output open.
+        let beat = "import time\nfor _ in range(300):\n    open('beats', 'a').write('.')\n    time.sleep(0.1)";
+        let code = format!("import subprocess, sys\nserver = subprocess.Popen([sys.executable, '-c', {beat:?}])\n1 + 1");
+        stdin.write_all(format!("{}\n", serde_json::json!({ "cell": "a", "code": code })).as_bytes()).unwrap();
+        let mut lines = output.lines().map_while(|line| line.ok());
+        assert!(lines.any(|line| line.contains("\"done\"") && line.contains("true")));
+        let size = || std::fs::metadata(folder.join("beats")).map(|data| data.len()).unwrap_or(0);
+        let end = Instant::now() + Duration::from_secs(20);
+        while size() == 0 { assert!(Instant::now() < end, "it never started"); std::thread::sleep(Duration::from_millis(20)); }
+        drop(tree);
+        // The output closes at once: nobody holds it any more.
+        assert_eq!(lines.count(), 0);
+        let before = size();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(size(), before, "what the cell started still runs");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

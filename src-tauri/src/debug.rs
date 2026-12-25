@@ -9,10 +9,14 @@ use crate::{
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    sync::{mpsc, Arc, Mutex},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -56,6 +60,9 @@ if os.environ.get('STILL_DEBUG_STDIO'):
 else:
     sock = socket.create_connection(('127.0.0.1', int(os.environ['STILL_DEBUG_PORT'])))
     reader = sock.makefile('r', encoding='utf-8'); writer = sock.makefile('w', encoding='utf-8')
+    # Shows Still that this is the program it started. Taken out of the environment, so that the
+    # program and what it starts don't get it.
+    writer.write(os.environ.pop('STILL_DEBUG_TOKEN', '') + '\n'); writer.flush()
     def send(message):
         writer.write(json.dumps(message) + '\n'); writer.flush()
     def receive():
@@ -208,6 +215,53 @@ finally:
 #[derive(Default, Clone)]
 pub struct Debuggers(pub Arc<Mutex<HashMap<String, mpsc::Sender<serde_json::Value>>>>);
 
+/// How long a connection may take to show the token.
+const TOKEN_WAIT: Duration = Duration::from_secs(10);
+/// Connections checked at the same time; more than this are closed at once.
+const MOST_CHECKED: usize = 32;
+
+/// Waits for the driver's connection: the one that sends `token` as its first line. Any program on this
+/// computer can connect to the port, also another person's, and the driver runs whatever it is told.
+/// Others get nothing and don't hold it up. None once `ended` is set.
+fn accept_driver(listener: TcpListener, token: &str, ended: &AtomicBool) -> Option<BufReader<TcpStream>> {
+    listener.set_nonblocking(true).ok()?;
+    let (found, driver) = mpsc::channel();
+    let checking = Arc::new(());
+    while !ended.load(Ordering::Relaxed) {
+        while let Ok((stream, _)) = listener.accept() {
+            if Arc::strong_count(&checking) > MOST_CHECKED { continue }
+            let (found, token, checking) = (found.clone(), token.to_owned(), checking.clone());
+            thread::spawn(move || {
+                if let Some(reader) = check_driver(stream, &token) { let _ = found.send(reader); }
+                drop(checking);
+            });
+        }
+        if let Ok(reader) = driver.recv_timeout(Duration::from_millis(20)) { return Some(reader) }
+    }
+    None
+}
+
+/// The connection, ready to read messages from, if it sends `token` as its first line in time.
+fn check_driver(stream: TcpStream, token: &str) -> Option<BufReader<TcpStream>> {
+    // On Windows and macOS it is non-blocking like the listener it came from.
+    stream.set_nonblocking(false).ok()?;
+    let end = Instant::now() + TOKEN_WAIT;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    // One byte more than it needs: the end of the line.
+    while line.len() <= token.len() {
+        let left = end.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+        reader.get_ref().set_read_timeout(Some(left)).ok()?;
+        let mut byte = [0u8];
+        reader.read_exact(&mut byte).ok()?;
+        if byte[0] == b'\n' { break }
+        line.push(byte[0]);
+    }
+    if !crate::ssh::tokens_match(&line, token.as_bytes()) { return None }
+    reader.get_ref().set_read_timeout(None).ok()?;
+    Some(reader)
+}
+
 #[derive(Deserialize)]
 pub struct Breakpoint {
     file: String,
@@ -288,14 +342,16 @@ pub fn debug_start(
         "stopOnEntry": stop_on_entry,
         "pauseOn": pause_on,
     });
+    let token = crate::ssh::random_token().ok_or("The debugger couldn't be started safely. Try again.")?;
+    let ended = Arc::new(AtomicBool::new(false));
     // The driver connects back once; its messages become events for the window.
     let sessions = app.state::<Debuggers>().inner().clone();
     let events = app.clone();
     let session_id = id.clone();
+    let (expected, over) = (token.clone(), ended.clone());
     thread::spawn(move || {
-        let _ = listener.set_nonblocking(false);
-        let Ok((stream, _)) = listener.accept() else { return };
-        let Ok(mut writer) = stream.try_clone() else { return };
+        let Some(reader) = accept_driver(listener, &expected, &over) else { return };
+        let Ok(mut writer) = reader.get_ref().try_clone() else { return };
         let _ = writer.write_all(format!("{setup}\n").as_bytes());
         let (sender, commands) = mpsc::channel::<serde_json::Value>();
         if let Ok(mut map) = sessions.0.lock() {
@@ -306,7 +362,7 @@ pub fn debug_start(
                 if writer.write_all(format!("{command}\n").as_bytes()).is_err() { break }
             }
         });
-        for line in BufReader::new(stream).lines() {
+        for line in reader.lines() {
             let Ok(line) = line else { break };
             if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) {
                 value["id"] = serde_json::Value::String(session_id.clone());
@@ -319,12 +375,16 @@ pub fn debug_start(
         let _ = events.emit("debug-event", serde_json::json!({ "id": session_id, "event": "ended" }));
     });
     let root_for_driver = cwd.clone();
-    jobs.start(app, id, true, move |job| {
+    let over = ended.clone();
+    let started = jobs.start(app, id, true, move |job| {
+        // However it ends, nothing more is waited for.
+        let _over = Over(over);
         job.use_permit(permit, Some(env_dir));
         let (program, _, _) = python(&cwd).ok_or("Python 3 was not found on PATH or in .venv.")?;
         let mut cmd = command(program, &cwd);
         cmd.env("PYTHONIOENCODING", "utf-8")
             .env("STILL_DEBUG_PORT", port.to_string())
+            .env("STILL_DEBUG_TOKEN", &token)
             .env("STILL_DEBUG_ROOT", &root_for_driver)
             .args(["-u", "-c", DRIVER])
             .arg(&file)
@@ -332,7 +392,15 @@ pub fn debug_start(
         job.emit("command", format!("$ debug {path}\n"));
         let (code, _) = job.run_last(&mut cmd, false)?;
         Ok((code, Vec::new()))
-    })
+    });
+    if started.is_err() { ended.store(true, Ordering::Relaxed); }
+    started
+}
+
+/// Says that the program has ended when it goes away.
+struct Over(Arc<AtomicBool>);
+impl Drop for Over {
+    fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
 }
 
 /// Sends a command to a paused program: continue, next, step, out, stop, frame, eval, watches, breakpoints.
@@ -343,4 +411,73 @@ pub fn debug_send(state: State<Debuggers>, id: String, command: serde_json::Valu
         let _ = sender.send(command);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[test]
+    fn only_the_program_with_the_token_becomes_the_debugger() {
+        let (listener, port) = listen();
+        // Connected first, as another person's program would: one says nothing, others guess.
+        let silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut wrong = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        wrong.write_all(b"not-it\n{\"event\":\"started\"}\n").unwrap();
+        let mut long = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        long.write_all(b"the-token-and-more\n").unwrap();
+        let mut right = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        right.write_all(b"the-token\nhello\n").unwrap();
+        let started = Instant::now();
+        let reader = accept_driver(listener, "the-token", &AtomicBool::new(false)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "the silent one held it up");
+        assert_eq!(reader.get_ref().peer_addr().unwrap(), right.local_addr().unwrap());
+        assert_eq!(reader.lines().next().unwrap().unwrap(), "hello");
+        // The ones that failed were closed without being told anything.
+        for mut other in [wrong, long] {
+            other.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let _ = other.read_to_end(&mut got);
+            assert!(got.is_empty());
+        }
+        drop(silent);
+    }
+
+    #[test]
+    fn stops_waiting_when_the_program_ends() {
+        let (listener, port) = listen();
+        assert!(accept_driver(listener, "the-token", &AtomicBool::new(true)).is_none());
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is still open");
+    }
+
+    /// The real driver: it is let in, runs the program, and the program can't see the token.
+    #[test]
+    fn the_driver_shows_the_token_and_hides_it_from_the_program() {
+        let folder = std::env::temp_dir().join(format!("still-debug-token-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("seen.py");
+        std::fs::write(&file, "import os\nprint('token' if 'STILL_DEBUG_TOKEN' in os.environ else 'nothing')\n").unwrap();
+        let Some((program, _, _)) = python(&folder) else { return };
+        let (listener, port) = listen();
+        let child = command(program, &folder)
+            .env("STILL_DEBUG_PORT", port.to_string()).env("STILL_DEBUG_TOKEN", "the-token").env("STILL_DEBUG_ROOT", &folder)
+            .args(["-u", "-c", DRIVER]).arg(&file)
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let limit = ended.clone();
+        thread::spawn(move || { thread::sleep(Duration::from_secs(30)); limit.store(true, Ordering::Relaxed); });
+        let reader = accept_driver(listener, "the-token", &ended).expect("the driver connects");
+        reader.get_ref().try_clone().unwrap().write_all(b"{\"breakpoints\":[]}\n").unwrap();
+        let events: Vec<String> = reader.lines().map_while(|line| line.ok()).collect();
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(events[0].contains("started"), "{events:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "nothing", "{}", String::from_utf8_lossy(&output.stderr));
+    }
 }

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { findClassRange, setClassSource } from './completion'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -17,7 +17,6 @@ import {
   tex, type TexResult,
 } from './bridge'
 import Editor, { defaultIndent, highlightToHtml, language, refactorHook, type CodeCapture, type Cursor, type EditorHandle, type EditorMemory, type EditorOptions, type LiveIssue, rememberOutside } from './Editor'
-import CodeShot from './CodeShot'
 import { Preview, docKind, type DocKind } from './Preview'
 import { ImageView, PdfView, SvgView, TexPreview, binaryKind, forgetViewer, fromBase64, type BinaryKind, viewerTakesZoom } from './DocViewers'
 import { Minimap } from './Minimap'
@@ -25,17 +24,13 @@ import { RunConfigDialog } from './RunConfig'
 import { crash } from './crash'
 import { PanelBoundary } from './ErrorScreen'
 import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
-import { Notebook } from './Notebook'
-import { PullRequests } from './PullRequests'
 import { DeletedFiles } from './DeletedFiles'
-import { GitGraph } from './GitGraph'
 import { MergeEditor, conflictCount } from './MergeEditor'
 import { spellHook } from './spell'
-import { ProfilePanel, type MemoryData, type ProfileData } from './Profile'
+import type { MemoryData, ProfileData } from './Profile'
 import { importUpdatesForMove, type ImportUpdate } from './imports'
 import { containers, type ContainerInfo, trust } from './bridge'
 import { sensitiveHint, stillFileHint } from './sensitive'
-import { DatabasePanel } from './Database'
 import { bindings, comboOf } from './keymap'
 import { Chunk } from '@codemirror/merge'
 import { Text } from '@codemirror/state'
@@ -48,6 +43,7 @@ import { useFinder } from './fileFinder'
 import { BranchMenu } from './BranchMenu'
 import { NewFileWindow } from './NewFileWindow'
 import { copyName, ignoreLine } from './newFile'
+import { textMenu } from './textMenu'
 import { changeMenu, fileMenu, grouped, tabMenu, type FileActions } from './menus'
 import type { SettingsSection } from './SettingsView'
 import { useSettings } from './settings'
@@ -64,6 +60,17 @@ import { Overview, type OverviewCard, type OverviewSpace } from './Overview'
 import type { TerminalSession } from './Terminal'
 // The terminal (xterm.js) loads the first time one is opened.
 const Terminal = lazy(() => import('./Terminal'))
+/** A part of the window that is loaded the first time it is shown. */
+function part<P extends object>(load: () => Promise<ComponentType<P>>) {
+  const Part = lazy(() => load().then(component => ({ default: component as ComponentType<object> })))
+  return (props: P) => <Suspense fallback={null}><Part {...props} /></Suspense>
+}
+const Notebook = part(() => import('./Notebook').then(module => module.Notebook))
+const PullRequests = part(() => import('./PullRequests').then(module => module.PullRequests))
+const GitGraph = part(() => import('./GitGraph').then(module => module.GitGraph))
+const ProfilePanel = part(() => import('./Profile').then(module => module.ProfilePanel))
+const DatabasePanel = part(() => import('./Database').then(module => module.DatabasePanel))
+const CodeShot = part(() => import('./CodeShot').then(module => module.default))
 import { presets } from './themes'
 import { TitleBar } from './TitleBar'
 import { RestrictedStatus, type TrustRequest, TrustToRun } from './Trust'
@@ -183,6 +190,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // A file dragged from the tree over an editor: where it would open.
   const [fileDrag, setFileDrag] = useState<{ name: string; x: number; y: number; target: Extract<DropTarget, { kind: 'pane' }> } | null>(null)
   const [binaries, setBinaries] = useState<Record<string, Uint8Array>>({})
+  /** Why an image or PDF couldn't be read. Forgotten when its tab closes, so opening it again tries again. */
+  const [unreadable, setUnreadable] = useState<Record<string, string>>({})
   const [texResults, setTexResults] = useState<Record<string, TexResult>>({})
   const [texBusy, setTexBusy] = useState<string[]>([])
   const [cursor, setCursorNow] = useState<Cursor>({ line: 1, column: 1 })
@@ -736,7 +745,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (outcome === 'replaced') followDisk(tab, disk, { saved: disk, gone: undefined, everSensitive: sensitive })
       else if (next !== tab) commitTabs(previous => previous.map(item => item === tab ? nextTab(next, { everSensitive: sensitive }) : item))
     }
-    if (conflicts && isNotebookPath(path)) notify(fileName(path) + (source === 'agent' ? ' was changed by the assistant' : ' changed on disk') + ' while it had unsaved changes. Both versions are kept: choose one in the notebook.')
+    if (conflicts && isNotebookPath(path)) notify(fileName(path) + (source === 'agent' ? ' was changed by the assistant' : ' changed on disk') + ' while it had unsaved changes. Both versions are kept: choose one in the notebook.', { about: 'versions:' + path })
   }
   /** An unedited tab takes the disk's text. That isn't an undo step: undoing it would put back text
    *  that auto save then writes over the other program's. */
@@ -1233,12 +1242,21 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     window.addEventListener('keydown', key, true)
   }
 
+  // The notice about a notebook's two versions leaves the screen with the notebook, and is over once one is chosen.
+  const shownBook = tabs.find(tab => tab.id === selected && isNotebookPath(tab.path))?.path
+  useEffect(() => shownBook ? () => notices.leave('versions:' + shownBook) : undefined, [shownBook])
+  useEffect(() => {
+    for (const { about } of notices.get().list) if (about?.startsWith('versions:') && !tabs.some(tab => 'versions:' + tab.path === about && hasConflict(tab))) notices.settle(about)
+  }, [tabs])
+
   // ---- PDFs, images and LaTeX ----
   useEffect(() => {
+    if (Object.keys(unreadable).some(path => !tabs.some(tab => tab.path === path))) setUnreadable(previous => Object.fromEntries(Object.entries(previous).filter(([path]) => tabs.some(tab => tab.path === path))))
     for (const tab of tabs) {
-      if (!tab.binary || binaries[tab.path]) continue
+      if (!tab.binary || binaries[tab.path] || unreadable[tab.path]) continue
       const path = tab.path
-      void fs.readBinary(path).then(data => setBinaries(previous => ({ ...previous, [path]: fromBase64(data) }))).catch(notify.fail)
+      void fs.readBinary(path).then(data => setBinaries(previous => ({ ...previous, [path]: fromBase64(data) })))
+        .catch(error => setUnreadable(previous => ({ ...previous, [path]: error instanceof Error ? error.message : String(error) })))
     }
   }, [tabs])
   const texWorks = desktop && !remote
@@ -1870,6 +1888,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     } catch (error) { notify.fail(error) }
   }
 
+  /** Text without a menu of its own: output, previews, notebook cells. */
+  function readingMenu(event: ReactMouseEvent) {
+    if (event.defaultPrevented || !(event.target instanceof Element)) return
+    const at = { x: event.clientX, y: event.clientY }
+    const menu = textMenu(event.target, at, notify.fail, output.length || sampleRun ? () => { setOutput([]); setSampleRun(false) } : undefined)
+    if (!menu) return
+    event.preventDefault()
+    setMenu({ ...at, ...menu, width: 200 })
+  }
+
   function terminalMenu(event: ReactMouseEvent, session: TerminalSession, term: Xterm) {
     const text = term.getSelection()
     const keys = (key: string) => mod === '⌘' ? mod + '+' + key : mod + '+Shift+' + key
@@ -2084,6 +2112,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         item('Select all', () => { handle?.command('selectAll') }, mod + '+A', { disabled: !active }),
         'separator',
         item('Find', () => handle?.find(), mod + '+F', { disabled: !active }),
+        item('Replace', () => { handle?.command('replace') }, mod + (mod === '⌘' ? '+Alt+F' : '+H'), { disabled: !editing }),
         item('Find in files', () => showSide('search'), mod + '+Shift+F'),
         item('Select next match', () => { handle?.command('selectNext') }, mod + '+D', { disabled: !editing }),
         item('Rename in this file', () => { handle?.command('rename') }, 'F2', { disabled: !editing }),
@@ -2106,7 +2135,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         item('Close this pane', () => closePane(focusedRef.current), undefined, { disabled: panes.length < 2 }),
         item('Focus mode', toggleFocus, mod + '+.'),
         item('Overview', openOverview, mod + '+Alt+O'),
-        item('Fullscreen editor', () => toggleMaximize('editor'), mod + '+Shift+M', { checked: maximized === 'editor' }),
+        ...(tabs.length && maximized !== 'editor' ? [item('Fullscreen editor', () => toggleMaximize('editor'), mod + '+Shift+M')] : []),
         'separator',
         item('Zoom in', () => zoomTo(settings.editorFontSize + 1), mod + '+='),
         item('Zoom out', () => zoomTo(settings.editorFontSize - 1), mod + '+-'),
@@ -2496,6 +2525,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (debugRef.current?.state === 'paused') debugSend({ op: 'breakpoints', items: breakpointItems(lines, options) })
     }
     setMenu({ x: event.clientX, y: event.clientY, items: [
+      ...(has ? [] : [{ label: 'Add breakpoint', action: () => changeBreakpoints(path, [...(breakpoints[path] ?? []), line].sort((a, b) => a - b)) }]),
       { label: current.condition ? 'Edit condition…' : 'Stop only when…', action: () => setDialog({
         title: 'Breakpoint condition', description: 'Stop on line ' + line + ' only when this expression is true.', input: current.condition ?? '', placeholder: 'count > 10', inputLabel: 'Condition', label: 'Set',
         action: value => setOption({ condition: value.trim() || undefined }),
@@ -3472,6 +3502,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (maximized && (!which || which === maximized)) { setMaximized(null); requestAnimationFrame(() => editor.current?.focus()); return }
     const inside = document.activeElement?.closest('.island')
     const target = which ?? (inside?.classList.contains('drawer') ? 'terminal' : inside?.classList.contains('side') ? 'side' : 'editor')
+    // Nothing is open: there is nothing to fill the window with.
+    if (target === 'editor' && !tabs.length) return
     setFocusMode(false)
     setOverview(false)
     if (target === 'terminal' && !drawerOpen) showDrawer('terminal', true)
@@ -3565,6 +3597,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       { id: 'graph', label: 'Git: commit graph', icon: GitBranch, action: () => setFullView('graph') },
       ...(active && !active.diff && conflictCount(active.contents) ? [{ id: 'merge', label: 'Git: resolve conflicts in the merge editor', icon: GitBranch, action: () => { setMergeFor(active.id); setFullView('merge') } }] : []),
     ] : []),
+    ...(desktop && !remote && active && !active.diff ? [{ id: 'file-history', label: 'History of this file…', icon: History, action: () => openHistory(active.path) }] : []),
     { id: 'run-config', label: 'Run configuration…', icon: Play, action: askArguments },
     { id: 'minimap', label: mapWanted ? 'Hide the minimap' : 'Show the minimap', shortcut: mod + '+Shift+Y', icon: AlignLeft, action: toggleMinimap },
     { id: 'sticky', label: settings.stickyScroll ? 'Toggle sticky header (on)' : 'Toggle sticky header (off)', icon: AlignLeft, action: () => update({ stickyScroll: !settings.stickyScroll }) },
@@ -3714,8 +3747,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return <Preview text={tab.contents} kind={kind} onLink={openLink} />
   }
   function paneContent(tab: Tab, pane: string) {
-    if (tab.binary === 'pdf') return <PanelBoundary key={tab.id} name="PDF"><PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} /></PanelBoundary>
-    if (tab.binary === 'image') return <PanelBoundary key={tab.id} name="Image"><ImageView data={binaries[tab.path] ?? null} path={tab.path} /></PanelBoundary>
+    if (tab.binary === 'pdf') return <PanelBoundary key={tab.id} name="PDF"><PdfView data={binaries[tab.path] ?? null} label={fileName(tab.path)} memory={tab.path} problem={unreadable[tab.path]} /></PanelBoundary>
+    if (tab.binary === 'image') return <PanelBoundary key={tab.id} name="Image"><ImageView data={binaries[tab.path] ?? null} path={tab.path} problem={unreadable[tab.path]} /></PanelBoundary>
     const props = paneProps(tab, pane)
     const kind = tab.diff ? null : docKind(tab.path)
     const view = kind ? tab.view ?? defaultDocView(kind) : 'edit'
@@ -3827,7 +3860,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff && !tab.output ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
       wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
-    ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
+    ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', full: false, wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
     { key: 'explorer', kind: 'tool', title: 'Files', note: 'fullscreen', fullLabel: 'Open files', full: false, body: <span className="ov-list">{(directories[''] ?? []).slice(0, 7).map(entry => <span key={entry.path}>{entry.name}{entry.directory ? '/' : ''}</span>)}</span> },
     remote
       ? { key: 'remote', kind: 'tool', title: 'Servers', full: false, body: <span className="ov-list"><span>{workspace.hostName}</span><span>{workspace.root}</span></span> }
@@ -4018,7 +4051,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
     onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
 
-  return <div className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')} style={{ '--side-span': workspaceWidth + gap + 'px' } as React.CSSProperties}>
+  return <div onContextMenu={readingMenu} className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')} style={{ '--side-span': workspaceWidth + gap + 'px' } as React.CSSProperties}>
     <TitleBar onError={notify.fail} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify.fail) } : undefined}
       left={focusMode
         ? <span className="focus-path">{workspace.name}{active && active.path.split('/').map((part, index, all) => <span key={index}><i>/</i>{index === all.length - 1 ? <b>{part}</b> : part}</span>)}</span>
@@ -4156,7 +4189,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {runnable && !remote && <IconButton glyph={Hammer} label={(mode === 'Java' ? 'Compile' : 'Check') + ' active file (' + mod + '+Shift+Enter)'} disabled={Boolean(job) || runningRequest || !jobReady} onClick={() => { void run(true) }} />}
             {active.diff && !active.output && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
           </div>}
-          <MaximizeButton maximized={maximized === 'editor'} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />
+          {(tabs.length > 0 || maximized === 'editor') && <MaximizeButton maximized={maximized === 'editor'} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />}
         </div>
 
         <section className="editor-wrap" id="editor-panel" role="tabpanel" aria-labelledby={active ? 'file-tab-' + tabs.indexOf(active) : undefined}>

@@ -92,6 +92,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_snap_layouts,
             config::settings_get,
             check::git_head_text,
             check::check_python,
@@ -323,6 +324,69 @@ async fn stop_before_update(app: tauri::AppHandle) {
         stop_programs(&app);
         ssh::before_update(&app);
     }).await;
+}
+
+/// Shows Windows 11's Snap layouts for the window, as resting on the maximise button does in other
+/// programs. Windows does that by itself only for a button it draws; Still draws its own, so this presses
+/// the keys for it (Windows+Z). Nothing happens on other systems, when it is turned off in Windows, or
+/// while Still isn't the window in use or a key or mouse button is down.
+#[tauri::command]
+fn show_snap_layouts(window: tauri::WebviewWindow) {
+    #[cfg(windows)]
+    snap_layouts::show(&window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+#[cfg(windows)]
+mod snap_layouts {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN, VK_Z},
+        WindowsAndMessaging::GetForegroundWindow,
+    };
+
+    pub fn show(window: &tauri::WebviewWindow) {
+        let Ok(hwnd) = window.hwnd() else { return };
+        // SAFETY: plain calls without pointers. Key codes 1 to 254 cover the mouse buttons too.
+        let quiet = unsafe { GetForegroundWindow() as isize == hwnd.0 as isize && (1..255).all(|key| GetAsyncKeyState(key) >= 0) };
+        if !quiet || !available() { return }
+        let press = |key, flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        let keys = [press(VK_LWIN, 0), press(VK_Z, 0), press(VK_Z, KEYEVENTF_KEYUP), press(VK_LWIN, KEYEVENTF_KEYUP)];
+        // SAFETY: the pointer and count describe `keys`, and the size is that of one entry.
+        unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
+    }
+
+    /// Windows 11, with "Show snap layouts when I hover over a window's maximize button" on (as it is at first).
+    fn available() -> bool {
+        let build = text(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber").and_then(|build| build.parse::<u32>().ok());
+        let advanced = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        build.is_some_and(|build| build >= 22000) && number(HKEY_CURRENT_USER, advanced, "EnableSnapAssistFlyout") != Some(0)
+    }
+
+    fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
+
+    fn number(root: HKEY, key: &str, name: &str) -> Option<u32> {
+        let (mut value, mut size) = (0u32, 4u32);
+        // SAFETY: the names end in 0, and `value` has room for the 4 bytes `size` says.
+        let result = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size) };
+        (result == 0).then_some(value)
+    }
+
+    fn text(root: HKEY, key: &str, name: &str) -> Option<String> {
+        let mut value = [0u16; 32];
+        let mut size = std::mem::size_of_val(&value) as u32;
+        // SAFETY: the names end in 0, and `size` is the size of `value` in bytes.
+        let result = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut size) };
+        (result == 0).then(|| String::from_utf16_lossy(&value).trim_end_matches('\0').to_owned())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reads_the_windows_version() {
+        assert!(text(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber").unwrap().parse::<u32>().unwrap() > 7000);
+        assert_eq!(number(HKEY_CURRENT_USER, "Software\\Still-no-such-key", "None"), None);
+    }
 }
 
 /// Asks Windows 11 not to round the window's corners (older Windows ignores the request).

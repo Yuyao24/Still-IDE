@@ -74,7 +74,7 @@ async function drawDiagrams(root: HTMLElement) {
       holder.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
     } catch (error) {
       holder.classList.add('is-error')
-      holder.textContent = 'This diagram has a mistake: ' + String((error as Error)?.message ?? error).split('\n')[0]
+      holder.textContent = 'This diagram has a mistake: ' + String((error as Error)?.message ?? error)
     }
   }
 }

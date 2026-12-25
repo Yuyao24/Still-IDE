@@ -265,7 +265,7 @@ struct PromptEvent {
 
 /// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
 /// hex characters. None if the system can't provide randomness: callers then fail closed.
-fn random_token() -> Option<String> {
+pub(crate) fn random_token() -> Option<String> {
     use ring::rand::SecureRandom;
     use std::fmt::Write as _;
     let mut bytes = [0u8; 32];
@@ -280,7 +280,7 @@ fn random_token() -> Option<String> {
 
 /// Constant-time comparison of a presented token with the expected one. The length is public (a
 /// token is always 64 characters); an empty expected token never matches.
-fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
+pub(crate) fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     !expected.is_empty() && given.len() == expected.len() && bool::from(given.ct_eq(expected))
 }

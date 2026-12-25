@@ -221,7 +221,8 @@ function ZoomTools({ scale, mode, onZoom, shown = true, children, page = true }:
 // ---- PDF ----
 interface PageBox { width: number; height: number }
 
-export function PdfView({ data, label, memory }: { data: Uint8Array | null; label?: string; memory?: string }) {
+/** `problem`: why the file couldn't be read. */
+export function PdfView({ data, label, memory, problem }: { data: Uint8Array | null; label?: string; memory?: string; problem?: string }) {
   const host = useRef<HTMLDivElement>(null)
   const [doc, setDoc] = useState<Pdfjs.PDFDocumentProxy | null>(null)
   const [boxes, setBoxes] = useState<PageBox[]>([])
@@ -305,7 +306,7 @@ export function PdfView({ data, label, memory }: { data: Uint8Array | null; labe
 
   return <div className="pdf-view">
     <div className="pdf-scroll" ref={host} onScroll={onScroll} data-zoom tabIndex={-1}>
-      {error ? <p className="doc-message">This PDF couldn't be shown: {error}</p>
+      {error || problem ? <p className="doc-message">This PDF couldn't be shown: {error || problem}</p>
         : !doc ? <p className="doc-message">Opening {label ?? 'the PDF'}…</p>
           : boxes.map((box, index) => <PdfPage key={index} doc={doc} number={index + 1} box={box} scale={scale} />)}
     </div>
@@ -349,12 +350,14 @@ function PdfPage({ doc, number, box, scale }: { doc: Pdfjs.PDFDocumentProxy; num
 }
 
 // ---- Images ----
-export function ImageView({ data, path }: { data: Uint8Array | null; path: string }) {
+export function ImageView({ data, path, problem }: { data: Uint8Array | null; path: string; problem?: string }) {
   const host = useRef<HTMLDivElement>(null)
   const remembered = useRef(viewerMemory.get(path))
   const [zoom, setZoom] = useState<Zoom>(remembered.current?.zoom ?? 'page')
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
   const [box, setBox] = useState({ width: 800, height: 600 })
+  const [damaged, setDamaged] = useState(false)
+  useEffect(() => setDamaged(false), [data])
   const url = useMemo(() => {
     if (!data) return null
     const extension = path.split('.').at(-1)?.toLowerCase() ?? 'png'
@@ -383,13 +386,26 @@ export function ImageView({ data, path }: { data: Uint8Array | null; path: strin
   useViewerMemory(path, host, zoom)
   const toolsShown = useIdleTools(host, zoom)
   return <div className="image-frame"><div className="image-view" ref={host} data-zoom tabIndex={-1} onDoubleClick={() => setZoom(zoom === 'page' ? 1 : 'page')} title="Ctrl+scroll, pinch or Ctrl+= / - to zoom; double-click for actual size">
-    {url ? <img src={url} alt={path} draggable={false} style={size ? { width: size.width * scale, height: size.height * scale } : undefined}
-      onLoad={event => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <p className="doc-message">Opening the image…</p>}
+    {problem || damaged ? <p className="doc-message">This image couldn't be shown: {problem || 'the file is damaged, or isn’t the kind of image its name says.'}</p>
+      : url ? <img src={url} alt={path} draggable={false} style={size ? { width: size.width * scale, height: size.height * scale } : undefined}
+      onLoad={event => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+      onError={() => { setDamaged(true); setSize(null) }} /> : <p className="doc-message">Opening the image…</p>}
   </div>
     {size && <ZoomTools scale={scale} mode={zoom} onZoom={setZoom} shown={toolsShown}>
       <span className="pdf-page-count">{size.width} × {size.height}{data ? ' · ' + (data.length / 1024).toFixed(data.length > 10240 ? 0 : 1) + ' KB' : ''}</span>
     </ZoomTools>}
   </div>
+}
+
+/** What is wrong with an SVG file, or null. */
+export function svgProblem(text: string): string | null {
+  if (!text.trim()) return 'the file is empty.'
+  const parsed = new DOMParser().parseFromString(text, 'image/svg+xml')
+  const error = parsed.querySelector('parsererror')
+  if (!error) return parsed.documentElement.localName === 'svg' ? null : 'it doesn’t start with <svg>.'
+  // Chromium's words ("error on line 3 at column 5: …") sit among advice about the page; WebKit's are the same.
+  const words = /error on line (\d+) at column \d+: ([^\n]+?)(?=Below is|$)/m.exec(error.textContent ?? '')
+  return words ? `line ${words[1]}: ${words[2].trim()}` : 'it isn’t complete.'
 }
 
 /** SVG files are edited as text; the preview draws them (scripts and event handlers removed). */
@@ -401,10 +417,15 @@ export function SvgView({ text, memory }: { text: string; memory?: string }) {
   useViewerMemory(memory, host, zoom)
   const toolsShown = useIdleTools(host, zoom)
   const clean = useMemo(() => DOMPurify.sanitize(text, { USE_PROFILES: { svg: true, svgFilters: true } }), [text])
-  return <div className="image-frame"><div className="image-view svg-view" ref={host} data-zoom tabIndex={-1}>
+  const problem = useMemo(() => svgProblem(text), [text])
+  // A browser forgives some mistakes; what it can still draw stays below the message.
+  const drawn = useMemo(() => !problem || /<(path|rect|circle|ellipse|line|polyline|polygon|text|image|use)\b/i.test(clean), [problem, clean])
+  return <div className={'image-frame' + (problem ? ' has-problem' : '')}>
+    {problem && <p className="svg-problem" role="status">This SVG has a mistake: {problem}</p>}
+    {drawn && <><div className="image-view svg-view" ref={host} data-zoom tabIndex={-1}>
     <div className="svg-art" style={{ zoom: scale }} dangerouslySetInnerHTML={{ __html: clean }} />
   </div>
-    <ZoomTools scale={scale} mode={zoom} page={false} shown={toolsShown} onZoom={next => setZoom(typeof next === 'number' ? next : 1)} />
+    <ZoomTools scale={scale} mode={zoom} page={false} shown={toolsShown} onZoom={next => setZoom(typeof next === 'number' ? next : 1)} /></>}
   </div>
 }
 
