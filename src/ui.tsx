@@ -104,11 +104,21 @@ export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: numb
   return <div ref={ref} className="exit-wrap">{children}</div>
 }
 
+// Whether the mouse (or a finger) was used last. The browser alone can't tell: a menu opened with the
+// mouse just after typing counts as reached by keyboard.
+let pointerLast = false
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointerdown', () => { pointerLast = true }, true)
+  window.addEventListener('keydown', () => { pointerLast = false }, true)
+}
+
 export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, from, onLeave, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; /** The row it was opened on: marked while the menu is open, and focused again after. */ from?: HTMLElement; /** Puts the focus back when it was not opened on something that can have it. */ onLeave?: () => void; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  // The row with the focus is outlined from the first key on.
+  const [byPointer, setByPointer] = useState(pointerLast)
   useExitAnimation(ref, 120)
   useLayoutEffect(() => {
     const node = ref.current
@@ -144,7 +154,8 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, fr
     const box = element.getBoundingClientRect()
     setOpen({ index, x: box.right + 2, y: box.top - 5, focus })
   }
-  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '')} role="menu" style={{ ...position, minWidth: width }} onKeyDown={event => {
+  return <div ref={ref} className={'menu' + (nested ? ' menu-nested' : '') + (byPointer ? ' by-pointer' : '')} role="menu" style={{ ...position, minWidth: width }} onKeyDown={event => {
+    setByPointer(false)
     if ((event.target as Element).closest('.menu') !== ref.current) return
     const buttons = [...(ref.current?.querySelectorAll<HTMLButtonElement>(':scope > button:not(:disabled)') ?? [])]
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
