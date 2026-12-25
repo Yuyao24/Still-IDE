@@ -5,6 +5,7 @@ import {
   type HomeState, type JobEvent, type ProjectSummary, type SshHost, type SshOverview, type Workspace,
   api, demo, desktop, forgetProject, home, hostLabel, mod, pickFile, pickFolder, recentFiles, ssh, type RecentFile,
 } from './bridge'
+import { grouped } from './menus'
 import { ConnectDialog, HostDialog, OpenRemoteDialog } from './Remote'
 import { legacyKey, warningDelete } from './runEnv'
 import { useSettings } from './settings'
@@ -140,20 +141,20 @@ export default function Home(props: Props) {
   const hosts = [...(servers?.saved ?? []), ...(servers?.imported ?? [])]
 
   function projectMenu(project: ProjectSummary): MenuEntry[] {
-    return [
+    return grouped([
       ...(!project.missing ? [
         { label: 'Open', icon: FolderOpen, action: () => { void open(project.path) } },
         { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(project.path).catch(props.notify.fail) } },
       ] : []),
       { label: 'Copy path', icon: Copy, action: () => { void navigator.clipboard.writeText(project.path) } },
       { label: project.pinned ? 'Unpin from recents' : 'Pin to recents', icon: project.pinned ? PinOff : Pin, action: () => { void home.pin(project.path, !project.pinned).then(refresh).catch(props.notify.fail) } },
-      'separator' as const,
+    ], [
       // A project deleted outside Still can be taken off the list; one that's there can be deleted (to the trash).
       ...(project.missing || project.location === 'external' ? [{
         label: project.missing ? 'Remove from the list' : 'Remove from Home', icon: X, action: () => { void home.forget(project.path).then(refresh).catch(props.notify.fail) },
       }] : []),
       ...(!project.missing && desktop ? [{ label: 'Delete project…', icon: Trash2, danger: true, action: () => setDeleting(project) }] : []),
-    ]
+    ])
   }
 
   function showMenu(event: MouseEvent, items: MenuEntry[], anchor = false) {

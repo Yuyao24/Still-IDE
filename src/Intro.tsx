@@ -5,7 +5,7 @@
 // Everything is optional and can be changed in Settings.
 import { useEffect, useRef, useState } from 'react'
 import { useSettings } from './settings'
-import { presets, resolve } from './themes'
+import { fadeTheme, presets, resolve } from './themes'
 import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
@@ -47,12 +47,13 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   // Light, dark or the system's choice. Picking a theme also makes it that mode's theme, so switching
   // modes later (here or in Settings) comes back to it.
   const mode: 'light' | 'dark' | 'system' = settings.followSystem ? 'system' : themeFor(settings.theme)?.kind === 'dark' ? 'dark' : 'light'
-  const setMode = (to: typeof mode) => update(to === 'system' ? { followSystem: true } : { followSystem: false, theme: to === 'dark' ? settings.darkTheme : settings.lightTheme })
+  // The whole window fades at once, so nothing changes sooner or later than the rest.
+  const setMode = (to: typeof mode) => { if (to !== mode) fadeTheme(() => update(to === 'system' ? { followSystem: true } : { followSystem: false, theme: to === 'dark' ? settings.darkTheme : settings.lightTheme })) }
   const pickTheme = (id: string) => {
     const theme = themeFor(id)
     if (!theme) return
     const forKind = theme.kind === 'dark' ? { darkTheme: id } : { lightTheme: id }
-    update(settings.followSystem ? forKind : { ...forKind, theme: id })
+    if (!isPicked(id)) fadeTheme(() => update(settings.followSystem ? forKind : { ...forKind, theme: id }))
   }
   const isPicked = (id: string) => settings.followSystem ? id === settings.lightTheme || id === settings.darkTheme : settings.theme === id
   const shownThemes = mode === 'system' ? [...THEMES.light, ...THEMES.dark] : THEMES[mode]

@@ -159,7 +159,9 @@ export function fadeTheme(apply: () => void) {
   const root = document.documentElement
   if (root.classList.contains('reduce-motion')) { apply(); return }
   const view = (document as Document & { startViewTransition?: (callback: () => Promise<void>) => unknown }).startViewTransition
-  if (view) { view.call(document, () => new Promise<void>(resolve => { apply(); setTimeout(resolve, 60) })); return }
+  // (What has a transition of its own would still be on its way when the new picture is taken, and arrive after the rest.
+  // Reading a size settles the new colours while that is off; nothing is drawn in between, so they would otherwise start only then.)
+  if (view) { view.call(document, () => new Promise<void>(resolve => { root.classList.add('theme-snap'); apply(); setTimeout(() => { void root.offsetWidth; root.classList.remove('theme-snap'); resolve() }, 60) })); return }
   root.classList.add('theme-fading')
   apply()
   setTimeout(() => root.classList.remove('theme-fading'), 300)

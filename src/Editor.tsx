@@ -7,8 +7,6 @@ import {
 import { HighlightStyle, Language, LanguageSupport, StreamLanguage, bracketMatching, ensureSyntaxTree, foldAll, foldGutter, foldKeymap, getIndentUnit, indentOnInput, indentUnit, syntaxHighlighting, syntaxTree, unfoldAll } from '@codemirror/language'
 import { gotoLine, highlightSelectionMatches, openSearchPanel, searchKeymap, selectNextOccurrence, selectSelectionMatches } from '@codemirror/search'
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, closeCompletion, completionStatus, hasNextSnippetField, moveCompletionSelection, startCompletion } from '@codemirror/autocomplete'
-import { vim } from '@replit/codemirror-vim'
-import { emacs } from '@replit/codemirror-emacs'
 import { lintGutter, lintKeymap, linter, type Diagnostic as EditorDiagnostic } from '@codemirror/lint'
 import { needsRefresh, relint } from './relint'
 import { Chunk, MergeView, diff as textDiff, unifiedMergeView } from '@codemirror/merge'
@@ -35,7 +33,7 @@ import { kotlin, csharp } from '@codemirror/legacy-modes/mode/clike'
 import { groovy } from '@codemirror/legacy-modes/mode/groovy'
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile'
 import { properties } from '@codemirror/legacy-modes/mode/properties'
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { scopedOccurrences } from './occurrences'
 import { expandSnippetBefore, smartCompletions, sourceColumn } from './completion'
 import { smartTyping } from './smart'
@@ -332,6 +330,15 @@ function completionFor(path: string, whileTyping: boolean) {
   })
 }
 
+/** The Vim and Emacs keys, loaded the first time they are chosen: few people use them, and they are large. */
+const otherKeys: { vim?: () => Extension; emacs?: () => Extension } = {}
+const loadingKeys: Partial<Record<'vim' | 'emacs', Promise<void>>> = {}
+function loadKeys(keys: 'vim' | 'emacs') {
+  return loadingKeys[keys] ??= keys === 'vim'
+    ? import('@replit/codemirror-vim').then(({ vim }) => { otherKeys.vim = () => vim({ status: true }) })
+    : import('@replit/codemirror-emacs').then(({ emacs }) => { otherKeys.emacs = () => emacs() })
+}
+
 const configuration = new Compartment()
 const serverSlot = new Compartment()
 function serverFor(props: Props): Extension {
@@ -345,7 +352,7 @@ function configure(options: EditorOptions, path: string): Extension {
     options.highlightLine ? highlightActiveLine() : [],
     options.centerCaret ? centerCaret : [],
     // Vim and Emacs keys go first, so they see keys before Still's own bindings.
-    options.keys === 'vim' ? Prec.highest(vim({ status: true })) : options.keys === 'emacs' ? Prec.highest(emacs()) : [],
+    options.keys && options.keys !== 'default' ? Prec.highest(otherKeys[options.keys]?.() ?? []) : [],
     // Off: suggestions only appear with Ctrl+Space. On: they appear while typing.
     completionFor(path, options.autocomplete),
     smartTyping(mode(path)?.name ?? '', { constructors: options.constructors !== false, docs: options.docTemplates !== false, fStrings: options.fStrings !== false, comments: options.continueComments === true, closeBrackets: options.closeBrackets !== false }),
@@ -810,9 +817,20 @@ function setup(): Extension {
       { key: 'F12', run: view => { const handler = definitionHandlers.get(view); if (!handler) return false; handler(); return true } },
       ...defaultKeymap.filter(binding => binding.key !== 'Mod-Shift-k' && binding.key !== 'Mod-Enter'),
       { key: 'Mod-Shift-d', run: duplicateLine },
+      // (On a Mac, Ctrl+H deletes and Cmd+H hides the app.)
+      { win: 'Ctrl-h', linux: 'Ctrl-h', mac: 'Cmd-Alt-f', run: openReplace, scope: 'editor search-panel' },
       ...searchKeymap, ...historyKeymap, ...foldKeymap, ...lintKeymap, indentWithTab,
     ]),
   ]
+}
+
+/** The find panel with the keyboard in Replace, or in Find while there is nothing to look for yet. */
+function openReplace(view: EditorView) {
+  openSearchPanel(view)
+  const field = (name: string) => view.dom.querySelector<HTMLInputElement>(`.cm-search [name="${name}"]`)
+  // (Text that can only be read has no Replace.)
+  if (field('search')?.value) { field('replace')?.focus(); field('replace')?.select() }
+  return true
 }
 
 const definitionHandlers = new WeakMap<EditorView, () => void>()
@@ -897,7 +915,7 @@ export function captureSelection(state: EditorState, path: string): CodeCapture 
   return { path, startLine: first.number, lines }
 }
 
-export type EditorCommand = 'undo' | 'redo' | 'selectAll' | 'comment' | 'foldAll' | 'unfoldAll' | 'rename' | 'gotoLine' | 'selectNext' | 'find' | 'cut' | 'copy' | 'end' | 'lint' | 'definition' | 'references' | 'format' | 'server'
+export type EditorCommand = 'undo' | 'redo' | 'selectAll' | 'comment' | 'foldAll' | 'unfoldAll' | 'rename' | 'gotoLine' | 'selectNext' | 'find' | 'replace' | 'cut' | 'copy' | 'end' | 'lint' | 'definition' | 'references' | 'format' | 'server'
 export interface CodeIssue { line: number; column: number; endLine?: number | null; endColumn?: number | null; severity: 'error' | 'warning' | 'info'; message: string }
 export interface LiveIssue { line: number; column: number; severity: 'error' | 'warning' | 'info'; message: string; source: string }
 export interface EditorHandle {
@@ -1000,6 +1018,7 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
         case 'gotoLine': return gotoLine(editor)
         case 'selectNext': return selectNextOccurrence(editor)
         case 'find': return openSearchPanel(editor)
+        case 'replace': editor.focus(); return openReplace(editor)
         case 'end': return cursorDocEnd(editor)
         case 'lint': relint(editor); return true
         case 'copy': return Boolean(copy())
@@ -1296,10 +1315,18 @@ export default function Editor(props: Props) {
   }, [props.text, props.diff, props.path])
 
   const options = props.options
+  const [keysReady, setKeysReady] = useState(false)
+  useEffect(() => {
+    const { keys } = options
+    if (!keys || keys === 'default' || otherKeys[keys]) return
+    let live = true
+    void loadKeys(keys).then(() => { if (live) setKeysReady(true) }).catch(() => {})
+    return () => { live = false; setKeysReady(false) }
+  }, [options.keys])
   useEffect(() => {
     view.current?.dispatch({ effects: configuration.reconfigure(configure(props.options, props.path)) })
   }, [options.wrap, options.lineNumbers, options.highlightLine, options.tabSize, options.autocomplete, options.occurrences, options.whitespace,
-    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret, options.keys])
+    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret, options.keys, keysReady])
 
   useEffect(() => {
     const editor = view.current
@@ -1346,7 +1373,15 @@ export default function Editor(props: Props) {
   return <div className={'editor-host' + (split ? ' split-diff' : '')} ref={host} onContextMenu={event => {
     const editor = view.current
     // A gutter that has its own menu (breakpoints) has already handled the click.
-    if (!editor || !props.onContextMenu || event.defaultPrevented || (event.target as Element).closest('.cm-breakpoints') || !(event.target as Element).closest('.cm-content, .cm-gutters')) return
+    if (!editor || !props.onContextMenu || event.defaultPrevented) return
+    const target = event.target as Element
+    // Beside the text the click means the line, not the nearest word: every gutter has the breakpoints' menu.
+    if (target.closest('.cm-gutters')) {
+      event.preventDefault()
+      if (!props.diff && !props.readOnly && !target.closest('.cm-breakpoints')) props.onBreakpointMenu?.(editor.state.doc.lineAt(editor.lineBlockAtHeight(event.clientY - editor.documentTop).from).number, event.nativeEvent)
+      return
+    }
+    if (!target.closest('.cm-content')) return
     event.preventDefault()
     // Right-clicking outside the selection moves the caret there first.
     const position = editor.posAtCoords({ x: event.clientX, y: event.clientY })
