@@ -9,8 +9,8 @@ import { fadeTheme, presets, resolve } from './themes'
 import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
-import type { Notify } from './notices'
 import IntroMark from './IntroMark'
+import type { Notify } from './notices'
 
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
