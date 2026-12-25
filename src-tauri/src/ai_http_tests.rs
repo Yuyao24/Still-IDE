@@ -88,7 +88,8 @@ impl Server {
         self.connections.load(Ordering::SeqCst)
     }
     fn wait_closed(&self, count: usize) -> bool {
-        let end = Instant::now() + Duration::from_secs(5);
+        // Far longer than it takes: a busy test machine can stall for seconds.
+        let end = Instant::now() + Duration::from_secs(20);
         while Instant::now() < end {
             if self.closed.load(Ordering::SeqCst) >= count {
                 return true;
@@ -1036,8 +1037,9 @@ fn abandoned_requests_are_swept_and_shutdown_cancels_everything() {
 
 #[test]
 fn the_idle_limit_applies_between_streamed_chunks() {
-    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(60) };
-    let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 300 }), format!("c{n}").into_bytes())).collect()));
+    // Each gap is far from the limit on either side, as a busy test machine can stall for a second.
+    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_secs(2), overall: Duration::from_secs(60) };
+    let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 700 }), format!("c{n}").into_bytes())).collect()));
     let rt = runtime();
     let requests = Requests::default();
     rt.block_on(requests.start("i-1", &test_client(idle.connect), &policy("openai", &[&steady]), fake(&[("openai", "k")]), post(steady.url("/v1/x"), "{}"), &idle)).unwrap();
@@ -1049,8 +1051,8 @@ fn the_idle_limit_applies_between_streamed_chunks() {
         }
         body.extend(chunk);
     }
-    assert_eq!(body, b"c0c1c2c3", "1.2 s in total, longer than the idle limit, but no single gap is");
-    let gap = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"a".to_vec()), (Duration::from_millis(300), b"b".to_vec()), (Duration::from_millis(800), b"c".to_vec())]));
+    assert_eq!(body, b"c0c1c2c3", "2.1 s in total, longer than the idle limit, but no single gap is");
+    let gap = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"a".to_vec()), (Duration::from_millis(300), b"b".to_vec()), (Duration::from_secs(4), b"c".to_vec())]));
     rt.block_on(requests.start("i-2", &test_client(idle.connect), &policy("openai", &[&gap]), fake(&[("openai", "k")]), post(gap.url("/v1/x"), "{}"), &idle)).unwrap();
     let mut seen = Vec::new();
     let failure = loop {
@@ -1059,7 +1061,7 @@ fn the_idle_limit_applies_between_streamed_chunks() {
             Err(failure) => break failure,
         }
     };
-    assert_eq!((seen, failure), (b"ab".to_vec(), Failure::Timeout), "an 800 ms gap is over the 500 ms idle limit");
+    assert_eq!((seen, failure), (b"ab".to_vec(), Failure::Timeout), "a 4 s gap is over the 2 s idle limit");
     assert!(requests.get("i-2").is_none());
 }
 
@@ -1174,8 +1176,8 @@ fn forgetting_an_old_request_never_removes_a_newer_one_with_the_same_id() {
 
 #[test]
 fn the_overall_deadline_ends_a_response_that_keeps_trickling() {
-    // A chunk every 200 ms (well within the 500 ms idle limit) for 4 s; the overall limit is 1 s.
-    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(1) };
+    // A chunk every 200 ms (well within the 1.5 s idle limit) for 4 s; the overall limit is 2 s.
+    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(1500), overall: Duration::from_secs(2) };
     let server = Server::start(|_| Reply::Chunks((0..20).map(|_| (Duration::from_millis(200), b"data: x\n\n".to_vec())).collect()));
     let rt = runtime();
     let requests = Requests::default();
@@ -1193,7 +1195,7 @@ fn the_overall_deadline_ends_a_response_that_keeps_trickling() {
     assert_eq!(failure, Failure::Timeout);
     assert_eq!(failure.message(), "The provider didn't answer in time.", "a fixed message");
     assert!(chunks >= 2, "chunks arrived before the deadline ({chunks})");
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "{took:?}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3500), "{took:?}");
     assert!(requests.get("t-1").is_none(), "the request is forgotten");
     settle(&rt);
     assert!(server.wait_closed(1), "and its connection closed");
