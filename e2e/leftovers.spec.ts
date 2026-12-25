@@ -236,3 +236,51 @@ test('F-122 the Vim keys still work, now that they load when chosen', async ({ p
   await page.keyboard.type('ggdd')
   await expect(page.locator('.cm-line').first()).toHaveText('beta = 2')
 })
+
+const stashes = async (page: Page) => {
+  await page.addInitScript(() => {
+    addEventListener('DOMContentLoaded', () => { window.branch = 'main' })
+    const stashed = [{ index: 0, message: 'On main: newer', when: 'now' }, { index: 1, message: 'On main: older', when: '1 day ago' }]
+    const asked: { action: string; index: number | null; message: string | null }[] = []
+    Object.assign(window, { stashed, asked })
+    window.replies = { git_stash: args => { asked.push(args as unknown as typeof asked[0]); return stashed } }
+  })
+  await start(page)
+}
+const askedFor = (page: Page, action: string) => page.evaluate(action => (window as unknown as { asked: { action: string; index: number | null; message: string | null }[] }).asked.filter(call => call.action === action).map(({ index, message }) => ({ index, message })), action)
+async function command(page: Page, label: string) {
+  await page.keyboard.press('Control+Shift+p')
+  await page.keyboard.type(label)
+  await page.locator('.palette').getByText(label).click()
+}
+async function askToDrop(page: Page) {
+  await command(page, 'Git: stashes…')
+  await page.getByRole('menuitem', { name: /older/ }).click()
+  await page.getByRole('menuitem', { name: 'Drop' }).click()
+}
+
+test('F-143 dropping a stash asks first, and never drops another one', async ({ page }) => {
+  await stashes(page)
+  const dialog = page.getByRole('dialog', { name: 'Drop this stash?' })
+  await askToDrop(page)
+  await expect(dialog).toContainText('On main: older')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toHaveCount(0)
+  await askToDrop(page)
+  // Made in a terminal meanwhile.
+  await page.evaluate(() => { (window as unknown as { stashed: object[] }).stashed.unshift({ index: 0, message: 'On main: newest', when: 'now' }) })
+  await dialog.getByRole('button', { name: 'Drop' }).click()
+  await expect(page.locator('.toast', { hasText: 'nothing was dropped' })).toBeVisible()
+  expect(await askedFor(page, 'drop')).toEqual([])
+  await page.evaluate(() => { (window as unknown as { stashed: object[] }).stashed.shift() })
+  await askToDrop(page)
+  await dialog.getByRole('button', { name: 'Drop' }).click()
+  await expect.poll(() => askedFor(page, 'drop')).toEqual([{ index: 1, message: null }])
+})
+
+test('F-144 changes can be stashed without a note', async ({ page }) => {
+  await stashes(page)
+  await command(page, 'Git: stash changes')
+  await page.getByRole('dialog', { name: 'Stash changes' }).getByRole('button', { name: 'Stash', exact: true }).click()
+  await expect.poll(() => askedFor(page, 'push')).toEqual([{ index: null, message: '' }])
+})

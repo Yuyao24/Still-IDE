@@ -2283,8 +2283,19 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     for (const path of ['', ...latest.current.expanded]) void directory(path, id, true)
   }
   function stashChanges() {
-    setDialog({ title: 'Stash changes', description: 'Puts your uncommitted changes (new files too) aside and leaves the working tree clean. Bring them back from Git → Stashes.', input: '', placeholder: 'Half-done login form', inputLabel: 'Note (optional)', label: 'Stash',
+    setDialog({ title: 'Stash changes', description: 'Puts your uncommitted changes (new files too) aside and leaves the working tree clean. Bring them back from Git → Stashes.', input: '', placeholder: 'Half-done login form', inputLabel: 'Note (optional)', optional: true, label: 'Stash',
       action: value => { void (async () => { if (await saveAllOrStop()) await runStash('push', undefined, value) })() } })
+  }
+  function dropStash(entry: { index: number; message: string }, count: number) {
+    setDialog({ title: 'Drop this stash?', description: 'The changes in “' + (entry.message || 'stash@{' + entry.index + '}') + '” are deleted. This can’t be undone.', label: 'Drop', danger: true,
+      action: () => { void (async () => {
+        try {
+          // Stashes are numbered from the newest, so one made or dropped elsewhere since then moves the others.
+          const now = await api.stash(workspace.root, 'list')
+          if (now.length !== count || now[entry.index]?.message !== entry.message) { notify('The stashes have changed since you opened the list, so nothing was dropped. Open it again.'); return }
+        } catch (error) { notify.fail(error); return }
+        await runStash('drop', entry.index)
+      })() } })
   }
   async function showStashes() {
     try {
@@ -2293,7 +2304,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       setMenu({ x: Math.round(frame.width / 2) - 160, y: 120, items: list.slice(0, 12).map(entry => ({ label: (entry.message || 'stash@{' + entry.index + '}') + ' · ' + entry.when, items: [
         { label: 'Apply and remove', action: () => { void runStash('pop', entry.index) } },
         { label: 'Apply and keep', action: () => { void runStash('apply', entry.index) } },
-        { label: 'Drop', danger: true, action: () => { void runStash('drop', entry.index) } },
+        { label: 'Drop', danger: true, action: () => dropStash(entry, list.length) },
       ] })) })
     } catch (error) { notify.fail(error) }
   }
