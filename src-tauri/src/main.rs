@@ -98,6 +98,8 @@ fn main() {
             tools::install_tool,
             history::history_save,
             history::history_list,
+            history::history_deleted,
+            history::history_restore,
             history::history_read,
             history::git_blame,
             history::git_file_log,
