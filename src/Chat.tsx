@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Copy, FilePlus2, Quote, RotateCcw } from 'lucide-react'
-import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, currentModel, explain, githubFallbackModels, isCompatible, keys, onKeyChange } from './ai'
+import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, currentModel, explain, isCompatible, keys, onKeyChange } from './ai'
 import { LiveMarkdown } from './liveMarkdown'
 import { clipboard, mod } from './bridge'
 import { grouped } from './menus'
@@ -125,7 +125,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
   const [attach, setAttach] = useState(true)
   const claude = useRef<ClaudeHistory>([])
   const ollama = useRef<OllamaMessage[]>([])
-  const github = useRef<ChatMessage[]>([])
+  const compat = useRef<ChatMessage[]>([])
   const abort = useRef<AbortController | null>(null)
   // Approved secrets for this chat, kept out of every later request (see Redactor in ai.ts).
   const redactor = useRef(new Redactor())
@@ -155,15 +155,15 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     return () => { latest++; stop() }
   }, [settings.provider, focusKey])
   // The model for an OpenAI-compatible provider: its saved choice, or its first suggestion.
-  const compatModel = isCompatible(settings.provider) ? (settings.provider === 'github' ? settings.githubModel : currentModel(settings.provider, settings.compatModels?.[settings.provider]) || compatible[settings.provider].models[0]) : ''
+  const compatModel = isCompatible(settings.provider) ? currentModel(settings.provider, settings.compatModels?.[settings.provider]) || compatible[settings.provider].models[0] : ''
   useEffect(() => { try { localStorage.setItem('still.chat.mode', mode) } catch { /* ignore */ } }, [mode])
   useEffect(() => { box.current?.focus() }, [focusKey])
   /** Starts over: no history, no remembered secrets, no pending approved operations. */
-  const reset = () => { abort.current?.abort(); setTurns([]); setSpoken(''); claude.current = []; ollama.current = []; github.current = []; redactor.current.clear(); redactor.current = new Redactor(); clearOps() }
+  const reset = () => { abort.current?.abort(); setTurns([]); setSpoken(''); claude.current = []; ollama.current = []; compat.current = []; redactor.current.clear(); redactor.current = new Redactor(); clearOps() }
   useEffect(() => { reset() }, [projectKey])
   // Opening or closing the chat (or reloading the page) never leaves an approved operation behind.
   useEffect(() => { clearOps(); return () => { abort.current?.abort(); redactor.current.clear(); clearOps() } }, [])
-  useEffect(() => { github.current = [] }, [settings.provider])
+  useEffect(() => { compat.current = [] }, [settings.provider])
   useEffect(() => {
     const node = list.current
     if (node && node.scrollHeight - node.scrollTop - node.clientHeight < 160) node.scrollTop = node.scrollHeight
@@ -257,9 +257,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
       } else if (isCompatible(settings.provider)) {
         const provider = settings.provider
         if (!await keys.status(provider)) throw new Error('Add a ' + compatible[provider].keyName + ' in Settings → AI.')
-        const noTools = compatible[provider].noTools
-        const tools = !(provider === 'github' && githubFallbackModels.some(model => model.id === compatModel && !model.tools)) && !(noTools && noTools.test(compatModel))
-        github.current = await askCompatible({ provider, model: compatModel, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools, redactor: redactor.current })
+        compat.current = await askCompatible({ provider, model: compatModel, settings, mode, history: compat.current, prompt, host: agentHost, events, signal: controller.signal, tools: true, redactor: redactor.current })
       } else {
         ollama.current = await askOllama({ settings, mode, history: ollama.current, prompt, host: agentHost, events, signal: controller.signal, redactor: redactor.current })
       }
@@ -308,8 +306,8 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     <div className="chat-list" ref={list}>
       {!turns.length && <div className="chat-empty">
         {keyed && hasKey === false ? <>
-          <p>{settings.provider === 'github' ? 'Connect GitHub Models with a GitHub token to chat with GPT, Llama, DeepSeek and more about this project.' : isCompatible(settings.provider) ? 'Connect ' + compatible[settings.provider].label + ' with your API key to chat about this project and let the agent make changes.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
-          <button className="text-btn primary" onClick={onSettings}>{settings.provider === 'github' ? 'Add GitHub token' : 'Add API key'}</button>
+          <p>{isCompatible(settings.provider) ? 'Connect ' + compatible[settings.provider].label + ' with your API key to chat about this project and let the agent make changes.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
+          <button className="text-btn primary" onClick={onSettings}>Add API key</button>
         </> : <>
           <p>{mode === 'agent' ? 'Ask for a change. The agent reads the code, then shows each edit and command for you to approve.' : 'Ask about this project. Answers can read your files but never change them.'}</p>
           <div className="chat-suggestions">

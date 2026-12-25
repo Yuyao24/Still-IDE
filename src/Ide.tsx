@@ -1991,7 +1991,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     }
     try {
       return await suggestCode({
-        settings: { provider, model: settings.aiCompleteModel, ollamaUrl: settings.ollamaUrl, githubModel: provider === 'github' ? settings.aiCompleteModel : settings.githubModel },
+        settings: { provider, model: settings.aiCompleteModel, ollamaUrl: settings.ollamaUrl },
         hasKey, path: active.path, language: mode ?? 'text', prefix, suffix, signal,
       })
     } catch (error) {
@@ -4343,7 +4343,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         </nav>
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
-            <PanelBoundary name="Assistant"><Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
+            <PanelBoundary name="Assistant"><Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
               host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} quote={chatQuote} onQuoted={() => setChatQuote(null)} onNewFile={text => newFile('', text)} notify={notify} onMenu={(event, items, onLeave) => setMenu({ x: event.clientX, y: event.clientY, items, width: 210, onLeave })} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} /></PanelBoundary>
           </div>}
         </div>

@@ -32,6 +32,10 @@ describe('settings with impossible values', () => {
       }
     }
   })
+  it('goes back to Claude, with its own model, from a provider that has closed', () => {
+    const result = merge(stored({ aiProvider: 'github', aiCompleteProvider: 'github', aiCompleteModel: 'openai/gpt-4.1-mini' }))
+    expect([result.aiProvider, result.aiCompleteProvider, result.aiCompleteModel]).toEqual([defaults.aiProvider, defaults.aiCompleteProvider, defaults.aiCompleteModel])
+  })
   it('keeps a custom theme with a missing or unreadable colour', () => {
     const broken = { id: 'mine', name: 'Mine', kind: 'light', colors: { editor: '#abcdef', ink: 7, panel: 'red' } }
     const result = merge(stored({ theme: 'mine', customThemes: [broken, null, 4, { name: 'no id' }] }))

@@ -63,7 +63,7 @@ code-signed yet, so Windows SmartScreen may warn you the first time: choose **Mo
   Snippets, file templates, format on save, and spell check in comments and prose.
 - Refactorings: extract variable, function or method, and inline. Moving or renaming a file updates the
   imports that point at it.
-- Optional inline AI suggestions (grey text, Tab to accept) from Claude, GitHub Models, OpenAI, Gemini,
+- Optional inline AI suggestions (grey text, Tab to accept) from Claude, OpenAI, Gemini,
   DeepSeek, Kimi or a local Ollama model.
 
 **Running and debugging**
@@ -88,7 +88,7 @@ code-signed yet, so Windows SmartScreen may warn you the first time: choose **Mo
 - **Ask** answers questions about your project and never changes anything.
 - **Agent** makes changes: it reads the code first, then shows every edit as a diff and every command for
   your OK.
-- It works with Claude, GitHub Models, OpenAI, Gemini, DeepSeek, Kimi, or Ollama offline. Keys are kept in
+- It works with Claude, OpenAI, Gemini, DeepSeek, Kimi, or Ollama offline. Keys are kept in
   the system keychain.
 
 **Calm by design**

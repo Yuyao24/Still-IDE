@@ -113,8 +113,10 @@ export async function start(page: Page, settings: object = {}, files: Record<str
         answered.add(id)
         const url = asked.get(id)!
         if (url.startsWith('https://api.github.com/')) return new TextEncoder().encode(JSON.stringify(url.includes('/pulls?') ? [{ number: 7, title: 'A pull request', body: '', html_url: '', user: { login: 'someone' }, head: { ref: 'pr' }, base: { ref: 'main' }, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }] : [])).buffer
-        const delta = answered.size === 1 ? { tool_calls: window.wanted.map(({ name, args }, index) => ({ index, id: 'c' + (index + 1), function: { name, arguments: JSON.stringify(args) } })) } : { content: 'Done.' }
-        return new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n').buffer
+        const events = answered.size === 1
+          ? window.wanted.map(({ name, args }, index) => ({ type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c' + (index + 1), name, arguments: JSON.stringify(args) } }))
+          : [{ type: 'response.output_text.delta', delta: 'Done.' }]
+        return new TextEncoder().encode([...events, { type: 'response.completed' }].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')).buffer
       },
     }
     Object.assign(window, {
