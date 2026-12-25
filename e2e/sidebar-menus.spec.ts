@@ -196,6 +196,7 @@ test.describe('desktop', () => {
           const [name, ...rest] = (at ? path.slice(at.length + 1) : path).split('/')
           found.set(name, { path: (at ? at + '/' : '') + name, name, directory: rest.length > 0 })
         }
+        if (at === 'outside' && found.size) throw new Error('The path points outside the workspace.')
         if (at && !found.size) throw new Error('It wasn\'t found. It may have been moved, renamed or deleted.')
         return [...found.values()]
       }
@@ -313,6 +314,19 @@ test.describe('desktop', () => {
     await expect(page.getByText('It wasn\'t found')).toHaveCount(0)
     const listed = (await called(page, 'list_directory')).map(args => args.path)
     expect(listed.slice(listed.lastIndexOf('linked') + 1)).toContain('src')
+  })
+
+  test('coming back to the window doesn’t repeat why an open folder can’t be listed', async ({ page }) => {
+    await start(page, { 'src/a.py': 'alpha = 1\n', 'outside/b.py': 'b = 1\n', 'new.txt': 'n\n' })
+    await row(page, 'outside').click()
+    const said = page.locator('.toast', { hasText: 'The path points outside the workspace.' })
+    await expect(said).toBeVisible()
+    // Moving to the trash can take the focus from the window for a moment, on Windows.
+    const refreshed = (await called(page, 'list_files')).length
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect.poll(async () => (await called(page, 'list_files')).length).toBeGreaterThan(refreshed)
+    await expect(said).toBeVisible()
+    await expect(said.locator('.note-times')).toHaveCount(0)
   })
 
   test('two quick pastes make two copies, and a failed move can be tried again', async ({ page }) => {
