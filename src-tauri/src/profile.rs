@@ -274,7 +274,8 @@ mod check {
         Some((data, took))
     }
 
-    const BUSY: &str = "def busy():\n    kept = []\n    print('on')\n    while True:\n        kept.append('x' * 100)\n        if len(kept) > 5000: kept = []\nbusy()\n";
+    /// Line 5 always holds some memory, whenever it's stopped.
+    const BUSY: &str = "def busy():\n    kept = []\n    print('on')\n    while True:\n        kept.append(bytes(100))\n        if len(kept) > 5000: del kept[10:]\nbusy()\n";
 
     #[test]
     fn stopping_keeps_the_samples_so_far() {

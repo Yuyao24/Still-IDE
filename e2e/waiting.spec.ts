@@ -33,7 +33,7 @@ test.setTimeout(15_000)
 test('a query shows its first 2,000 rows and more on request', async ({ page }) => {
   await openDatabase(page)
   await page.evaluate(([first, second]) => {
-    const page = { columns: ['id', 'name'], changed: null, unsaved: false, statements: 1, millis: 38 }
+    const page = { columns: ['id', 'name'], changed: null, statements: 1, millis: 38 }
     window.replies.db_query = () => ({ ...page, rows: first, truncated: true, more: true })
     window.replies.db_more = ({ skip }) => { if (Number(skip) !== 2000) throw new Error('skip ' + skip); return { ...page, rows: second, truncated: false, more: false } }
   }, [rows(1, 2000), rows(2001, 5)])
@@ -66,13 +66,42 @@ test('a running query can be stopped, and says how long it has run', async ({ pa
 
 test('a result that comes after another database was picked isn’t shown there', async ({ page }) => {
   await openDatabase(page)
-  await page.evaluate(() => { window.replies.db_query = () => ({ columns: ['id'], rows: [['1']], changed: null, truncated: false, more: false, unsaved: false, statements: 1, millis: 1 }); window.hold('db_query') })
+  await page.evaluate(() => { window.replies.db_query = () => ({ columns: ['id'], rows: [['1']], changed: null, truncated: false, more: false, statements: 1, millis: 1 }); window.hold('db_query') })
   await run(page).click()
   await held(page, 'db_query')
   await page.locator('.db-label', { hasText: 'sea.db' }).click()
   await page.evaluate(() => window.release('db_query'))
   await expect(page.getByRole('group', { name: 'The query on sky.db is done.' })).toBeVisible()
   await expect(page.locator('.db-grid')).toHaveCount(0)
+})
+
+test('an open transaction is shown until it ends', async ({ page }) => {
+  await openDatabase(page)
+  const note = page.getByText('Not saved yet: a transaction is open.')
+  await page.evaluate(() => {
+    let open = false
+    window.replies.db_in_transaction = ({ conn }) => open && (conn as unknown as { path: string }).path === 'sky.db'
+    window.replies.db_query = ({ sql }) => {
+      if (sql === 'bad') throw new Error('no such table')
+      open = sql === 'BEGIN' || (open && sql !== 'COMMIT')
+      return { columns: [], rows: [], changed: 1, truncated: false, more: false, statements: 1, millis: 1 }
+    }
+  })
+  const type = async (sql: string) => { await page.getByRole('textbox', { name: 'SQL' }).fill(sql); await run(page).click() }
+  await type('BEGIN')
+  await expect(note).toBeVisible()
+  await expect(status(page)).toHaveText('1 row changed · 1 ms · Transaction open')
+  await type('bad')
+  await expect(status(page)).toHaveText('The query failed. · Transaction open')
+  await expect(note).toBeVisible()
+  // It belongs to its database.
+  await page.locator('.db-label', { hasText: 'sea.db' }).click()
+  await expect(note).toHaveCount(0)
+  await page.locator('.db-label', { hasText: 'sky.db' }).click()
+  await expect(note).toBeVisible()
+  await type('COMMIT')
+  await expect(status(page)).toHaveText('1 row changed · 1 ms')
+  await expect(note).toHaveCount(0)
 })
 
 test('a long notebook output shows its ends, all of it, or a tab of its own', async ({ page }) => {

@@ -12,7 +12,7 @@ import type { Notify } from './notices'
 export interface DbConnection { id: string; label: string; kind: 'sqlite' | 'postgres'; path?: string; url?: string; key?: string; source: 'file' | 'env' | 'saved' }
 interface DbColumn { name: string; type: string; key: boolean }
 interface DbTable { schema: string; name: string; view: boolean; columns: DbColumn[] }
-interface DbResult { columns: string[]; rows: (string | null)[][]; changed: number | null; truncated: boolean; more: boolean; unsaved: boolean; millis: number; statements: number }
+interface DbResult { columns: string[]; rows: (string | null)[][]; changed: number | null; truncated: boolean; more: boolean; millis: number; statements: number }
 
 const sqliteFile = /\.(db|sqlite|sqlite3|db3)$/i
 
@@ -52,6 +52,8 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   const [running, setRunning] = useState(false)
   const [seconds, setSeconds] = useState(0)
   const [stopped, setStopped] = useState<{ seconds: number; note: string } | null>(null)
+  /** A transaction is open on the selected database: Rust keeps it from one run to the next. */
+  const [inTransaction, setInTransaction] = useState(false)
   /** The query whose result is shown, or that is running: Rust may be holding more of its rows. */
   const query = useRef<{ id: string; on: DbConnection; text: string } | null>(null)
   const busy = useRef(false)
@@ -98,6 +100,11 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   useEffect(() => { if (selected) { try { localStorage.setItem('still.db.sql.' + root + '.' + selected, sql) } catch { /* private window */ } } }, [sql])
 
   const connArg = (item: DbConnection) => ({ kind: item.kind, path: item.path ?? null, rootPath: root, url: item.url ?? null, key: item.key ?? null })
+  async function checkTransaction(on: DbConnection) {
+    const open = await invoke<boolean>('db_in_transaction', { conn: connArg(on) }).catch(() => false)
+    if (selectedNow.current === on.id) setInTransaction(open === true)
+  }
+  useEffect(() => { setInTransaction(false); if (desktop && !remote && current) void checkTransaction(current) }, [current?.id])
   async function loadTables(item: DbConnection) {
     setTables(previous => ({ ...previous, [item.id]: 'loading' }))
     try { const list = await invoke<DbTable[]>('db_tables', { conn: connArg(item) }); setTables(previous => ({ ...previous, [item.id]: list })) }
@@ -126,6 +133,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
       setResult(previous => previous && { ...previous, rows: previous.rows.map((cells, index) => index === row ? cells.map((cell, at) => at === column ? next : cell) : cells) })
       setEditing(null)
     } catch (problem) { notify.fail('Couldn’t save: ' + String(problem)) }
+    finally { void checkTransaction(current) }
   }
   function exportCsv() {
     if (!result?.columns.length) return
@@ -151,10 +159,12 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
     const here = () => selectedNow.current === on.id
     await waiting(async () => {
       const next = await invoke<DbResult>('db_query', { id, conn: connArg(on), sql: text })
+      await checkTransaction(on)
       if (here()) setResult(next); else notify.done('The query on ' + on.label + ' is done.')
     }, (problem, stop) => {
       if (!here()) { if (stop) notify('The query on ' + on.label + ' was stopped.'); else notify.fail('The query on ' + on.label + ' failed: ' + problem) }
       else if (stop) setStopped(stop); else setError(problem)
+      void checkTransaction(on)
     })
     if (!here()) letGo()
     // A statement may have made or dropped tables.
@@ -215,6 +225,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   }
   function forget(item: DbConnection) {
     setSaved(previous => previous.filter(other => other.id !== item.id))
+    void invoke('db_undo_open', { conn: connArg(item) }).catch(() => {})
     if (item.key) void invoke('db_forget_password', { key: item.key }).catch(() => {})
     if (selected === item.id) setSelected(null)
   }
@@ -279,7 +290,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
           {running ? <button className="text-btn is-stop" onClick={() => { if (query.current) void invoke('db_stop', { id: query.current.id }).catch(notify.fail) }}><Icon glyph={Square} size={11} />Stop</button>
             : <button className="text-btn primary" disabled={!current || !sql.trim()} onClick={() => { void run() }}><Icon glyph={Play} size={12} />Run</button>}
           <span className={'dbg-status' + (error ? ' is-error' : '')}>
-            {running ? 'Running' + (seconds ? ` · ${seconds} s` : '…') : stopped ? `Stopped after ${stopped.seconds} s` : error ? 'The query failed.' : result ? (result.columns.length ? `${result.truncated ? 'First ' : ''}${count(result.rows.length)} row${result.rows.length === 1 ? '' : 's'}` : `${result.changed ?? 0} row${result.changed === 1 ? '' : 's'} changed`) + ` · ${result.millis} ms${result.statements > 1 ? ' · ' + result.statements + ' statements' : ''}` : current ? current.label : ''}
+            {running ? 'Running' + (seconds ? ` · ${seconds} s` : '…') : stopped ? `Stopped after ${stopped.seconds} s` : error ? 'The query failed.' : result ? (result.columns.length ? `${result.truncated ? 'First ' : ''}${count(result.rows.length)} row${result.rows.length === 1 ? '' : 's'}` : `${result.changed ?? 0} row${result.changed === 1 ? '' : 's'} changed`) + ` · ${result.millis} ms${result.statements > 1 ? ' · ' + result.statements + ' statements' : ''}` : current ? current.label : ''}{inTransaction && !running && ' · Transaction open'}
           </span>
           <span className="flex-1" />
           {canEdit && <span className="help db-hint">Double-click a cell to edit it</span>}
@@ -299,11 +310,10 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
                   onDoubleClick={canEdit ? () => setEditing({ row: index, column, value: cell ?? 'NULL' }) : undefined}>{cell === null ? 'NULL' : cell.length > 200 ? cell.slice(0, 200) + '…' : cell}</td>)}</tr>)}</tbody>
           </table>
           : running ? null
-          : result?.unsaved ? null
           : result ? <p className="dbg-empty tests-empty">Done. {result.changed ?? 0} row{result.changed === 1 ? '' : 's'} changed.</p>
           : <p className="dbg-empty tests-empty"><Icon glyph={DatabaseGlyph} size={13} /> Pick a table to see its rows, or write SQL above.</p>}
         {result?.truncated && <div className="db-rest"><span>There are more rows.</span>{result.more && <button className="more-link" aria-disabled={running} onClick={() => { void loadMore() }}>Load 2,000 more</button>}</div>}
-        {result?.unsaved && <p className="dbg-empty tests-empty" role="alert">Nothing was saved: the transaction was still open at the end. Add COMMIT and run it all together.</p>}
+        {inTransaction && !running && <p className="dbg-empty tests-empty" role="alert">Not saved yet: a transaction is open. Run COMMIT to save its changes, or ROLLBACK to undo them.</p>}
       </div>
     </section>
   </div>
