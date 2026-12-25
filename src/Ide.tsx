@@ -72,7 +72,7 @@ import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './Outsi
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 import { notices, watchSave, writeProblem, type Notify } from './notices'
-import { Bell } from './Notices'
+import { Bell } from './NoticeList'
 import { OpenTabs } from './OpenTabs'
 import { CloseTerminal, restart, type RestartWork } from './Restart'
 import { fittingTabs, useDrawerFit, useTabOverflow } from './fit'
