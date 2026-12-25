@@ -1,0 +1,331 @@
+//! What a login prompt asks for, who asks it, and whether a remembered password may answer it.
+//!
+//! With a jump host several ssh processes sign in one after the other, and all of them send their
+//! prompts here. A password must only ever reach the server it was typed for, so it is remembered
+//! under the account ssh names in the prompt ("ann@db's password:", "(ann@db) Password:").
+
+use super::program;
+use crate::{process::command, run_env::dest::Destination};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Password,
+    Passphrase,
+    Code,
+    /// Anything else. Typed hidden, and never remembered.
+    Other,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Password => "password",
+            Kind::Passphrase => "passphrase",
+            Kind::Code => "code",
+            Kind::Other => "other",
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+pub struct Question {
+    pub kind: Kind,
+    /// The account asking, as ssh names it: "user@host".
+    pub asker: Option<String>,
+    /// For a passphrase, the key it unlocks.
+    key: Option<String>,
+}
+
+/// ssh asking whether to go on with a server it has no key for yet.
+pub fn is_new_host_key(prompt: &str) -> bool {
+    let prompt = prompt.trim_start();
+    prompt.starts_with("The authenticity of host ") && prompt.contains("continue connecting (yes/no")
+}
+
+pub fn read(prompt: &str) -> Question {
+    let text = prompt.trim().trim_end_matches(':').trim_end();
+    let question = |kind, asker: Option<&str>, key: Option<&str>| Question { kind, asker: asker.map(account), key: key.map(str::to_owned) };
+    // ssh's own wording.
+    if let Some(key) = text.strip_prefix("Enter passphrase for ") {
+        let key = key.strip_prefix("key ").unwrap_or(key).trim_matches(['\'', '"']);
+        return question(Kind::Passphrase, None, Some(key));
+    }
+    if text.starts_with("Enter PIN for ") {
+        return question(Kind::Other, None, None);
+    }
+    if let Some(name) = text.strip_suffix("'s password").filter(|name| is_account(name)) {
+        return question(Kind::Password, Some(name), None);
+    }
+    // The server's wording, after the account ssh puts in front of it.
+    let (asker, words) = match text.strip_prefix('(').and_then(|rest| rest.split_once(')')) {
+        Some((name, rest)) if is_account(name) => (Some(name), rest),
+        _ => (None, text),
+    };
+    question(kind_of(words), asker, None)
+}
+
+fn is_account(text: &str) -> bool {
+    text.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty()) && !text.contains(char::is_whitespace)
+}
+
+/// Which kind of answer the server's words ask for. Only whole words count, and never names: a
+/// server called "shipping" or an account "me@token-service" says nothing about the answer.
+fn kind_of(text: &str) -> Kind {
+    let lower = text.to_lowercase();
+    if ["one-time password", "one time password"].iter().any(|words| lower.contains(words)) {
+        return Kind::Code;
+    }
+    let mut words = Vec::new();
+    let mut quoted = false;
+    for part in lower.split_whitespace() {
+        let opens = part.starts_with(['\'', '"', '`']);
+        if !quoted && !opens && !part.contains('@') {
+            words.extend(part.split(|c: char| !c.is_alphanumeric()));
+        }
+        quoted = (quoted || opens) && !part.trim_end_matches([':', '.', ',', ')']).ends_with(['\'', '"']);
+    }
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let code = has(&["verification", "code", "otp", "totp", "token", "passcode", "authenticator", "2fa", "duo", "pin"]);
+    let password = has(&["password", "passwort", "passphrase"]);
+    // Changing an expired password asks for the old and the new one: not a login.
+    let changing = has(&["new", "old", "current", "retype", "again", "change", "expired"]);
+    match (password, code) {
+        (true, false) if !changing => Kind::Password,
+        (false, true) => Kind::Code,
+        _ => Kind::Other,
+    }
+}
+
+/// "user@host" as ssh writes it in its password prompt: the user cut at 30 characters.
+fn account(name: &str) -> String {
+    let (user, host) = name.rsplit_once('@').unwrap_or(("", name));
+    format!("{}@{}", user.chars().take(30).collect::<String>(), host.to_lowercase().chars().take(128).collect::<String>())
+}
+
+/// The accounts on the way to a server.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Route {
+    /// The server itself.
+    pub target: String,
+    /// Another ssh signs in first (or a proxy command that could be one).
+    pub proxied: bool,
+    /// Accounts that can't be told apart by name, such as two servers behind one address.
+    unclear: Vec<String>,
+    /// Not every server on the way is known.
+    unknown: bool,
+}
+
+impl Route {
+    /// `resolve` gives the settings ssh would use for one more server (`ssh -G`).
+    pub fn new(destination: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>) -> Route {
+        let target = name_of(destination);
+        let mut route = Route { proxied: destination.proxyjump.is_some() || destination.proxycommand.is_some(), target: target.clone(), unclear: Vec::new(), unknown: false };
+        let mut names = vec![target];
+        route.follow(destination, resolve, &mut names, 0);
+        names.sort();
+        route.unclear = names.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0].clone()).collect();
+        route
+    }
+
+    fn follow(&mut self, from: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>, names: &mut Vec<String>, depth: usize) {
+        if depth > 4 {
+            self.unknown = true;
+            return;
+        }
+        if let Some(jumps) = &from.proxyjump {
+            for jump in jumps.split(',') {
+                let address = if jump.starts_with("ssh://") { jump.to_owned() } else { format!("ssh://{jump}") };
+                match resolve(&address) {
+                    Some(hop) => {
+                        names.push(name_of(&hop));
+                        self.follow(&hop, resolve, names, depth + 1);
+                    }
+                    None => self.unknown = true,
+                }
+            }
+        } else if let Some(line) = &from.proxycommand {
+            // "ssh -W %h:%p bastion" and the like: any plain word may be a server.
+            for word in line.split_whitespace().skip(1).filter(|word| !word.starts_with('-') && !word.contains(['%', '/', '=', '"', '\''])).take(6) {
+                if let Some(hop) = resolve(word) {
+                    names.push(name_of(&hop));
+                }
+            }
+        }
+    }
+}
+
+fn name_of(destination: &Destination) -> String {
+    account(&format!("{}@{}", destination.user, destination.hostkeyalias.as_deref().unwrap_or(&destination.hostname)))
+}
+
+/// The name to remember this question's answer under. None: always ask, and keep nothing.
+///
+/// `names_askers`: this ssh puts the account in front of a server's own words. Without that, any
+/// server on the way could word its prompt like another's.
+pub fn memory_key(question: &Question, names_askers: bool, route: &dyn Fn() -> Option<Route>) -> Option<String> {
+    match question.kind {
+        Kind::Passphrase => question.key.as_ref().filter(|_| names_askers).map(|key| format!("key {key}")),
+        Kind::Password => {
+            let route = route()?;
+            let name = match &question.asker {
+                Some(asker) if names_askers || !route.proxied => asker,
+                None if !route.proxied => &route.target,
+                _ => return None,
+            };
+            (!route.unknown && !route.unclear.contains(name)).then(|| login_key(name))
+        }
+        Kind::Code | Kind::Other => None,
+    }
+}
+
+fn login_key(account: &str) -> String {
+    format!("login {account}")
+}
+
+/// The key for the server's own password, when it can be told apart.
+pub fn target_key(route: &Route) -> Option<String> {
+    (!route.unknown && !route.unclear.contains(&route.target)).then(|| login_key(&route.target))
+}
+
+/// OpenSSH puts "(user@host)" in front of what a server asks since 8.5.
+pub fn names_askers() -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        command(program(), &std::env::temp_dir()).arg("-V").output().is_ok_and(|out| {
+            let text = if out.stderr.is_empty() { out.stdout } else { out.stderr };
+            version(&String::from_utf8_lossy(&text)).is_some_and(|version| version >= (8, 5))
+        })
+    })
+}
+
+fn version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.trim().strip_prefix("OpenSSH_")?;
+    let rest = rest.strip_prefix("for_Windows_").unwrap_or(rest);
+    let (major, rest) = rest.split_once('.')?;
+    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(prompt: &str) -> Kind {
+        read(prompt).kind
+    }
+
+    #[test]
+    fn names_never_decide_what_is_asked() {
+        for host in ["shipping", "barcode-api", "spinnaker", "pin", "token", "duo.example.com", "code"] {
+            for prompt in [format!("ann@{host}'s password: "), format!("(ann@{host}) Password: "), format!("(ann@{host}) Password for ann@{host}:"), format!("pin@{host}'s password:")] {
+                assert_eq!(kind(&prompt), Kind::Password, "{prompt}");
+            }
+            assert_ne!(kind(&format!("Password for {host}:")), Kind::Code);
+        }
+        for key in ["/home/ann/.ssh/id_codesign", "/home/token/pin code/key", "C:\\Users\\pin\\.ssh\\id_rsa"] {
+            assert_eq!(kind(&format!("Enter passphrase for key '{key}': ")), Kind::Passphrase, "{key}");
+            assert_eq!(kind(&format!("Enter PIN for ED25519-SK key {key}: ")), Kind::Other, "{key}");
+        }
+    }
+
+    #[test]
+    fn codes_are_still_codes() {
+        for prompt in ["Verification code: ", "(ann@db) Verification code:", "(ann@db) Duo two-factor login\nPasscode or option (1-2): ", "One-time password (OATH) for `ann': ", "OTP:", "Enter PIN:", "(ann@pin) Token:"] {
+            assert_eq!(kind(prompt), Kind::Code, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn unclear_or_password_changing_prompts_are_hidden_and_not_remembered() {
+        for prompt in ["(ann@db) New password: ", "(ann@db) Retype new password:", "(ann@db) Current password:", "Enter ann@db's old password: ", "Password + token:", "Contraseña:"] {
+            assert_eq!(kind(prompt), Kind::Other, "{prompt}");
+            assert_eq!(memory_key(&read(prompt), true, &|| Some(direct())), None);
+        }
+    }
+
+    #[test]
+    fn only_a_new_host_key_question_is_one() {
+        assert!(is_new_host_key("The authenticity of host 'db (10.0.0.2)' can't be established.\nED25519 key fingerprint is SHA256:x.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "));
+        assert!(!is_new_host_key("(ann@db) The authenticity of host x: continue connecting (yes/no)?"));
+        assert!(!is_new_host_key("Accept updated hostkeys? (yes/no): "));
+    }
+
+    fn to(user: &str, host: &str) -> Destination {
+        Destination { user: user.into(), hostname: host.into(), port: 22, proxyjump: None, proxycommand: None, hostkeyalias: None }
+    }
+    fn direct() -> Route {
+        Route::new(&to("ann", "db"), &|_| None)
+    }
+    /// "bastion" is gate.example, "inner" goes through bastion, and "same" is the target's address.
+    fn resolve(name: &str) -> Option<Destination> {
+        let name = name.trim_start_matches("ssh://");
+        let (user, host) = name.split_once('@').unwrap_or(("ann", name));
+        let host = host.split(':').next().unwrap();
+        Some(match host {
+            "bastion" => to(user, "gate.example"),
+            "inner" => Destination { proxyjump: Some("bastion".into()), ..to(user, "inner.example") },
+            "same" => to(user, "db"),
+            "loop" => Destination { proxyjump: Some("loop".into()), ..to(user, "loop") },
+            "broken" => return None,
+            _ => to(user, host),
+        })
+    }
+    fn via(jump: &str) -> Route {
+        Route::new(&Destination { proxyjump: Some(jump.into()), ..to("ann", "db") }, &resolve)
+    }
+    fn key(prompt: &str, route: &Route, names: bool) -> Option<String> {
+        memory_key(&read(prompt), names, &|| Some(route.clone()))
+    }
+
+    #[test]
+    fn each_server_on_the_way_has_its_own_password() {
+        let route = via("ann@bastion");
+        let (target, jump) = (key("ann@db's password:", &route, true), key("ann@gate.example's password:", &route, true));
+        assert_eq!(target.as_deref(), Some("login ann@db"));
+        assert_eq!(jump.as_deref(), Some("login ann@gate.example"));
+        assert_eq!(key("(ann@db) Password: ", &route, true), target, "both ways of asking are one account");
+        assert_eq!(target_key(&route), target);
+        assert_eq!(key("Password: ", &route, true), None, "nobody named");
+        // The words after the name are the server's: they can't claim to be someone else.
+        assert_eq!(key("(ann@gate.example) ann@db's password:", &route, true), jump);
+    }
+
+    #[test]
+    fn an_old_ssh_with_a_jump_host_remembers_nothing() {
+        for prompt in ["ann@db's password:", "Password:", "Enter passphrase for key '/k':"] {
+            assert_eq!(key(prompt, &via("bastion"), false), None, "{prompt}");
+        }
+        assert_eq!(key("Password:", &direct(), false).as_deref(), Some("login ann@db"));
+    }
+
+    #[test]
+    fn accounts_that_look_the_same_are_never_filled_in() {
+        for jump in ["same", "ann@same:2223", "bastion,same", "broken", "loop"] {
+            assert_eq!(key("ann@db's password:", &via(jump), true), None, "{jump}");
+            assert_eq!(target_key(&via(jump)), None, "{jump}");
+        }
+        assert!(key("ann@db's password:", &via("bob@same"), true).is_some(), "another user");
+        assert!(key("ann@db's password:", &via("inner"), true).is_some());
+        let command = |line: &str| Route::new(&Destination { proxycommand: Some(line.into()), ..to("ann", "db") }, &resolve);
+        assert_eq!(key("ann@db's password:", &command("ssh -W %h:%p same"), true), None);
+        assert!(key("ann@db's password:", &command("ssh -W %h:%p bastion"), true).is_some());
+        assert_eq!(memory_key(&read("ann@db's password:"), true, &|| None), None, "unknown route");
+    }
+
+    #[test]
+    fn long_user_names_match_what_ssh_prints() {
+        let user = "u".repeat(40);
+        let route = Route::new(&to(&user, "DB"), &resolve);
+        assert_eq!(key(&format!("{}@db's password:", "u".repeat(30)), &route, true), target_key(&route));
+        assert_eq!(key(&format!("({user}@db) Password:"), &route, true), target_key(&route));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version("OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13"), Some((9, 6)));
+        assert_eq!(version("OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2"), Some((8, 1)));
+        assert_eq!(version("OpenSSH_10.2p1"), Some((10, 2)));
+        assert_eq!(version("Sun_SSH_1.1"), None);
+    }
+}

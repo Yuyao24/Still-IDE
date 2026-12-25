@@ -124,7 +124,7 @@ pub fn lsp_start(app: AppHandle, servers: State<Servers>, root_path: String, lan
     };
     let mut cmd = command(&program, &cwd);
     cmd.args(&args);
-    spawn(&app, &servers, id, name, cmd).map(Some)
+    spawn(&app, &servers, id, name, cmd, None).map(Some)
 }
 
 /// Is a server with this id still running? (Then it is reused.)
@@ -137,7 +137,8 @@ pub fn running(servers: &Servers, id: &str) -> Option<Started> {
 }
 
 /// Starts a server process (local, or `ssh … server` for a project on a server) and relays its messages.
-pub fn spawn(app: &AppHandle, servers: &Servers, id: String, name: &str, mut cmd: std::process::Command) -> Result<Started> {
+/// `seat` is its place on a shared SSH connection, kept until it ends.
+pub fn spawn(app: &AppHandle, servers: &Servers, id: String, name: &str, mut cmd: std::process::Command, seat: Option<crate::ssh::Seat>) -> Result<Started> {
     let app = app.clone();
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
     let stdout = child.stdout.take().ok_or("The language server has no output.")?;
@@ -159,6 +160,7 @@ pub fn spawn(app: &AppHandle, servers: &Servers, id: String, name: &str, mut cmd
     let events = app.clone();
     let reader_id = id.clone();
     std::thread::spawn(move || {
+        let _seat = seat;
         let mut reader = BufReader::new(stdout);
         loop {
             // Headers, then a blank line, then exactly Content-Length bytes of JSON.

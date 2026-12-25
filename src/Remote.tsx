@@ -344,7 +344,7 @@ export function PasswordDialog({ host, retry, onAnswer }: { host: string; retry:
  * One question from the server while signing in, in the server's own words: a password,
  * a key passphrase, or a one-time verification code. Passwords stay in memory for this session.
  */
-export function LoginPrompt({ host, prompt, kind, retry, onAnswer }: { host: string; prompt: string; kind: string; retry: boolean; onAnswer: (answer: string | null) => void }) {
+export function LoginPrompt({ host, prompt, kind, retry, kept = true, onAnswer }: { host: string; prompt: string; kind: string; retry: boolean; kept?: boolean; onAnswer: (answer: string | null) => void }) {
   const [value, setValue] = useState('')
   const [show, setShow] = useState(false)
   const code = kind === 'code'
@@ -361,6 +361,7 @@ export function LoginPrompt({ host, prompt, kind, retry, onAnswer }: { host: str
       {retry && <p className="form-error" role="alert">{kind === 'password' ? "That password didn't work. Try again." : 'The server asked again. Check what you typed.'}</p>}
       <p className="help">{code
         ? 'The server asks for a one-time code as a second step. It is sent straight to the server and not kept.'
+        : !kept ? 'It is sent straight to the server and not kept, so Still asks again the next time it connects.'
         : kind === 'passphrase' ? 'Unlocks your SSH key for this session. Still keeps it in memory until you quit and never writes it to disk.'
         : 'Still keeps this password in memory until you quit and never writes it to disk. An SSH key avoids this prompt entirely.'}</p>
       <div className="sheet-actions">

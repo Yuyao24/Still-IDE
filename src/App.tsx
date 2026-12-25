@@ -58,10 +58,10 @@ export default function App() {
   }, [])
   const [asking, setAsking] = useState<{ host: string; retry: boolean; answer: (value: string | null) => void } | null>(null)
   // Sign-in questions from SSH (password, key passphrase, verification code), one at a time.
-  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean }[]>([])
+  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean }[]>([])
   useEffect(() => {
     if (!isTauri()) return
-    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
+    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
     return () => { void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
@@ -334,7 +334,7 @@ export default function App() {
         setQuestion(null)
         void trust.answer(workspace, answer.trusted, answer.parent).then(() => setView({ kind: 'workspace', workspace, options, trusted: answer.trusted })).catch(notify)
       }} />}
-    {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
+    {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry} kept={logins[0].kept}
       onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}
     {asking && <PasswordDialog host={asking.host} retry={asking.retry} onAnswer={value => { asking.answer(value); setAsking(null) }} />}
     {pending && <div className="update-bar" role="status">
