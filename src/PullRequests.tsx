@@ -66,7 +66,7 @@ function PatchView({ patch }: { patch: string }) {
   return <pre className="pr-patch">{patch.split('\n').map((line, index) => <span key={index} className={line.startsWith('@@') ? 'is-hunk' : line.startsWith('+') ? 'is-add' : line.startsWith('-') ? 'is-del' : ''}>{line + '\n'}</span>)}</pre>
 }
 
-export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: Notify; onCheckout: (checkout: () => Promise<void>) => Promise<void>; onLink: (url: string) => void }) {
+export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: Notify; onCheckout: (number: number) => Promise<void>; onLink: (url: string) => void }) {
   const [repo, setRepo] = useState<{ owner: string; repo: string } | null | undefined>(undefined)
   const [pulls, setPulls] = useState<Pull[] | null>(null)
   const [error, setError] = useState('')
@@ -104,13 +104,7 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
   async function checkout() {
     if (!picked) return
     setBusy(true)
-    try {
-      await onCheckout(async () => {
-        const branch = await api.checkoutPr(rootPath, picked.number)
-        notify.done('Switched to ' + branch + ' (pull request #' + picked.number + ').')
-      })
-    }
-    catch (problem) { notify.fail(problem) } finally { setBusy(false) }
+    try { await onCheckout(picked.number) } finally { setBusy(false) }
   }
   async function send() {
     if (!picked || !repo || !reply.trim()) return
