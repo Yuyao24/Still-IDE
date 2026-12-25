@@ -112,6 +112,10 @@ pub struct Route {
     pub proxied: bool,
     /// Accounts that can't be told apart by name, such as two servers behind one address.
     unclear: Vec<String>,
+    /// Each account's machine, so that a password isn't used for another behind the same name.
+    machines: Vec<(String, String)>,
+    /// The whole route, for an account it doesn't list.
+    whole: String,
     /// Not every server on the way is known.
     unknown: bool,
 }
@@ -120,39 +124,84 @@ impl Route {
     /// `resolve` gives the settings ssh would use for one more server (`ssh -G`).
     pub fn new(destination: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>) -> Route {
         let target = name_of(destination);
-        let mut route = Route { proxied: destination.proxyjump.is_some() || destination.proxycommand.is_some(), target: target.clone(), unclear: Vec::new(), unknown: false };
-        let mut names = vec![target];
-        route.follow(destination, resolve, &mut names, 0);
+        let mut route = Route {
+            proxied: destination.proxyjump.is_some() || destination.proxycommand.is_some(),
+            machines: vec![(target.clone(), destination.digest())],
+            whole: destination.digest(),
+            target,
+            unclear: Vec::new(),
+            unknown: false,
+        };
+        route.follow(destination, resolve, 0);
+        let mut names: Vec<_> = route.machines.iter().map(|(name, _)| name.clone()).collect();
         names.sort();
         route.unclear = names.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0].clone()).collect();
         route
     }
 
-    fn follow(&mut self, from: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>, names: &mut Vec<String>, depth: usize) {
-        if depth > 4 {
+    fn follow(&mut self, from: &Destination, resolve: &dyn Fn(&str) -> Option<Destination>, depth: usize) {
+        let hops = match (&from.proxyjump, &from.proxycommand) {
+            (Some(jumps), _) => Some(jumps.split(',').map(|jump| if jump.starts_with("ssh://") { jump.to_owned() } else { format!("ssh://{jump}") }).collect()),
+            (None, Some(line)) => proxy_hops(line),
+            (None, None) => return,
+        };
+        let Some(hops) = hops.filter(|_| depth < 5) else {
             self.unknown = true;
             return;
-        }
-        if let Some(jumps) = &from.proxyjump {
-            for jump in jumps.split(',') {
-                let address = if jump.starts_with("ssh://") { jump.to_owned() } else { format!("ssh://{jump}") };
-                match resolve(&address) {
-                    Some(hop) => {
-                        names.push(name_of(&hop));
-                        self.follow(&hop, resolve, names, depth + 1);
-                    }
-                    None => self.unknown = true,
+        };
+        for hop in hops {
+            match resolve(&hop) {
+                Some(hop) => {
+                    self.machines.push((name_of(&hop), hop.digest()));
+                    self.follow(&hop, resolve, depth + 1);
                 }
-            }
-        } else if let Some(line) = &from.proxycommand {
-            // "ssh -W %h:%p bastion" and the like: any plain word may be a server.
-            for word in line.split_whitespace().skip(1).filter(|word| !word.starts_with('-') && !word.contains(['%', '/', '=', '"', '\''])).take(6) {
-                if let Some(hop) = resolve(word) {
-                    names.push(name_of(&hop));
-                }
+                None => self.unknown = true,
             }
         }
     }
+
+    fn login_key(&self, account: &str) -> Option<String> {
+        if self.unknown || self.unclear.iter().any(|name| name == account) {
+            return None;
+        }
+        let machine = self.machines.iter().find(|(name, _)| name == account).map_or(&self.whole, |(_, machine)| machine);
+        Some(format!("login {account} {machine}"))
+    }
+}
+
+/// The servers a proxy command signs in to. None when that isn't certain, as for a script.
+fn proxy_hops(line: &str) -> Option<Vec<String>> {
+    let plain = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "@._-:/\\".contains(c));
+    let passes = |word: &str| matches!(word, "%h:%p" | "[%h]:%p" | "%h" | "%p");
+    let mut words = line.split_whitespace().skip_while(|word| *word == "exec");
+    let program = words.next().filter(|word| plain(word))?;
+    let program = program.rsplit(['/', '\\']).next()?.trim_end_matches(".exe").to_ascii_lowercase();
+    if ["nc", "ncat", "netcat", "socat", "connect", "corkscrew", "cloudflared"].contains(&program.as_str()) {
+        // These only carry the connection, unless the line runs something else as well.
+        return (!line.contains([';', '|', '&', '`', '$', '\n', '(', '<', '>']) && !line.to_ascii_lowercase().contains("exec:") && !line.to_ascii_lowercase().contains("system:")).then(Vec::new);
+    }
+    if program != "ssh" {
+        return None;
+    }
+    let (mut user, mut port, mut host) = (None, None, None);
+    while let Some(word) = words.next() {
+        match word {
+            "-q" | "-T" | "-a" | "-x" | "-4" | "-6" => {}
+            "-W" => { words.next().filter(|word| passes(word))?; }
+            "-l" => user = Some(words.next().filter(|word| plain(word))?),
+            "-p" => port = Some(words.next().filter(|word| plain(word))?),
+            _ if host.is_none() && plain(word) && !word.starts_with('-') && !word.contains([':', '/', '\\']) => host = Some(word),
+            // What runs on the jump host: "nc %h %p".
+            _ if host.is_some() && matches!(word, "nc" | "netcat" | "ncat") => {
+                if !words.all(passes) { return None }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let host = host?;
+    let user = if host.contains('@') { String::new() } else { user.map(|user| format!("{user}@")).unwrap_or_default() };
+    Some(vec![format!("ssh://{user}{host}{}", port.map(|port| format!(":{port}")).unwrap_or_default())])
 }
 
 fn name_of(destination: &Destination) -> String {
@@ -173,19 +222,15 @@ pub fn memory_key(question: &Question, names_askers: bool, route: &dyn Fn() -> O
                 None if !route.proxied => &route.target,
                 _ => return None,
             };
-            (!route.unknown && !route.unclear.contains(name)).then(|| login_key(name))
+            route.login_key(name)
         }
         Kind::Code | Kind::Other => None,
     }
 }
 
-fn login_key(account: &str) -> String {
-    format!("login {account}")
-}
-
 /// The key for the server's own password, when it can be told apart.
 pub fn target_key(route: &Route) -> Option<String> {
-    (!route.unknown && !route.unclear.contains(&route.target)).then(|| login_key(&route.target))
+    route.login_key(&route.target)
 }
 
 /// OpenSSH puts "(user@host)" in front of what a server asks since 8.5.
@@ -282,8 +327,8 @@ mod tests {
     fn each_server_on_the_way_has_its_own_password() {
         let route = via("ann@bastion");
         let (target, jump) = (key("ann@db's password:", &route, true), key("ann@gate.example's password:", &route, true));
-        assert_eq!(target.as_deref(), Some("login ann@db"));
-        assert_eq!(jump.as_deref(), Some("login ann@gate.example"));
+        assert!(target.as_deref().unwrap().starts_with("login ann@db "));
+        assert!(jump.as_deref().unwrap().starts_with("login ann@gate.example "));
         assert_eq!(key("(ann@db) Password: ", &route, true), target, "both ways of asking are one account");
         assert_eq!(target_key(&route), target);
         assert_eq!(key("Password: ", &route, true), None, "nobody named");
@@ -296,7 +341,7 @@ mod tests {
         for prompt in ["ann@db's password:", "Password:", "Enter passphrase for key '/k':"] {
             assert_eq!(key(prompt, &via("bastion"), false), None, "{prompt}");
         }
-        assert_eq!(key("Password:", &direct(), false).as_deref(), Some("login ann@db"));
+        assert_eq!(key("Password:", &direct(), false), target_key(&direct()));
     }
 
     #[test]
@@ -310,7 +355,17 @@ mod tests {
         let command = |line: &str| Route::new(&Destination { proxycommand: Some(line.into()), ..to("ann", "db") }, &resolve);
         assert_eq!(key("ann@db's password:", &command("ssh -W %h:%p same"), true), None);
         assert!(key("ann@db's password:", &command("ssh -W %h:%p bastion"), true).is_some());
+        for line in ["ssh -W %h:%p ann@same", "/usr/bin/ssh -q -l ann -p 2222 same nc %h %p", "ssh -o X=y -W %h:%p bastion", "ssh -W %h:%p \"bastion\"", "./jump.sh %h", "ssh -W %h:%p %r@bastion", "nc %h %p; ssh same", "ssh -J same -W %h:%p bastion"] {
+            assert_eq!(key("ann@db's password:", &command(line), true), None, "{line}");
+        }
+        assert!(key("ann@db's password:", &command("nc -X 5 -x proxy:1080 %h %p"), true).is_some());
         assert_eq!(memory_key(&read("ann@db's password:"), true, &|| None), None, "unknown route");
+    }
+
+    #[test]
+    fn another_machine_behind_the_same_name_is_another_account() {
+        let port = |port| target_key(&Route::new(&Destination { port, ..to("ann", "localhost") }, &resolve));
+        assert_ne!(port(2222), port(2223));
     }
 
     #[test]
