@@ -94,7 +94,7 @@ pub(crate) fn judge(base: Base, entries: &[serde_json::Value]) -> Judged {
 /// How a backup key's entries are judged: `|root` is a local project (found or not), anything else remote.
 pub(crate) fn base_for(key: &str) -> (Option<PathBuf>, bool) {
     match key.split_once('|') {
-        Some(("", local)) => (crate::workspace::root(local).ok(), true),
+        Some(("", local)) => (crate::workspace::folder(local).ok(), true),
         _ => (None, false),
     }
 }

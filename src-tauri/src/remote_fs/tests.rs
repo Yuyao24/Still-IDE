@@ -1006,6 +1006,34 @@ fn files_are_listed_a_part_at_a_time() {
 }
 
 #[test]
+fn only_a_builds_target_folder_is_left_out_of_the_files() {
+    for v in variants() {
+        let c = Case::new("find-target", &v);
+        for path in ["app/Cargo.toml", "app/target/debug/x.d", "app/src/target/mod.rs", "it's/target/CACHEDIR.TAG", "target/notes.md"] { c.file(path, ""); }
+        let mut found = crate::ssh::files_remote(&c.runner(), &c.root()).unwrap();
+        found.sort();
+        assert_eq!(found, ["app/Cargo.toml", "app/src/target/mod.rs", "target/notes.md"], "{}", v.name);
+    }
+}
+
+#[test]
+fn a_save_keeps_the_files_encoding_and_respects_read_only() {
+    for v in variants() {
+        let c = Case::new("save-encoding", &v);
+        let (r, root) = (c.runner(), c.root());
+        let target = c.file("old.txt", "");
+        fs::write(&target, b"caf\xe9\r\n").unwrap();
+        save(&r, &root, "old.txt", "cafés\n", "café\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"caf\xe9s\r\n", "{}", v.name);
+        assert!(save(&r, &root, "old.txt", "→\n", "cafés\n").unwrap_err().contains("Windows-1252"), "{}", v.name);
+        fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+        assert_eq!(save(&r, &root, "old.txt", "new\n", "cafés\n").unwrap_err(), READ_ONLY, "{}", v.name);
+        assert_eq!(fs::read(&target).unwrap(), b"caf\xe9s\r\n", "{}", v.name);
+        assert_eq!(fs::read_dir(&c.root).unwrap().count(), 1, "{}: no copies are left", v.name);
+    }
+}
+
+#[test]
 fn grep_can_stay_in_one_folder() {
     for v in variants() {
         let c = Case::new("grep-folder", &v);

@@ -3,39 +3,82 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{atomic::{AtomicU64, Ordering}, Mutex},
+    time::Duration,
 };
+use crate::encoding;
 use regex::{Regex, RegexBuilder};
 
 pub type Result<T> = std::result::Result<T, String>;
 
-const SKIP: &[&str] = &[
-    ".git",
-    ".venv",
-    "node_modules",
-    "target",
-    "__pycache__",
-    "bin",
-    ".gradle",
-];
+const SKIP: &[&str] = &[".git", ".venv", "node_modules", "__pycache__", ".gradle"];
 pub(crate) const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 static SAVE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Why a save was refused. The interface looks for these words (Ide.tsx, `changedOutside`).
 pub(crate) const DISK_CHANGED: &str = "The file changed on disk since you opened it, so it wasn't saved.";
 pub(crate) const DISK_DELETED: &str = "The file was deleted on disk, so it wasn't saved.";
+pub(crate) const READ_ONLY: &str = "This file is read-only, so it wasn't saved. Allow changes to it in your file manager, or use Save as to keep your changes in another file.";
+const TOO_LARGE: &str = "The editor opens text files up to 4 MB.";
+const TAKEN: &str = "Something with this name already exists.";
 
+/// An error for the person. What the operating system says ("File exists (os error 17)", in the
+/// system's language) becomes a sentence that says what to do; anything else stays as it is.
 pub fn err(error: impl std::fmt::Display) -> String {
-    error.to_string()
+    let text = error.to_string();
+    let Some(code) = text.strip_suffix(')').and_then(|text| text.rsplit_once("(os error ")).and_then(|(_, code)| code.parse().ok()) else { return text };
+    let system = std::io::Error::from_raw_os_error(code);
+    match (text.strip_suffix(&system.to_string()), explain(&system)) {
+        (Some(before), Some(meaning)) => format!("{before}{meaning}"),
+        _ => text,
+    }
 }
 
-pub fn root(path: &str) -> Result<PathBuf> {
+fn explain(error: &std::io::Error) -> Option<&'static str> {
+    use std::io::ErrorKind::*;
+    // Windows: another program has the file, or part of it, open for itself.
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        return Some("Another program is using this file or folder. Close it there, then try again.");
+    }
+    Some(match error.kind() {
+        NotFound => "It wasn't found. It may have been moved, renamed or deleted.",
+        PermissionDenied => "Access was denied. Check who may use this file or folder, and that no other program has it open.",
+        AlreadyExists => TAKEN,
+        StorageFull | QuotaExceeded => "There's no space left on this disk. Free some space, then try again.",
+        ReadOnlyFilesystem => "This disk is read-only, so nothing can be changed on it.",
+        NotADirectory => "Part of this path is a file, not a folder.",
+        IsADirectory => "This is a folder, not a file.",
+        DirectoryNotEmpty => "This folder isn't empty.",
+        InvalidFilename => "This name can't be used here. It may be too long, or have characters that aren't allowed.",
+        FileTooLarge => "The file is too large for this disk.",
+        ResourceBusy | ExecutableFileBusy => "Another program is using this file or folder. Close it there, then try again.",
+        _ => return None,
+    })
+}
+
+/// The folders opened since Still started, as the disk spells them.
+static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A folder on this computer, opened as a project or not.
+pub fn folder(path: &str) -> Result<PathBuf> {
     let path = Path::new(path).canonicalize().map_err(err)?;
     if path.is_dir() {
         Ok(path)
     } else {
         Err("Select a workspace folder.".into())
     }
+}
+
+/// The open project's folder. A folder that wasn't opened is refused, so what the page sends can't
+/// reach the rest of the disk by naming another one.
+pub fn root(path: &str) -> Result<PathBuf> {
+    let path = folder(path)?;
+    // Tests call commands on folders of their own.
+    if cfg!(test) || is_open(&OPENED.lock().map_err(err)?, &path) { Ok(path) } else { Err("This folder isn't open in Still.".into()) }
+}
+
+fn is_open(opened: &[PathBuf], path: &Path) -> bool {
+    opened.iter().any(|open| path.starts_with(open))
 }
 
 pub fn relative(path: &str) -> Result<&Path> {
@@ -71,31 +114,65 @@ pub struct Entry {
     name: String,
     pub(crate) path: String,
     pub(crate) directory: bool,
+    /// A link (on Windows also a junction), which may lead anywhere.
+    #[serde(skip)]
+    link: bool,
 }
 
-fn list(base: &Path, folder: &Path) -> Result<Vec<Entry>> {
+/// What a build or a tool made, and can make again: left out of the tree, Quick open and search.
+/// `bin` and `target` are also ordinary names (Rust's `src/bin`), so those are looked into.
+fn generated(folder: &Path, name: &str) -> bool {
+    let beside = |names: &[&str]| names.iter().any(|name| folder.with_file_name(name).exists());
+    match name {
+        "target" => folder.join("CACHEDIR.TAG").exists() || beside(&["Cargo.toml", "pom.xml", "build.sbt"]),
+        "bin" => beside(&[".classpath"]) || is_dotnet(folder.parent()) || holds_classes(folder),
+        _ => SKIP.contains(&name),
+    }
+}
+
+fn is_dotnet(folder: Option<&Path>) -> bool {
+    folder.and_then(|folder| fs::read_dir(folder).ok()).is_some_and(|items| items.flatten()
+        .any(|item| Path::new(&item.file_name()).extension().is_some_and(|kind| kind == "csproj" || kind == "fsproj" || kind == "vbproj")))
+}
+
+/// Whether Java was compiled into this folder, as running a Java file in Still does. Looks at the first items only.
+fn holds_classes(folder: &Path) -> bool {
+    let (mut folders, mut left) = (vec![folder.to_path_buf()], 200);
+    while let Some(folder) = folders.pop() {
+        for item in fs::read_dir(folder).into_iter().flatten().flatten() {
+            if left == 0 { return false }
+            left -= 1;
+            let path = item.path();
+            if path.extension().is_some_and(|kind| kind == "class") { return true }
+            if item.file_type().is_ok_and(|kind| kind.is_dir()) { folders.push(path) }
+        }
+    }
+    false
+}
+
+/// What's in `folder`, which the project calls `shown` (through a link, that isn't where it is).
+fn list(folder: &Path, shown: &str) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(folder).map_err(err)? {
         let Ok(item) = item else { continue };
         let Ok(kind) = item.file_type() else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
+        let link = kind.is_symlink();
+        // What the link leads to; one that leads nowhere is shown as a file.
+        let target = if link { fs::metadata(item.path()).ok().map(|meta| meta.file_type()) } else { Some(kind) };
+        let directory = target.is_some_and(|kind| kind.is_dir());
         if name == ".still-initialized"
-            || (!kind.is_file() && !kind.is_dir())
-            || (kind.is_dir() && SKIP.contains(&name.as_str()))
+            || target.is_some_and(|kind| !kind.is_file() && !kind.is_dir())
+            || (directory && generated(&item.path(), &name))
         {
             continue;
         }
-        let path = item.path();
-        let path = path
-            .strip_prefix(base)
-            .map_err(err)?
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        entries.push(Entry {
-            name,
-            path,
-            directory: kind.is_dir(),
-        });
+        if kind.is_file() && unfinished_save(&name) {
+            clear_unfinished(item.path());
+            continue;
+        }
+        let path = if shown.is_empty() { name.clone() } else { format!("{shown}/{name}") };
+        entries.push(Entry { name, path, directory, link });
     }
     entries.sort_by_cached_key(|entry| (!entry.directory, entry.name.to_lowercase()));
     Ok(entries)
@@ -103,7 +180,10 @@ fn list(base: &Path, folder: &Path) -> Result<Vec<Entry>> {
 
 #[tauri::command]
 pub fn workspace_info(path: String) -> Result<WorkspaceInfo> {
-    let path = root(&path)?;
+    let path = folder(&path)?;
+    let mut opened = OPENED.lock().map_err(err)?;
+    if !opened.contains(&path) { opened.push(path.clone()) }
+    drop(opened);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
@@ -113,7 +193,25 @@ pub fn workspace_info(path: String) -> Result<WorkspaceInfo> {
     })
 }
 
-#[tauri::command]
+/// The name a save gives the new text until it takes the file's place.
+fn unfinished_name() -> String {
+    format!(".still-save-{}-{}", std::process::id(), SAVE_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn unfinished_save(name: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    name.strip_prefix(".still-save-").and_then(|rest| rest.split_once('-')).is_some_and(|(process, count)| number(process) && number(count))
+}
+
+/// Removes what a save left behind when Still was ended in the middle of it; the file itself still has its
+/// old text. A save takes far less than a minute, so a newer one may still be going on in another window.
+fn clear_unfinished(path: PathBuf) {
+    let old = |path: &Path| fs::symlink_metadata(path).and_then(|meta| meta.modified()).is_ok_and(|time| time.elapsed().is_ok_and(|age| age > UNFINISHED));
+    if old(&path) { let _ = fs::remove_file(path); }
+}
+const UNFINISHED: Duration = Duration::from_secs(60);
+
+#[tauri::command(async)]
 pub fn list_directory(root_path: String, path: String) -> Result<Vec<Entry>> {
     let base = root(&root_path)?;
     let folder = if path.is_empty() {
@@ -121,7 +219,7 @@ pub fn list_directory(root_path: String, path: String) -> Result<Vec<Entry>> {
     } else {
         resolve(&base, &path)?
     };
-    list(&base, &folder)
+    list(&folder, &path)
 }
 
 /// Where a walk through the project stopped, so it can go on from there later.
@@ -134,14 +232,14 @@ pub struct Rest {
 }
 
 /// Goes through the project's files, folder by folder, without following links.
-struct Walk {
+pub(crate) struct Walk {
     base: PathBuf,
     pending: Vec<PathBuf>,
     entries: std::vec::IntoIter<Entry>,
 }
 
 impl Walk {
-    fn new(base: &Path, from: &Path) -> Self {
+    pub(crate) fn new(base: &Path, from: &Path) -> Self {
         Walk { base: base.to_path_buf(), pending: vec![from.to_path_buf()], entries: Vec::new().into_iter() }
     }
 
@@ -156,7 +254,7 @@ impl Walk {
             relative(file)?;
             let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
             if let Some(folder) = place(folder) {
-                entries = list(base, &folder).unwrap_or_default();
+                entries = list(&folder, &shown(base, &folder)).unwrap_or_default();
                 // Its folders are already waiting.
                 entries.retain(|entry| !entry.directory);
                 let name = name.to_lowercase();
@@ -172,10 +270,14 @@ impl Walk {
     /// What is left to do, or None at the end of the project.
     fn rest(mut self) -> Option<Rest> {
         let file = self.next()?.path;
-        let folders = self.pending.iter().filter_map(|folder| folder.strip_prefix(&self.base).ok())
-            .map(|folder| folder.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")).collect();
+        let folders = self.pending.iter().map(|folder| shown(&self.base, folder)).collect();
         Some(Rest { file: Some(file), folders })
     }
+}
+
+/// A folder's path in the project.
+fn shown(base: &Path, folder: &Path) -> String {
+    folder.strip_prefix(base).unwrap_or(folder).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 impl Iterator for Walk {
@@ -184,11 +286,13 @@ impl Iterator for Walk {
     fn next(&mut self) -> Option<Entry> {
         loop {
             for entry in self.entries.by_ref() {
+                // A linked file is somewhere else too, or outside the project; a linked folder could go in circles.
+                if entry.link { continue }
                 if !entry.directory { return Some(entry) }
                 self.pending.push(self.base.join(&entry.path));
             }
             let folder = self.pending.pop()?;
-            self.entries = list(&self.base, &folder).unwrap_or_default().into_iter();
+            self.entries = list(&folder, &shown(&self.base, &folder)).unwrap_or_default().into_iter();
         }
     }
 }
@@ -224,18 +328,14 @@ fn find_in(base: &Path, rest: Option<Rest>, limit: usize) -> Result<Found> {
     Ok(Found { files, rest: walk.rest() })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_file(root_path: String, path: String) -> Result<String> {
     let path = resolve(&root(&root_path)?, &path)?;
     let metadata = path.metadata().map_err(err)?;
     if !metadata.is_file() || metadata.len() > FILE_LIMIT {
-        return Err("The editor opens text files up to 4 MB.".into());
+        return Err(TOO_LARGE.into());
     }
-    let contents = fs::read_to_string(path).map_err(err)?;
-    if contents.contains('\0') {
-        return Err("This file contains binary data.".into());
-    }
-    Ok(contents)
+    Ok(encoding::decode(fs::read(path).map_err(err)?)?.0)
 }
 
 /// A quick look at a file on disk, to notice outside changes without reading it.
@@ -288,7 +388,7 @@ pub async fn file_stamps(root_path: String, paths: Vec<String>) -> Result<Vec<St
 
 /// Saves an open file, but only if the disk still holds `previous`. The check and the write happen
 /// under the project-write lock, so a racing save or assistant write can't slip in between them.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_file(
     root_path: String,
     path: String,
@@ -305,32 +405,28 @@ pub(crate) fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path
     }
     let full = resolve(&base, path)?;
     // The file was text when it was opened, so if it isn't now, it changed.
-    let on_disk = fs::read_to_string(&full).map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidData => DISK_CHANGED.to_string(),
-        _ => err(error),
-    })?;
+    let (on_disk, encoding) = encoding::decode(fs::read(&full).map_err(err)?).map_err(|_| DISK_CHANGED.to_string())?;
     if on_disk.replace("\r\n", "\n").replace('\r', "\n") != previous {
         return Err(DISK_CHANGED.into());
     }
     let metadata = full.metadata().map_err(err)?;
+    if read_only(&full, &metadata) {
+        return Err(READ_ONLY.into());
+    }
     let contents = if on_disk.contains("\r\n") {
         contents.replace('\n', "\r\n")
     } else {
         contents
     };
-    let mut temporary = full.clone();
-    temporary.set_file_name(format!(
-        ".still-save-{}-{}",
-        std::process::id(),
-        SAVE_ID.fetch_add(1, Ordering::Relaxed)
-    ));
+    let contents = encoding::encode(contents, encoding)?;
+    let temporary = full.with_file_name(unfinished_name());
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temporary)
         .map_err(err)?;
     let written = file
-        .write_all(contents.as_bytes())
+        .write_all(&contents)
         .and_then(|_| file.sync_all());
     drop(file);
     let saved = written
@@ -342,34 +438,68 @@ pub(crate) fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path
     saved.map_err(err)
 }
 
-#[tauri::command]
+/// A save puts a new file in the old one's place, which only needs the folder to allow it. So whether the
+/// file itself may be changed is checked first.
+pub(crate) fn read_only(path: &Path, metadata: &fs::Metadata) -> bool {
+    use std::io::ErrorKind;
+    metadata.permissions().readonly()
+        || OpenOptions::new().write(true).open(path).is_err_and(|error| matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem))
+}
+
+#[tauri::command(async)]
 pub fn create_file(root_path: String, path: String) -> Result<()> {
-    let base = root(&root_path)?;
-    let path = relative(&path)?;
-    let parent = path.parent().ok_or("Enter a file name.")?;
-    // Folders in the path that don't exist yet are created, as in other editors. The deepest
-    // folder that does exist is checked first, so a link can't lead the new ones outside.
-    let mut existing = base.join(parent);
-    let mut missing = Vec::new();
-    while !existing.exists() {
-        missing.push(existing.file_name().ok_or("Enter a file name.")?.to_owned());
-        if !existing.pop() { break }
+    let place = Place::new(&root(&root_path)?, &path)?;
+    place.with_folders(|full| OpenOptions::new().write(true).create_new(true).open(full).map(|_| ()))
+}
+
+/// Where a new file or folder goes. Folders in its path that don't exist yet are made, as in other
+/// editors. The deepest one that does exist is checked first, so a link can't lead the new ones outside.
+struct Place {
+    existing: PathBuf,
+    missing: Vec<std::ffi::OsString>,
+    name: std::ffi::OsString,
+}
+
+impl Place {
+    fn new(base: &Path, path: &str) -> Result<Self> {
+        let path = relative(path)?;
+        let name = path.file_name().ok_or("Enter a name.")?.to_owned();
+        let mut existing = base.join(path.parent().unwrap_or(Path::new("")));
+        let mut missing = Vec::new();
+        while !existing.exists() {
+            missing.push(existing.file_name().ok_or("Enter a name.")?.to_owned());
+            if !existing.pop() { break }
+        }
+        missing.reverse();
+        let existing = existing.canonicalize().map_err(err)?;
+        if !existing.starts_with(base) {
+            return Err("The folder points outside the workspace.".into());
+        }
+        if !existing.is_dir() {
+            return Err(format!("“{}” is a file, not a folder.", existing.file_name().unwrap_or_default().to_string_lossy()));
+        }
+        Ok(Place { existing, missing, name })
     }
-    let mut parent = existing.canonicalize().map_err(err)?;
-    if !parent.starts_with(&base) {
-        return Err("The folder points outside the workspace.".into());
+
+    fn full(&self) -> PathBuf {
+        self.missing.iter().fold(self.existing.clone(), |path, folder| path.join(folder)).join(&self.name)
     }
-    for folder in missing.into_iter().rev() {
-        parent.push(folder);
-        std::fs::create_dir(&parent).map_err(err)?;
+
+    /// Makes the missing folders, then does `make` there. If anything fails, the new folders go again.
+    fn with_folders(&self, make: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+        let mut made = Vec::new();
+        let mut folder = self.existing.clone();
+        let done = self.missing.iter().try_for_each(|name| {
+            folder.push(name);
+            fs::create_dir(&folder)?;
+            made.push(folder.clone());
+            Ok(())
+        }).and_then(|_| make(&folder.join(&self.name)));
+        if done.is_err() {
+            for folder in made.iter().rev() { let _ = fs::remove_dir(folder); }
+        }
+        done.map_err(err)
     }
-    let name = path.file_name().ok_or("Enter a file name.")?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(parent.join(name))
-        .map_err(err)?;
-    Ok(())
 }
 
 fn inside(base: &Path, path: &str) -> Result<PathBuf> {
@@ -382,14 +512,10 @@ fn inside(base: &Path, path: &str) -> Result<PathBuf> {
     Ok(parent.join(path.file_name().ok_or("Enter a name.")?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_folder(root_path: String, path: String) -> Result<()> {
-    let base = root(&root_path)?;
-    let target = inside(&base, &path)?;
-    if target.exists() {
-        return Err("Something with this name already exists.".into());
-    }
-    fs::create_dir_all(target).map_err(err)
+    let place = Place::new(&root(&root_path)?, &path)?;
+    place.with_folders(|full| fs::create_dir(full))
 }
 
 /// Renames or moves a file or folder; its local history goes with it.
@@ -402,15 +528,26 @@ pub async fn rename_path(app: tauri::AppHandle, root_path: String, from: String,
 
 pub(crate) fn rename_item(root_path: &str, from: &str, to: &str) -> Result<()> {
     let base = root(root_path)?;
-    let source = resolve(&base, from)?;
-    if source == base {
-        return Err("The workspace folder itself cannot be renamed here.".into());
+    // The item itself: of a link, not what it leads to.
+    let source = inside(&base, from)?;
+    fs::symlink_metadata(&source).map_err(err)?;
+    let place = Place::new(&base, to)?;
+    let target = place.full();
+    if target != source && target.starts_with(&source) {
+        return Err("A folder can’t move inside itself.".into());
     }
-    let target = inside(&base, to)?;
-    if target.exists() {
-        return Err("Something with this name already exists.".into());
+    if fs::symlink_metadata(&target).is_ok() && !only_case_differs(&source, &target) {
+        return Err(TAKEN.into());
     }
-    fs::rename(source, target).map_err(err)
+    place.with_folders(|target| fs::rename(&source, target))
+}
+
+/// Whether `target` is `source` under a name that differs only in upper and lower case, on a disk where
+/// both name the same item (Windows and macOS), rather than another item beside it.
+fn only_case_differs(source: &Path, target: &Path) -> bool {
+    let lower = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+    source.parent() == target.parent() && lower(source) == lower(target)
+        && target.parent().and_then(|folder| fs::read_dir(folder).ok()).is_some_and(|items| !items.flatten().any(|item| Some(item.file_name().as_os_str()) == target.file_name()))
 }
 
 /// Copies a file or folder to a new place in the project. Nothing is ever overwritten, and a copy that
@@ -425,7 +562,7 @@ fn copy_in(base: &Path, from: &str, to: &str) -> Result<()> {
     let target = inside(base, to)?;
     let kind = fs::symlink_metadata(&source).map_err(err)?.file_type();
     if fs::symlink_metadata(&target).is_ok() {
-        return Err("Something with this name already exists.".into());
+        return Err(TAKEN.into());
     }
     if kind.is_dir() && target.starts_with(&source) {
         return Err("A folder can’t be copied into itself.".into());
@@ -554,10 +691,9 @@ mod copy_tests {
 pub async fn delete_path(app: tauri::AppHandle, root_path: String, path: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || crate::history::deleting(&app, &root_path, &path, || {
         let base = root(&root_path)?;
-        let target = resolve(&base, &path)?;
-        if target == base {
-            return Err("The workspace folder itself cannot be deleted here.".into());
-        }
+        // The item itself: of a link, not what it leads to.
+        let target = inside(&base, &path)?;
+        fs::symlink_metadata(&target).map_err(err)?;
         trash::delete(target).map_err(err)
     }))
     .await
@@ -634,7 +770,7 @@ fn search_project(base: &Path, walk: Walk, matcher: &Regex, limit: usize) -> Sea
             if looks_like_text(full) { large.push(path.to_string()) }
             return None;
         }
-        fs::read_to_string(full).ok()
+        encoding::read(full)
     });
     SearchResult { large, ..result }
 }
@@ -929,14 +1065,14 @@ mod save_tests {
     }
 }
 
-/// Windows junctions are folder links any user can make. Listing (and so search, which walks the same
-/// listing) must skip them like symlinks, or it could wander into folders outside the project.
+/// Windows junctions are folder links any user can make. The tree shows them like symlinks, but nothing
+/// goes through one to a folder outside the project.
 #[cfg(all(test, windows))]
 mod junction_tests {
-    use super::list;
+    use super::{list, resolve, Walk};
 
     #[test]
-    fn listing_skips_junctions() {
+    fn junctions_are_listed_but_never_followed_outside() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
         let base = std::env::temp_dir().join(format!("still-junction-{}-{nanos:x}", std::process::id()));
         let project = base.join("project");
@@ -947,10 +1083,170 @@ mod junction_tests {
         std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(project.join("linked")).arg(&outside).output().unwrap();
         let project = project.canonicalize().unwrap();
-        let names: Vec<String> = list(&project, &project).map(|entries| entries.into_iter().map(|entry| entry.name).collect()).unwrap_or_default();
+        let names: Vec<String> = list(&project, "").map(|entries| entries.into_iter().map(|entry| entry.name).collect()).unwrap_or_default();
+        let walked: Vec<String> = Walk::new(&project, &project).map(|entry| entry.path).collect();
+        let followed = resolve(&project, "linked");
         let _ = std::fs::remove_dir_all(&base);
         assert!(made.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&made.stderr));
-        assert!(names.contains(&"app.py".to_string()), "the ordinary file should be listed: {names:?}");
-        assert!(!names.contains(&"linked".to_string()), "the junction must not be listed: {names:?}");
+        assert_eq!(names, ["linked", "app.py"]);
+        assert_eq!(walked, ["app.py"]);
+        assert!(followed.is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+            let path = std::env::temp_dir().join(format!("still-files-{name}-{}-{nanos:x}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Folder(path.canonicalize().unwrap())
+        }
+        fn root(&self) -> String { self.0.display().to_string() }
+        fn write(&self, path: &str, text: impl AsRef<[u8]>) {
+            fs::create_dir_all(self.0.join(path).parent().unwrap()).unwrap();
+            fs::write(self.0.join(path), text).unwrap();
+        }
+        fn names(&self, path: &str) -> Vec<String> { list_directory(self.root(), path.into()).unwrap().into_iter().map(|entry| entry.path).collect() }
+        fn walked(&self) -> Vec<String> { let mut paths: Vec<_> = Walk::new(&self.0, &self.0).map(|entry| entry.path).collect(); paths.sort(); paths }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn system_errors_become_sentences() {
+        let missing = fs::read("no/such/file/at all").unwrap_err();
+        assert!(!err(&missing).contains("os error"), "{}", err(&missing));
+        assert!(err(&missing).starts_with("It wasn't found"));
+        assert_eq!(err(format!("app.py: {missing}")), format!("app.py: {}", err(&missing)));
+        assert_eq!(err("the program said (os error 2)"), "the program said (os error 2)", "not the system's own words");
+        assert_eq!(err("something else"), "something else");
+    }
+
+    #[test]
+    fn only_opened_folders_count_as_projects() {
+        let opened = [PathBuf::from("/work/app")];
+        assert!(is_open(&opened, Path::new("/work/app")) && is_open(&opened, Path::new("/work/app/part")));
+        assert!(!is_open(&opened, Path::new("/work")) && !is_open(&opened, Path::new("/work/app2")) && !is_open(&[], Path::new("/work/app")));
+        let folder = Folder::new("opened");
+        workspace_info(folder.root()).unwrap();
+        assert!(OPENED.lock().unwrap().contains(&folder.0));
+    }
+
+    #[test]
+    fn source_folders_called_bin_or_target_are_shown_and_builds_are_not() {
+        let folder = Folder::new("builds");
+        for path in ["Cargo.toml", "src/bin/tool.rs", "src/target/mod.rs", "target/debug/app", "java/bin/com/x/Main.class", "java/src/Main.java",
+            "net/app.csproj", "net/bin/app.dll", "node/bin/cli.js", "cached/target/CACHEDIR.TAG", "node_modules/x/index.js"] { folder.write(path, "x\n") }
+        assert_eq!(folder.walked(), ["Cargo.toml", "java/src/Main.java", "net/app.csproj", "node/bin/cli.js", "src/bin/tool.rs", "src/target/mod.rs"]);
+        assert_eq!(folder.names("src"), ["src/bin", "src/target"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_shown_and_renamed_as_links() {
+        use std::os::unix::fs::symlink;
+        let (folder, outside) = (Folder::new("links"), Folder::new("links-outside"));
+        folder.write("real/a.txt", "a\n");
+        outside.write("secret.txt", "s\n");
+        symlink("real", folder.0.join("inner")).unwrap();
+        symlink("real/a.txt", folder.0.join("b.txt")).unwrap();
+        symlink("nowhere", folder.0.join("broken")).unwrap();
+        symlink(&outside.0, folder.0.join("out")).unwrap();
+        symlink("..", folder.0.join("real/up")).unwrap();
+        assert_eq!(folder.names(""), ["inner", "out", "real", "b.txt", "broken"]);
+        assert_eq!(folder.names("inner"), ["inner/up", "inner/a.txt"], "named by the link");
+        assert!(list_directory(folder.root(), "out".into()).is_err());
+        assert_eq!(folder.walked(), ["real/a.txt"], "each file once, nothing outside, no circles");
+        rename_item(&folder.root(), "b.txt", "c.txt").unwrap();
+        rename_item(&folder.root(), "broken", "still-broken").unwrap();
+        assert_eq!(fs::read_link(folder.0.join("c.txt")).unwrap(), Path::new("real/a.txt"));
+        assert!(folder.0.join("real/a.txt").exists());
+        folder.write("d.txt", "d\n");
+        assert_eq!(rename_item(&folder.root(), "d.txt", "still-broken").unwrap_err(), TAKEN, "a broken link is there too");
+    }
+
+    #[test]
+    fn a_rename_can_change_only_the_case() {
+        let folder = Folder::new("case");
+        folder.write("readme.md", "x\n");
+        folder.write("docs/a.txt", "x\n");
+        rename_item(&folder.root(), "readme.md", "README.md").unwrap();
+        rename_item(&folder.root(), "docs", "Docs").unwrap();
+        assert_eq!(folder.names(""), ["Docs", "README.md"]);
+        folder.write("other.txt", "y\n");
+        assert_eq!(rename_item(&folder.root(), "other.txt", "README.md").unwrap_err(), TAKEN);
+        // Where the disk tells them apart, both can be there, and neither is replaced.
+        folder.write("OTHER.txt", "z\n");
+        if folder.names("").len() == 4 {
+            assert_eq!(rename_item(&folder.root(), "other.txt", "OTHER.txt").unwrap_err(), TAKEN);
+            assert_eq!(fs::read_to_string(folder.0.join("OTHER.txt")).unwrap(), "z\n");
+        }
+    }
+
+    #[test]
+    fn missing_folders_are_made_and_taken_back_if_it_fails() {
+        let folder = Folder::new("nested");
+        create_folder(folder.root(), "a/b/c".into()).unwrap();
+        assert!(folder.0.join("a/b/c").is_dir());
+        assert_eq!(create_folder(folder.root(), "a/b".into()).unwrap_err(), TAKEN);
+        folder.write("x.txt", "x\n");
+        rename_item(&folder.root(), "x.txt", "new/deep/y.txt").unwrap();
+        assert!(folder.0.join("new/deep/y.txt").is_file());
+        assert!(create_file(folder.root(), "new/deep/y.txt/z.txt".into()).unwrap_err().contains("“y.txt” is a file"));
+        assert!(rename_item(&folder.root(), "a", "a/new/a").is_err());
+        assert!(!folder.0.join("a/new").exists());
+        let place = Place::new(&folder.0, "p/q/r.txt").unwrap();
+        assert!(place.with_folders(|_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert!(!folder.0.join("p").exists());
+        assert!(create_folder(folder.root(), "../out/x".into()).is_err());
+    }
+
+    #[test]
+    fn a_windows_1252_file_opens_and_keeps_its_encoding() {
+        let folder = Folder::new("encoding");
+        folder.write("old.txt", b"caf\xe9 \x80\r\n");
+        assert_eq!(read_file(folder.root(), "old.txt".into()).unwrap(), "café €\r\n");
+        let save = |text: &str, previous: &str| save_file(folder.root(), "old.txt".into(), text.into(), previous.into());
+        save("cafés €\n", "café €\n").unwrap();
+        assert_eq!(fs::read(folder.0.join("old.txt")).unwrap(), b"caf\xe9s \x80\r\n");
+        assert!(save("→\n", "cafés €\n").unwrap_err().contains("Windows-1252"));
+        assert_eq!(fs::read(folder.0.join("old.txt")).unwrap(), b"caf\xe9s \x80\r\n");
+        let found = search_project(&folder.0, Walk::new(&folder.0, &folder.0), &matcher("cafés", false, true, false).unwrap(), 10);
+        assert_eq!(found.matches.len(), 1);
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_saved() {
+        let folder = Folder::new("read-only");
+        folder.write("a.txt", "one\n");
+        let file = folder.0.join("a.txt");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        let before = permissions.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert_eq!(save_file(folder.root(), "a.txt".into(), "two\n".into(), "one\n".into()).unwrap_err(), READ_ONLY);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
+        fs::set_permissions(&file, before).unwrap();
+        save_file(folder.root(), "a.txt".into(), "two\n".into(), "one\n".into()).unwrap();
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1, "nothing is left behind");
+    }
+
+    #[test]
+    fn what_an_interrupted_save_left_is_hidden_and_removed() {
+        let folder = Folder::new("leftover");
+        for name in ["a.txt", ".still-save-12-0", ".still-save-12-1", ".still-save-notes", ".still-agent-ab12.tmp"] { folder.write(name, "x\n") }
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        fs::File::options().write(true).open(folder.0.join(".still-save-12-0")).unwrap().set_modified(old).unwrap();
+        assert_eq!(folder.names(""), [".still-agent-ab12.tmp", ".still-save-notes", "a.txt"]);
+        assert!(!folder.0.join(".still-save-12-0").exists());
+        assert!(folder.0.join(".still-save-12-1").exists(), "this one may still be being written");
+        assert!(folder.0.join(".still-save-notes").exists());
+        assert!(unfinished_save(&unfinished_name()));
     }
 }

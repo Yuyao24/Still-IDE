@@ -41,13 +41,16 @@ function moveMap(files: string[], from: string, to: string, directory: boolean) 
   return moves
 }
 
-/** Works out how every file that imports the moved file(s) changes. `read` gives a file's current text. */
-export async function importUpdatesForMove(files: string[], read: (path: string) => Promise<string>, from: string, to: string, directory: boolean): Promise<ImportUpdate[]> {
+/** Works out how every file that imports the moved file(s) changes. `read` gives a file's current text.
+ *  At most `limit` files are read; `unread` is how many that leaves out. */
+export async function importUpdatesForMove(files: string[], read: (path: string) => Promise<string>, from: string, to: string, directory: boolean, limit: number): Promise<{ updates: ImportUpdate[]; unread: number }> {
   const moves = moveMap(files, from, to, directory)
-  if (!moves.size || from === to) return []
+  if (!moves.size || from === to) return { updates: [], unread: 0 }
   const moved = [...moves.keys()]
   const kinds = { python: moved.some(path => pythonFile.test(path)), script: moved.some(path => scriptFile.test(path)), java: moved.some(path => javaFile.test(path)) }
-  const candidates = files.filter(path => (kinds.python && pythonFile.test(path)) || (kinds.script && scriptFile.test(path)) || (kinds.java && javaFile.test(path))).slice(0, 4000)
+  const code = files.filter(path => (kinds.python && pythonFile.test(path)) || (kinds.script && scriptFile.test(path)) || (kinds.java && javaFile.test(path)))
+  // The moved files come first: they always need reading.
+  const candidates = code.length > limit ? [...code.filter(path => moves.has(path)), ...code.filter(path => !moves.has(path))].slice(0, limit) : code
   const texts = new Map<string, string>()
   for (let index = 0; index < candidates.length; index += 24) {
     const batch = candidates.slice(index, index + 24)
@@ -68,7 +71,7 @@ export async function importUpdatesForMove(files: string[], read: (path: string)
     if (javaFile.test(path) && java) after = java(after, path)
     if (after !== before) updates.push({ path: moves.get(path) ?? path, before, after })
   }
-  return updates
+  return { updates, unread: code.length - candidates.length }
 }
 
 // ---- Python ----

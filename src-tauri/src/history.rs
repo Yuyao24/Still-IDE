@@ -4,7 +4,8 @@
 use crate::{
     git::{background_git, background_git_reading_files},
     quarantine, sensitive,
-    workspace::{err, relative, root, Result},
+    encoding,
+    workspace::{err, folder, relative, root, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -75,7 +76,7 @@ fn tidy_root(root_path: &str) -> String {
 /// different name keeps its own path.
 fn tidy(root_path: &str, path: &str) -> Result<String> {
     let asked = quarantine::rel_text(relative(path)?);
-    let on_disk = root(root_path).ok().and_then(|base| {
+    let on_disk = folder(root_path).ok().and_then(|base| {
         let full = base.join(&asked).canonicalize().ok()?;
         full.strip_prefix(&base).ok().map(quarantine::rel_text)
     });
@@ -85,7 +86,7 @@ fn tidy(root_path: &str, path: &str) -> Result<String> {
 /// Whether Still keeps no history for a file: protected by name, or by where it really leads (a link
 /// to `.env`). A check that fails (the project folder is gone, a link leads nowhere) counts as protected.
 pub(crate) fn protected(root_path: &str, path: &str) -> bool {
-    sensitive::is_sensitive(path) || root(root_path).and_then(|base| sensitive::check(&base, path)).map(|check| check.sensitive).unwrap_or(true)
+    sensitive::is_sensitive(path) || folder(root_path).and_then(|base| sensitive::check(&base, path)).map(|check| check.sensitive).unwrap_or(true)
 }
 
 fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis()).unwrap_or_default() }
@@ -137,7 +138,7 @@ fn older(dir: &Path, root_path: &str, path: &str) -> Vec<(u128, PathBuf)> {
         _ => return Vec::new(),
     };
     if list.iter().any(|(stamp, _)| *stamp < since) {
-        let alone = path.is_ascii() && root(root_path).is_ok_and(|base| !another_fits(&base, "", &mangle(path).to_ascii_lowercase(), path));
+        let alone = path.is_ascii() && folder(root_path).is_ok_and(|base| !another_fits(&base, "", &mangle(path).to_ascii_lowercase(), path));
         if !alone { list.retain(|(stamp, _)| *stamp >= since) }
     }
     list
@@ -263,7 +264,7 @@ fn write_note(base: &Path, root_path: &str, path: &str, note: &Note) -> Result<(
 
 /// Whether the file now at `path` is the deleted one back again (from Git, say).
 fn returned(root_path: &str, path: &str, versions: &[(u128, PathBuf)]) -> bool {
-    root(root_path).and_then(|root| fs::read_to_string(root.join(path)).map_err(err)).is_ok_and(|now| holds(versions, &now))
+    folder(root_path).is_ok_and(|root| encoding::read(&root.join(path)).is_some_and(|now| holds(versions, &now)))
 }
 
 /// Whether `now` is the text of the last version, or of any other that isn't empty.
@@ -388,7 +389,7 @@ pub(crate) fn delete_in(base: &Path, root_path: &str, path: &str, delete: impl F
             let note = note(base, root_path, &path);
             let mut list = copies(base, root_path, &path);
             keep(&mut list, &note.hidden(), false);
-            let crlf = !list.is_empty() && fs::read_to_string(project.join(&path)).is_ok_and(|text| text.contains("\r\n"));
+            let crlf = !list.is_empty() && encoding::read(&project.join(&path)).is_some_and(|text| text.contains("\r\n"));
             (path, Note { at: None, copies: stamps(&list), crlf, away: note.away })
         }).filter(|(_, note)| !note.copies.is_empty()).collect();
     drop(turned);
@@ -470,7 +471,7 @@ pub(crate) fn restore_in(base: &Path, root_path: &str, path: &str, id: &str, to:
             if !replace { return Ok(false) }
             if full.is_dir() { return Err("A folder has this name now. Restore the file under another name.".into()) }
             let to = &tidy(root_path, to)?;
-            let current = plain(&fs::read_to_string(crate::workspace::resolve(&root(root_path)?, to)?).map_err(err)?);
+            let current = plain(&encoding::decode(fs::read(crate::workspace::resolve(&root(root_path)?, to)?).map_err(err)?)?.0);
             save_in(base, root_path, to, &current, ever_sensitive)?;
             let kept = !ever_sensitive && copies(base, root_path, to).first().is_some_and(|(_, file)| fs::read_to_string(file).is_ok_and(|kept| plain(&kept) == current));
             if !kept { return Err("The file there now can't be kept in local history, so it wasn't replaced.".into()) }
@@ -668,7 +669,7 @@ pub async fn git_show_at(root_path: String, rev: String, path: String) -> Result
         }
         let prefix = background_git(&cwd).args(["rev-parse", "--show-prefix"]).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
         let output = background_git(&cwd).args(["cat-file", "blob", &format!("{rev}:{prefix}{path}")]).output().map_err(err)?;
-        Ok(if output.status.success() { String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n") } else { String::new() })
+        Ok(if output.status.success() { encoding::decode(output.stdout).map_err(|_| "This version of the file isn't text.".to_string())?.0.replace("\r\n", "\n") } else { String::new() })
     })
     .await
     .map_err(err)?

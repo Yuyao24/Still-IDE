@@ -19,8 +19,9 @@
 //!   transfer that was cut short or garbled; it is not a cryptographic check.
 use crate::{
     config::SshHost,
+    encoding,
     sensitive::{is_sensitive, PathCheck},
-    workspace::{Result, Stamp, DISK_CHANGED, DISK_DELETED},
+    workspace::{Result, Stamp, DISK_CHANGED, DISK_DELETED, READ_ONLY},
 };
 use std::collections::HashMap;
 use tauri::AppHandle;
@@ -304,6 +305,7 @@ if [ "$6" != - ]; then
   [ "$s" = "$6" ] || { rm -f "$up"; finish CHANGED; }
 fi
 out mode "$mode"
+if [ ! -w "$t" ] || [ $(( 0$mode & 0222 )) -eq 0 ]; then rm -f "$up"; finish READONLY; fi
 amroot=0; [ "$(id -u 2>/dev/null)" = 0 ] && amroot=1
 if [ $(( 0$mode & 06000 )) -ne 0 ] && [ $amroot = 0 ] && [ ! -O "$t" ]; then rm -f "$up"; finish REFUSED_SETID; fi
 caps=none; capv=''
@@ -519,6 +521,7 @@ fn message(status: &str) -> String {
         "BACKUP_COPY" => "The backup copy didn't match the original, so nothing was changed.".into(),
         "RESTORED" => "Not saved: the new contents didn't arrive intact, so the original was put back.".into(),
         "INTOSELF" => "A folder can’t be copied into itself.".into(),
+        "READONLY" => READ_ONLY.into(),
         "NOPARENT" => "The parent folder doesn't exist.".into(),
         "MISSING" => "That file or folder doesn't exist.".into(),
         _ => "The remote operation failed.".into(),
@@ -748,16 +751,17 @@ pub fn save(runner: &dyn Runner, root: &str, rel: &str, contents: &str, previous
             return Err(if missing { DISK_DELETED.into() } else { error });
         }
     };
-    let current = std::str::from_utf8(&bytes).map_err(|_| DISK_CHANGED.to_string())?;
-    if plain(current) != plain(previous) {
+    let sha: String = crate::safe_fs::sha256(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let (current, encoding) = encoding::decode(bytes).map_err(|_| DISK_CHANGED.to_string())?;
+    if plain(&current) != plain(previous) {
         return Err(DISK_CHANGED.into());
     }
     let contents = if current.contains("\r\n") { plain(contents).replace('\n', "\r\n") } else { contents.to_owned() };
-    let sha: String = crate::safe_fs::sha256(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let contents = encoding::encode(contents, encoding)?;
     let expect = |sha256| Some(Expect { sha256, resolved: &resolved.path, ident: &resolved.ident });
-    let saved = match write(runner, root, rel, contents.as_bytes(), expect(&sha)) {
+    let saved = match write(runner, root, rel, &contents, expect(&sha)) {
         // No SHA-256 tool on this server: the check above and the file's identity have to do.
-        Err(error) if error == message("NOHASH") => write(runner, root, rel, contents.as_bytes(), expect("-")),
+        Err(error) if error == message("NOHASH") => write(runner, root, rel, &contents, expect("-")),
         other => other,
     };
     saved.map_err(|error| if error == message("CHANGED") { DISK_CHANGED.into() } else { error })

@@ -496,14 +496,20 @@ pub fn clone_project(
     Ok(result)
 }
 
-#[tauri::command]
-pub fn reveal_path(path: String) -> Result<()> {
-    let path = PathBuf::from(path);
-    if !path.exists() {
+/// What the file manager is given. Shown, never opened: anything but a folder (a program, or a link to
+/// one), or a folder that is a macOS app, would start.
+fn shown_in_file_manager(path: PathBuf) -> Result<PathBuf> {
+    // Not a web address or an option, which the file manager's program would also take.
+    let path = std::path::absolute(path).map_err(err)?;
+    if fs::symlink_metadata(&path).is_err() {
         return Err("This folder no longer exists.".into());
     }
-    // Shown, never opened: a file, or a folder that is a macOS app, would start.
-    let path = if path.is_file() && !cfg!(target_os = "macos") { path.parent().unwrap_or(&path).to_path_buf() } else { path };
+    if path.is_dir() || cfg!(target_os = "macos") { Ok(path) } else { path.parent().map(Path::to_path_buf).ok_or_else(|| "This folder no longer exists.".into()) }
+}
+
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<()> {
+    let path = shown_in_file_manager(PathBuf::from(path))?;
     let cwd = std::env::temp_dir();
     let mut cmd = if cfg!(windows) {
         let mut cmd = command("explorer", &cwd);
@@ -572,4 +578,25 @@ pub fn save_png(path: String, data: String) -> Result<()> {
         return Err("That image data is not a PNG.".into());
     }
     fs::write(path, bytes).map_err(err)
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_manager_is_never_given_something_it_would_start() {
+        let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("still-reveal-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("run.exe");
+        fs::write(&file, "x").unwrap();
+        let shown = [shown_in_file_manager(folder.clone()), shown_in_file_manager(file.clone())];
+        let gone = shown_in_file_manager(folder.join("gone"));
+        let address = shown_in_file_manager("https://example.com".into());
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(shown[0].as_ref().unwrap(), &folder);
+        // On macOS the file manager is asked to select it (open -R), which never opens it.
+        assert_eq!(shown[1].as_ref().unwrap(), if cfg!(target_os = "macos") { &file } else { &folder });
+        assert!(gone.is_err() && address.is_err());
+    }
 }

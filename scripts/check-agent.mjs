@@ -113,7 +113,7 @@ function makeHost(options = {}) {
   const host = {
     root: '/project', remote: false, activeFile: options.activeFile,
     files, ops, log, approvals: [],
-    listFiles: async () => Object.keys(files),
+    listFiles: async () => ({ files: Object.keys(files), more: false }),
     check: async path => { log.push(['check', path]); if (options.checkFails) throw new Error('check failed'); return { sensitive: (options.sensitive ?? sensitiveName)(path) } },
     read: async path => { if (sensitiveName(path)) throw new Error('This file may hold secrets, so the assistant needs your approval first.'); if (!(path in files)) throw new Error('The file couldn\'t be read.'); return files[path] },
     search: async query => Object.entries(files).filter(([path]) => !sensitiveName(path)).flatMap(([path, text]) => text.split('\n').map((line, index) => [path, index + 1, line]).filter(([, , line]) => line.toLowerCase().includes(query.toLowerCase())).map(([p, n, line]) => `${p}:${n}: ${line}`)).join('\n') || 'No matches.',

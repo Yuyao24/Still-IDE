@@ -315,6 +315,7 @@ export interface FileSystem {
   save: (path: string, contents: string, previous: string) => Promise<void>
   /** Looks at files without reading them. Never asks for a server's password. */
   stamps: (paths: string[]) => Promise<FileStamp[]>
+  /** These three also make the folders in the path that don't exist yet. */
   create: (path: string) => Promise<void>
   createFolder: (path: string) => Promise<void>
   rename: (from: string, to: string) => Promise<void>
@@ -341,8 +342,9 @@ export function agentFiles(workspace: Workspace) {
     commit: (id: string) => call<{ contents: string | null }>('agent_commit', { id }),
     drop: (id: string) => invoke<void>('agent_ops_drop', { id }),
     clear: () => invoke<void>('agent_ops_clear'),
-    /** The project's files for the assistant, without Still's own temporary and backup copies. */
-    list: () => call<string[]>('agent_list', {}),
+    /** The project's files for the assistant, without Still's own temporary and backup copies.
+     *  `more`: there are more than the list holds. */
+    list: () => call<{ files: string[]; more: boolean }>('agent_list', {}),
   }
 }
 
@@ -353,6 +355,16 @@ export function fileSystem(workspace: Workspace): FileSystem {
     const root = workspace.root
     if (workspace.hostName) nameHost(id, workspace.hostName)
     const call = <T>(command: string, args: object) => withPassword(id, () => invoke<T>(command, { id, root, ...args }))
+    const change = (op: string, path: string, target: string | null = null) => call<void>('ssh_fs', { op, path, target })
+    /** Makes the folders `path` is to go in, when that's why `run` failed, and runs it again. */
+    const withFolders = async (path: string, run: () => Promise<void>): Promise<void> => {
+      try { await run() } catch (error) {
+        if (!parentPath(path) || !String(error).includes("The parent folder doesn't exist.")) throw error
+        await makeFolder(parentPath(path))
+        await run()
+      }
+    }
+    const makeFolder = (path: string): Promise<void> => withFolders(path, () => change('mkdir', path))
     return {
       list: (path = '') => call('ssh_list', { path }),
       files: () => call('ssh_files', {}),
@@ -361,11 +373,11 @@ export function fileSystem(workspace: Workspace): FileSystem {
       readBinary: path => call<string>('ssh_read_binary', { path }),
       save: (path, contents, previous) => call('ssh_write', { path, contents, previous }),
       stamps: paths => invoke('ssh_stamps', { id, root, paths }),
-      create: path => call('ssh_fs', { op: 'touch', path, target: null }),
-      createFolder: path => call('ssh_fs', { op: 'mkdir', path, target: null }),
-      rename: (from, to) => call('ssh_fs', { op: 'rename', path: from, target: to }),
-      copy: (from, to) => call('ssh_fs', { op: 'copy', path: from, target: to }),
-      remove: path => call('ssh_fs', { op: 'delete', path, target: null }),
+      create: path => withFolders(path, () => change('touch', path)),
+      createFolder: makeFolder,
+      rename: (from, to) => withFolders(to, () => change('rename', from, to)),
+      copy: (from, to) => change('copy', from, to),
+      remove: path => change('delete', path),
       search: (query, options) => call('ssh_search', { query, ...options }),
       find: async (rest, limit) => {
         const skip = typeof rest === 'number' ? rest : 0
@@ -397,7 +409,11 @@ export function fileSystem(workspace: Workspace): FileSystem {
     files: async () => Object.keys(disk()).map(path => ({ path, name: fileName(path), directory: false })),
     read: async path => normalize(disk()[path] ?? ''),
     // The browser preview has no Rust and no real files: the display hint stands in.
-    readChecked: async path => ({ contents: normalize(disk()[path] ?? ''), sensitive: sensitiveHint(path) }),
+    readChecked: async path => {
+      const text = disk()[path]
+      if (text === undefined) throw new Error('It wasn’t found. It may have been moved, renamed or deleted.')
+      return { contents: normalize(text), sensitive: sensitiveHint(path) }
+    },
     readBinary: async () => { throw new Error('PDFs and images open in the Still desktop app.') },
     save: async (path, contents, previous) => {
       const files = disk()

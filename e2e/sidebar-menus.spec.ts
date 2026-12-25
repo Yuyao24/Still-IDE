@@ -207,6 +207,7 @@ test.describe('desktop', () => {
         trust_check: () => ({ state: 'trusted', parent: null, found: [] }),
         list_directory: ({ path }) => list(path),
         list_files: () => Object.keys(window.disk).map(path => ({ path, name: path.split('/').at(-1), directory: false })),
+        find_files: () => ({ files: Object.keys(window.disk), rest: null }),
         read_file: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return window.disk[path] },
         read_file_checked: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },
         save_file: ({ path, contents }) => { window.disk[path] = contents },

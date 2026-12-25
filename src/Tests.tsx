@@ -8,9 +8,12 @@ export interface FoundTest { line: number; id: string; name: string }
 
 /** Tests defined in a file: pytest/unittest functions and methods, or JUnit @Test methods. */
 export function testsIn(path: string, text: string): FoundTest[] {
+  const python = /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(path)
+  // Runs on every key typed, so a long file without tests isn't gone through.
+  if (!python && !(path.endsWith('.java') && text.includes('@Test'))) return []
   const found: FoundTest[] = []
   const lines = text.split('\n')
-  if (/(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(path)) {
+  if (python) {
     let currentClass: string | null = null
     lines.forEach((line, index) => {
       const klass = /^class\s+(Test\w*)/.exec(line)
@@ -22,7 +25,7 @@ export function testsIn(path: string, text: string): FoundTest[] {
         found.push({ line: index + 1, id: inClass ? `${path}::${currentClass}::${fn[2]}` : `${path}::${fn[2]}`, name: fn[2] })
       }
     })
-  } else if (path.endsWith('.java') && text.includes('@Test')) {
+  } else {
     const className = path.split('/').at(-1)!.replace(/\.java$/, '')
     const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(text)?.[1]
     const full = pkg ? pkg + '.' + className : className

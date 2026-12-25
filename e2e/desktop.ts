@@ -53,7 +53,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       launch_target: () => ({ path: '/test', directory: true }),
       open_project: () => project,
       trust_check: () => ({ state: 'trusted', parent: null, found: [] }),
-      list_directory: entries, list_files: entries,
+      list_directory: entries, list_files: entries, find_files: () => ({ files: Object.keys(window.disk), rest: null }),
       read_file: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return window.disk[path] },
       read_file_checked: ({ path }) => { if (!(path in window.disk) || path === window.notText) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },
       agent_check: () => ({ sensitive: Boolean(window.protect), matched: '' }),
