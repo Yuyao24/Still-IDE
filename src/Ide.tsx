@@ -454,8 +454,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const opening = useRef(new Map<string, Promise<void>>())
   const pendingJump = useRef<{ path: string; line: number; column?: number; length?: number } | null>(null)
   const windowCloseApproved = useRef(false)
-  /** The person agreed to stop what runs in the terminals; the next close goes on from there. */
-  const terminalsAgreed = useRef(false)
+  /** The person agreed to stop what runs; the next close goes on from there. */
+  const stopAgreed = useRef(false)
   const returnedFocus = useRef<HTMLElement | null>(null)
   const pendingVenv = useRef(Boolean(initial?.venv))
 
@@ -966,7 +966,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // Emptied on the way out, not when asked: the person can still cancel (which folder, whether to trust it).
   const discarding = useRef(false)
   useEffect(() => () => { if (discarding.current) void backups.write(backupKey, []).catch(() => {}) }, [])
+  const leaving = useRef(false)
   function leave(action: () => void, title: string) {
+    if (busyGuard() || leaving.current) return
+    if (!desktop || !sessionsRef.current.some(item => !item.exited)) { leaveFiles(action, title); return }
+    leaving.current = true
+    void nothingStops(title, 'Leaving the project', 'Stop and leave', () => leaveFiles(action, title))
+      .then(nothing => { leaving.current = false; if (nothing) leaveFiles(action, title) })
+  }
+  /** What would be lost with the unsaved files is asked next. */
+  function leaveFiles(action: () => void, title: string) {
     if (busyGuard()) return
     discarding.current = false
     const warning = unsavedWarning()
@@ -1017,24 +1026,27 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })
   }
 
-  /** Asks before closing Still stops what runs in its terminals. Resolves to whether nothing does. */
-  async function terminalsIdle(proceed: () => void) {
-    // A terminal that doesn't answer must not keep the window open: then its screen is judged instead.
-    const busy = await busyTerminals(2000)
-    if (!busy.length) return true
-    const [first] = busy
+  /** Asks before something stops the programs that run: "Closing Still", "Leaving the project". Resolves to
+   *  whether nothing runs, so there was nothing to ask. */
+  async function nothingStops(title: string, what: string, label: string, proceed: () => void) {
+    // A terminal that doesn't answer must not hold this up: then its screen is judged instead.
+    const terminals = await busyTerminals(2000)
+    const job = activeJob.current?.kind === 'run' ? activeJob.current : null
+    const running = [...(job ? [{ label: 'Run', name: job.path ? fileName(job.path) : 'A program', place: '' }] : []), ...terminals.map(item => ({ ...item, place: ' in ' + item.label }))]
+    if (!running.length) return true
+    const [first] = running
     setDialog({
-      title: 'Close Still?',
-      description: busy.length > 1 ? 'Programs are still running in these terminals. Closing Still stops them.'
-        : (first.name ? first.name + ' is still running in ' : 'Something may still be running in ') + first.label + '. Closing Still stops it.',
-      list: busy.length > 1 ? busy.map(item => item.label + ': ' + (item.name || 'a program, by the look of it')) : undefined,
-      label: 'Stop and close', action: proceed,
+      title,
+      description: running.length > 1 ? 'Programs are still running. ' + what + ' stops them.'
+        : (first.name ? first.name + ' is' : 'Something may be') + ' still running' + first.place + '. ' + what + ' stops it.',
+      list: running.length > 1 ? running.map(item => item.label + ': ' + (item.name || 'a program, by the look of it')) : undefined,
+      label, action: proceed,
     })
     return false
   }
 
   function closeWindow() {
-    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; terminalsAgreed.current = false; notify.fail(error) })
+    void getCurrentWindow().close().catch(error => { windowCloseApproved.current = false; stopAgreed.current = false; notify.fail(error) })
   }
   function approvalAndClose() {
     windowCloseApproved.current = true
@@ -1047,9 +1059,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     let closed = false
     void getCurrentWindow().onCloseRequested(async event => {
       if (windowCloseApproved.current) return
-      const agreed = terminalsAgreed.current
-      terminalsAgreed.current = false
-      if (!agreed && !await terminalsIdle(() => { terminalsAgreed.current = true; closeWindow() })) { event.preventDefault(); return }
+      const agreed = stopAgreed.current
+      stopAgreed.current = false
+      if (!agreed && !await nothingStops('Close Still?', 'Closing Still', 'Stop and close', () => { stopAgreed.current = true; closeWindow() })) { event.preventDefault(); return }
       const flush = flushPendingFor(null)
       if (!flush.ok) {
         // A pane couldn't hand over its latest text: say so, and close only if the person agrees.
