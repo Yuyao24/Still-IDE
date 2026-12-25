@@ -2898,6 +2898,8 @@ mod project_program_tests {
         // Like git-crypt: what's committed isn't what's in the folder.
         set_up(&repo.dir, &["config", "filter.crypt.clean", &format!("{}; tr a-z b-za", repo.records("clean"))]);
         set_up(&repo.dir, &["config", "filter.crypt.smudge", "tr b-za a-z"]);
+        // Not a plain "add": Git skips a file that looks unchanged, and only rereads one written in the same second.
+        set_up(&repo.dir, &["add", "--renormalize", "a.txt"]);
         set_up(&repo.dir, &["add", "-A"]);
         set_up(&repo.dir, &["commit", "-q", "-m", "crypt"]);
         hook(&repo, "post-checkout");

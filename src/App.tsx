@@ -4,6 +4,8 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { CircleAlert, X } from 'lucide-react'
 import { type SshHost, type TrustCheck, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh, trust } from './bridge'
+import { afterReload, crash } from './crash'
+import { SettingError } from './ErrorScreen'
 import Home, { type OpenOptions } from './Home'
 import Ide from './Ide'
 import type { SettingsSection } from './SettingsView'
@@ -11,6 +13,7 @@ import { TrustQuestion } from './Trust'
 import { LoginPrompt, PasswordDialog } from './Remote'
 import { type Update, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
+import type { BadSetting } from './settingsCheck'
 import { counterpart, fadeTheme, findTheme } from './themes'
 import { AttentionPoller, DECISION_CONFIRM, attentionActions, attentionMessage, makeReconciler, runAttentionAction, type AttentionAction, candidateLabel, chooseIndex, discardRetained, indexMessage, openIndex, reconcile, retainedMessage, type Candidate, type IndexState, type OpStatus } from './runEnv'
 import { Icon, IconButton } from './ui'
@@ -34,6 +37,8 @@ export default function App() {
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
   const [toast, setToast] = useState('')
+  const [badSettings, setBadSettings] = useState<{ bad: BadSetting[]; lost: string } | null>(null)
+  const [configNotice, setConfigNotice] = useState<string | null>(null)
   const [question, setQuestion] = useState<{ workspace: Workspace; options?: OpenOptions; check: TrustCheck } | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
   const [pending, setPending] = useState<Update | null>(null)
@@ -126,8 +131,13 @@ export default function App() {
     return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
-    void loadSettings().then(async loaded => {
-      setSettings(loaded); saveSettings(loaded)
+    void loadSettings().then(async ({ settings: loaded, bad, lost }) => {
+      setSettings(loaded)
+      // A value Still can't work with: ask first, and save or open nothing until then.
+      if (bad.length) { setBadSettings({ bad, lost }); return }
+      saveSettings(loaded)
+      if (isTauri()) void invoke<string | null>('settings_notice').catch(() => null).then(notice => setConfigNotice([notice, lost].filter(Boolean).join(' ') || null))
+      else setConfigNotice(lost || null)
       const start = () => { void openFirst(loaded.openLastProject) }
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
       // Nothing opens behind it: what Still was started with comes after.
@@ -135,6 +145,17 @@ export default function App() {
       else { afterIntro.current = start; setIntro('first') }
     })
     async function openFirst(openLastProject: boolean) {
+      // Reloaded from the error screen: back to the same project, or to Home.
+      const again = afterReload()
+      if (again) {
+        const workspace = again.workspace
+        if (!workspace) return
+        try {
+          const opened = workspace.remote ? workspace : workspace.file ? await home.openFile(workspace.root + '/' + workspace.file) : await home.open(workspace.root)
+          await enter(opened, opened.file ? { file: opened.file } : undefined)
+        } catch { /* stay on Home */ }
+        return
+      }
       // Started with a folder or file (still ., Open with Still): open that.
       const target = await launcher.target()
       if (target) {
@@ -183,6 +204,7 @@ export default function App() {
     const timer = setTimeout(() => setToast(''), 5600)
     return () => clearTimeout(timer)
   }, [toast])
+  useEffect(() => { crash.workspace = view.kind === 'workspace' ? view.workspace : null }, [view])
   useEffect(() => {
     document.title = view.kind === 'workspace' ? view.workspace.name + ' — Still' : 'Still'
   }, [view])
@@ -272,6 +294,7 @@ export default function App() {
   const context = useMemo(() => ({ settings, theme, update }), [settings, theme, update])
   const openSettings = (section?: SettingsSection) => setSettingsSection(section ?? settingsSection ?? 'appearance')
 
+  if (badSettings) return <SettingError {...badSettings} />
   return <SettingsContext.Provider value={context}>
     {view.kind === 'home'
       ? <Home onOpen={open} onOpenRemote={openRemote}
@@ -298,6 +321,7 @@ export default function App() {
       {attentionActions(item, localStorage).map(action => <button key={action} className="text-btn" onClick={() => { void act(item, action) }}>{action === 'override' && item.variables.decision ? 'Forget them' : ACTION_LABELS[action]}</button>)}
       <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
     </div>)}
+    {configNotice && <div className="update-bar config-notice" role="status"><span>{configNotice}</span><button className="text-btn" onClick={() => setConfigNotice(null)}>OK</button></div>}
     {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
     {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => {
       setIntro(null); if (!settings.introSeen) update({ introSeen: true })
