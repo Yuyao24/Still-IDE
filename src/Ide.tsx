@@ -3421,7 +3421,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         return
       }
       // Overview: Ctrl/Cmd+Alt+O. (Ctrl+Shift+↑ stays with the editor for selecting lines above.)
-      if (event.altKey && !event.shiftKey && key === 'o') { event.preventDefault(); if (overview) closeOverview(); else openOverview(); return }
+      if (event.altKey && !event.shiftKey && key === 'o') {
+        event.preventDefault()
+        // Quick open would stay above the overview without the focus, and Escape would then close neither.
+        if (palette !== null) closePalette()
+        if (overview) closeOverview(); else openOverview()
+        return
+      }
       if (event.altKey || !(['k', 'p', 's', 'w', 'b', 'j', 'o', 't', 'enter', 'tab', ',', '.', '\\'].includes(key) || shiftOnly)) return
       if (overview && !['k', 'p', '.'].includes(key)) return
       if (key === 'enter' && palette !== null) return
