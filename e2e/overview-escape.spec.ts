@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 
-// One Escape always closes the overview.
+// One Escape always closes the overview, and its Files card says what it shows.
 
 const overview = (page: Page) => page.locator('.overview')
 const quickOpen = (page: Page) => page.getByRole('dialog', { name: 'Command palette' })
@@ -54,4 +54,15 @@ test('Quick open above the overview closes together with it', async ({ page }) =
   await expect(quickOpen(page)).toHaveCount(0)
   await expect(overview(page)).toHaveCount(0)
   await expect(page.locator('.pane.is-current .cm-content')).toBeFocused()
+})
+
+test('Files is only called fullscreen while it fills the window', async ({ page }) => {
+  const files = page.locator('.ov-card[aria-label^="Files"]')
+  await page.keyboard.press('Control+Alt+o')
+  await expect(files).toBeVisible()
+  await expect(files).not.toContainText('fullscreen')
+  await files.press('f')
+  await expect(page.locator('.bench')).toHaveClass(/max-side/)
+  await page.keyboard.press('Control+Alt+o')
+  await expect(files).toContainText('fullscreen')
 })
