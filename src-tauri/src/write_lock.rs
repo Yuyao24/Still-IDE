@@ -199,7 +199,7 @@ mod tests {
             let won: Vec<_> = results.iter().filter(|(_, result)| result.is_ok()).collect();
             assert_eq!(won.len(), 1, "round {round}: {results:?}");
             let lost = results.iter().find(|(_, result)| result.is_err()).unwrap();
-            assert_eq!(lost.1.as_ref().unwrap_err(), "The file changed on disk. Reopen it before saving.");
+            assert_eq!(lost.1.as_ref().unwrap_err(), crate::workspace::DISK_CHANGED);
             assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), won[0].0);
         }
         let _ = std::fs::remove_dir_all(&dir);

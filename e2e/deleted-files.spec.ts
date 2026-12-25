@@ -39,6 +39,7 @@ async function start(page: Page, list = deleted) {
       list_files: () => Object.keys(window.project).map(path => ({ path, name: path.split('/').at(-1), directory: false })),
       read_file: ({ path }) => { if (!(path in window.project)) throw new Error('missing'); return window.project[path] },
       read_file_checked: ({ path }) => { if (!(path in window.project)) throw new Error('missing'); return { contents: window.project[path], sensitive: false } },
+      file_stamps: ({ paths }) => [...paths].map(path => path in window.project ? { state: 'file', modified: 0, size: window.project[path].length } : { state: 'missing', modified: null, size: 0 }),
       git_status: () => ({ branch: null, changes: [] }),
       detect_runtimes: () => ({ python: null, pythonVenv: false, java: null, shell: 'Shell' }),
       git_log: () => [], history_list: () => [], ssh_forward_list: () => [], detect_shells: () => [],

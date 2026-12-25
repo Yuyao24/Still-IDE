@@ -69,7 +69,7 @@ const look = EditorView.theme({
   '.cm-selectionMatch-main': { background: 'var(--occurrence)', outline: '1px solid var(--occurrence-border)' },
   '.cm-occurrence': { background: 'var(--occurrence)' },
   // Language server tooltips and panels, in the same paper style as the rest.
-  '.cm-tooltip.cm-lsp-hover-tooltip, .cm-tooltip.cm-lsp-signature-tooltip': { border: '1px solid var(--line)', boxShadow: '0 8px 24px var(--shadow)', borderRadius: '0', background: 'var(--editor)', maxWidth: 'min(560px, 70vw)', fontFamily: 'var(--font-ui)', fontSize: '12.5px', lineHeight: '1.55' },
+  '.cm-tooltip.cm-lsp-hover-tooltip, .cm-tooltip.cm-lsp-signature-tooltip': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', borderRadius: '0', background: 'var(--float)', maxWidth: 'min(560px, 70vw)', fontFamily: 'var(--font-ui)', fontSize: '12.5px', lineHeight: '1.55' },
   '.cm-lsp-hover-tooltip': { padding: '6px 4px', maxHeight: '320px', overflow: 'auto' },
   '.cm-lsp-documentation': { padding: '0 8px' },
   '.cm-lsp-documentation p': { margin: '4px 0' },
@@ -142,7 +142,7 @@ const look = EditorView.theme({
   '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy var(--red)', textDecorationSkipInk: 'none', textUnderlineOffset: '3px', textDecorationThickness: '1px' },
   '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy var(--amber)', textDecorationSkipInk: 'none', textUnderlineOffset: '3px', textDecorationThickness: '1px' },
   '.cm-lintRange-info': { backgroundImage: 'none', textDecoration: 'underline dotted var(--muted)', textUnderlineOffset: '3px' },
-  '.cm-tooltip.cm-tooltip-lint': { border: '1px solid var(--line)', boxShadow: '0 6px 20px var(--shadow)', fontFamily: 'var(--font-ui)', fontSize: '12px' },
+  '.cm-tooltip.cm-tooltip-lint': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', fontFamily: 'var(--font-ui)', fontSize: '12px' },
   '.cm-diagnostic': { padding: '6px 10px', borderLeft: '2px solid var(--line)' },
   '.cm-diagnostic-error': { borderLeftColor: 'var(--red)' },
   '.cm-diagnostic-warning': { borderLeftColor: 'var(--amber)' },
@@ -172,7 +172,7 @@ const look = EditorView.theme({
   '.cm-panels, .cm-tooltip': { background: 'var(--panel)', color: 'var(--ink)', borderColor: 'var(--line)' },
   '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--line)' },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': { background: 'var(--selection)', color: 'var(--ink)' },
-  '.cm-tooltip-autocomplete': { border: '1px solid var(--line)', boxShadow: '0 10px 28px var(--shadow)', background: 'var(--editor)', padding: '4px 0 0' },
+  '.cm-tooltip-autocomplete': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', background: 'var(--float)', padding: '4px 0 0' },
   '.cm-tooltip-autocomplete > ul': { fontFamily: 'var(--font-mono)', fontSize: 'calc(var(--editor-font-size) - 1px)', minWidth: '320px', maxWidth: 'min(640px, 80vw)', maxHeight: '15em' },
   '.cm-tooltip-autocomplete > ul > li': { display: 'flex', alignItems: 'center', gap: '8px', padding: '3px 12px 3px 10px', lineHeight: '1.5' },
   '.cm-tooltip-autocomplete::after': { content: '"Tab to accept · Enter for a new line"', display: 'block', padding: '6px 12px', borderTop: '1px solid var(--line)', marginTop: '4px', color: 'var(--muted)', fontFamily: 'var(--font-sans)', fontSize: '11px' },
@@ -706,7 +706,9 @@ function breakpointGutter(toggle: (line: number) => void, menu: (line: number, e
 /** Marks a change copied in from the same file open in another pane. */
 const synced = Annotation.define<boolean>()
 
-const minimalChanges = (current: string, next: string) => textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+/** The limits are for a large file rewritten from end to end: finding its smallest difference would freeze
+ *  Still for minutes, and a coarser one does as well. */
+const minimalChanges = (current: string, next: string) => textDiff(current, next, { scanLimit: 500, timeout: 200 }).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
 /** Brings an editor up to `text` without a step in its undo history. */
 const syncTo = (state: EditorState, text: string): TransactionSpec => ({ changes: minimalChanges(state.doc.toString(), normalize(text)), annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
 /** An outside change as transactions: first anything the editor hadn't caught up with, then the change
@@ -932,6 +934,8 @@ export interface EditorHandle {
   file: string | null
   /** Makes a change that came from outside (the assistant) as one undo step of its own. */
   applyOutside: (change: OutsideChange) => void
+  /** Takes the tab's new text at once, without an undo step. */
+  follow: (text: string) => void
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
@@ -1023,6 +1027,7 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
     text: () => editor.state.doc.toString(),
     file: editor.state.readOnly ? null : path,
     applyOutside: change => editor.dispatch(outsideTransactions(editor.state, change)),
+    follow: next => editor.dispatch(syncTo(editor.state, next)),
     replaceAll: next => {
       const current = editor.state.doc.toString()
       if (current === next || editor.state.readOnly) return
