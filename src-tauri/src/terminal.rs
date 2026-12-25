@@ -232,6 +232,8 @@ fn start(
     output: Arc<Output>,
 ) -> Result<()> {
     let elsewhere = ssh_host.is_some() || container;
+    // The terminal's place on a shared SSH connection, kept until it ends.
+    let mut seat = None;
     let mut cmd = match ssh_host {
         Some(host) => {
             // Prefer the connection that is already signed in (no second password or code).
@@ -246,13 +248,15 @@ fn start(
                     ssh::touch(store, &host);
                     return Ok(());
                 }
-                // A refused or cancelled login is final; don't ask again in a second window.
-                Err(message) if message != "NORELAY" && !message.starts_with("WORKER") && (message.contains("login") || message.contains("Login") || message.contains("accept")) => return Err(message),
+                // Nothing to connect to, or a refused or cancelled login: don't try (or ask) again.
+                Err(failed) if failed.connection => return Err(failed.message),
                 Err(_) => {}
             }
             let host = ssh::find_host(store, &host)?;
             let mut cmd = CommandBuilder::new(ssh::program());
-            cmd.args(ssh::session_args(app, &host, remote_path.as_deref())?);
+            let (args, place) = ssh::session_args(app, &host, remote_path.as_deref())?;
+            seat = place;
+            cmd.args(args);
             for (key, value) in ssh::prompt_env(app, &host) {
                 cmd.env(key, value);
             }
@@ -304,6 +308,7 @@ fn start(
     });
     let (state, id) = (state.clone(), id.to_owned());
     thread::spawn(move || {
+        let _seat = seat;
         let code = child.wait().ok().map(|status| status.exit_code());
         // Closes the terminal itself, which on Windows is what ends the output.
         if let Ok(mut sessions) = state.sessions.lock() {

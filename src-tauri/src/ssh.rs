@@ -26,18 +26,56 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
-/// Passwords typed this session, by host id. Memory only.
+mod ask;
+mod explain;
+mod share;
+use explain::{explain, Failed};
+pub use share::{Seat, Sharing};
+
+/// Passwords and key passphrases typed this session, by host id and what they are for (see
+/// `ask::memory_key`). Memory only.
 #[derive(Default)]
-pub struct Passwords(Mutex<HashMap<String, String>>);
+pub struct Passwords(Mutex<Remembered>);
+
+#[derive(Default)]
+struct Remembered {
+    answers: HashMap<(String, String), String>,
+    /// How often each host was forgotten, so that an answer typed before that isn't kept after it.
+    forgotten: HashMap<String, u64>,
+}
+
+impl Passwords {
+    fn get(&self, host: &str, key: &str) -> Option<String> {
+        self.0.lock().ok()?.answers.get(&(host.to_owned(), key.to_owned())).cloned()
+    }
+    fn times_forgotten(&self, host: &str) -> u64 {
+        self.0.lock().ok().and_then(|all| all.forgotten.get(host).copied()).unwrap_or(0)
+    }
+    /// Keeps an answer, unless the host was forgotten since `times_forgotten` gave `since`.
+    fn keep(&self, host: &str, key: &str, value: String, since: u64) {
+        let Ok(mut all) = self.0.lock() else { return };
+        if all.forgotten.get(host).copied().unwrap_or(0) == since {
+            all.answers.insert((host.to_owned(), key.to_owned()), value);
+        }
+    }
+    fn drop_answer(&self, host: &str, key: &str) {
+        if let Ok(mut all) = self.0.lock() { all.answers.remove(&(host.to_owned(), key.to_owned())); }
+    }
+    fn forget_host(&self, host: &str) {
+        let Ok(mut all) = self.0.lock() else { return };
+        *all.forgotten.entry(host.to_owned()).or_default() += 1;
+        all.answers.retain(|(id, _), _| id != host);
+    }
+}
 
 // ---- Login prompts --------------------------------------------------------------
 //
 // OpenSSH runs Still itself as its SSH_ASKPASS helper. The helper doesn't know any
 // secrets: it sends each prompt the server shows ("Password:", "Verification code:",
 // "Enter passphrase for key …") to the running app over a local socket, and prints
-// whatever comes back. The app answers a password prompt with the password typed
-// earlier this session; anything else (one-time codes, a password that was refused)
-// is shown to the person, with the server's own wording.
+// whatever comes back. The app answers a password prompt with the password typed for
+// that same account earlier this session (ask.rs); anything else (one-time codes, a
+// password that was refused) is shown to the person, with the server's own wording.
 
 const PORT_ENV: &str = "STILL_ASKPASS_PORT";
 const TOKEN_ENV: &str = "STILL_ASKPASS_TOKEN";
@@ -71,11 +109,49 @@ struct PromptRequest {
     host: String,
     label: String,
     prompt: String,
+    /// The ssh process asking (0 when unknown): with a jump host there are several.
+    #[serde(default)]
+    process: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 struct PromptReply {
     answer: Option<String>,
+}
+
+#[cfg(unix)]
+fn parent_process() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[cfg(windows)]
+fn parent_process() -> u32 {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+    };
+    let own = std::process::id();
+    // SAFETY: the snapshot handle is checked before use and closed once, and `entry` is a plain
+    // structure whose size is set as the calls require.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = 0;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32ProcessID == own {
+                found = entry.th32ParentProcessID;
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        found
+    }
 }
 
 /// When OpenSSH runs Still as its askpass helper, relay the prompt to the app, print the
@@ -94,6 +170,7 @@ pub fn askpass_mode() -> bool {
         host: std::env::var(HOST_ENV).unwrap_or_default(),
         label: std::env::var(LABEL_ENV).unwrap_or_default(),
         prompt,
+        process: parent_process(),
     };
     let answer = (|| -> Option<String> {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?)).ok()?;
@@ -117,17 +194,23 @@ pub fn askpass_mode() -> bool {
 
 #[derive(Default)]
 struct Attempt {
-    /// Prompts already answered automatically with the saved password; seeing one again means it was refused.
-    answered: Vec<String>,
+    /// Prompts already answered, with the ssh that asked; seeing one again means the answer was refused.
+    answered: Vec<(u32, String)>,
     cancelled: bool,
+    /// A new server's key was accepted, which may have taken longer than the server waits.
+    accepted_key: bool,
     asked_at: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct Prompts {
     bridge: Mutex<Option<Bridge>>,
-    waiting: Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<String>>>>,
+    /// Prompts on screen, with the host each is for.
+    waiting: Mutex<HashMap<u64, (String, std::sync::mpsc::Sender<Option<String>>)>>,
     attempts: Mutex<HashMap<String, Attempt>>,
+    /// Server keys accepted while Still runs. Held while one is on screen, so that several
+    /// connections to a new server ask once.
+    keys: Mutex<Vec<ask::NewKey>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -147,9 +230,20 @@ impl Prompts {
             bridge.gate.close(bridge.port);
         }
         if let Ok(mut waiting) = self.waiting.lock() {
-            for (_, sender) in waiting.drain() {
+            for (_, (_, sender)) in waiting.drain() {
                 let _ = sender.send(None);
             }
+        }
+    }
+
+    /// Cancels the prompts on screen for one host.
+    fn cancel_host(&self, host: &str) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.retain(|_, (id, sender)| {
+                if id != host { return true }
+                let _ = sender.send(None);
+                false
+            });
         }
     }
 }
@@ -162,6 +256,11 @@ struct PromptEvent {
     prompt: String,
     kind: &'static str,
     retry: bool,
+    /// Whether Still will remember the answer until it quits.
+    kept: bool,
+    /// For kind "key": the new server key to compare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<ask::KeyQuestion>,
 }
 
 /// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
@@ -514,80 +613,152 @@ fn bridge(app: &AppHandle) -> Option<(u16, String)> {
 
 /// Answers one authenticated request: fills in the saved password, or asks the person.
 fn answer_prompt(app: &AppHandle, request: PromptRequest, mut writer: std::net::TcpStream) {
-    let reply = |writer: &mut std::net::TcpStream, answer: Option<String>| {
-        let text = serde_json::to_string(&PromptReply { answer }).unwrap_or_else(|_| "{}".into());
-        let _ = writer.write_all(format!("{text}\n").as_bytes());
+    let answer = match (app.try_state::<Prompts>(), app.try_state::<Passwords>()) {
+        // Not for a server that was removed meanwhile.
+        (Some(prompts), Some(passwords)) if find_host(&app.state::<Store>(), &request.host).is_ok() => answer_for(&prompts, &passwords, &request, route(app, &request.host), ask::names_askers(), &|event| {
+            let _ = tauri::Emitter::emit(app, "ssh-prompt", event);
+        }),
+        _ => None,
     };
-    let Some(prompts) = app.try_state::<Prompts>() else { return reply(&mut writer, None) };
+    let text = serde_json::to_string(&PromptReply { answer }).unwrap_or_else(|_| "{}".into());
+    let _ = writer.write_all(format!("{text}\n").as_bytes());
+}
+
+fn answer_for(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, route: Option<ask::Route>, names_askers: bool, show: &dyn Fn(PromptEvent)) -> Option<String> {
     let text = request.prompt.trim().to_owned();
-    let lower = text.to_lowercase();
-    // New host keys are accepted by StrictHostKeyChecking=accept-new; a *changed* key must be
-    // looked at in a terminal, never waved through from a dialog.
-    if lower.contains("yes/no") || lower.contains("fingerprint") {
-        return reply(&mut writer, None);
+    // A *changed* key never gets here (ssh refuses it), nor any new one with StrictHostKeyChecking=yes.
+    if let Some(key) = ask::new_key(&text) {
+        return accept_key(prompts, passwords, request, key, route.as_ref(), names_askers, show).then(|| "yes".into());
     }
-    let one_time = ["verification", "code", "otp", "token", "passcode", "authenticator", "2fa", "duo", "pin"].iter().any(|word| lower.contains(word));
-    let secret_kind = if one_time { "code" } else if lower.contains("passphrase") { "passphrase" } else if lower.contains("password") { "password" } else { "other" };
+    let lower = text.to_lowercase();
+    if lower.contains("yes/no") || lower.contains("fingerprint") {
+        return None;
+    }
+    let question = ask::read(&text);
+    let kind = question.kind;
+    let key = ask::memory_key(&question, names_askers, &|| route.clone());
+    let since = passwords.times_forgotten(&request.host);
+    let asked = (request.process, text.clone());
     let retry;
     {
-        let Ok(mut attempts) = prompts.attempts.lock() else { return reply(&mut writer, None) };
+        let Ok(mut attempts) = prompts.attempts.lock() else { return None };
         let attempt = attempts.entry(request.attempt.clone()).or_default();
         if attempt.cancelled {
-            return reply(&mut writer, None);
+            return None;
         }
         // A password prompt straight after itself means the password was refused. After a code
         // prompt, the server is just starting over (the code was wrong), so the password is fine.
-        retry = if secret_kind == "password" { attempt.answered.last() == Some(&text) } else { attempt.answered.contains(&text) };
-        if secret_kind == "password" && !retry {
-            if let Some(saved) = password_for(app, &request.host) {
-                attempt.answered.push(text.clone());
-                return reply(&mut writer, Some(saved));
+        retry = if kind == ask::Kind::Password { attempt.answered.last() == Some(&asked) } else { attempt.answered.contains(&asked) };
+        if let Some(key) = &key {
+            if retry {
+                passwords.drop_answer(&request.host, key);
+            } else if let Some(saved) = passwords.get(&request.host, key) {
+                attempt.answered.push(asked);
+                return Some(saved);
             }
         }
         attempt.asked_at = Some(Instant::now());
     }
-    // Ask the person and wait for their answer.
-    let id = prompts.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    if let Ok(mut waiting) = prompts.waiting.lock() {
-        waiting.insert(id, sender);
-    }
-    let _ = tauri::Emitter::emit(app, "ssh-prompt", PromptEvent { request: id, host: request.label.clone(), prompt: text.clone(), kind: secret_kind, retry });
-    let answer = receiver.recv_timeout(Duration::from_secs(300)).ok().flatten();
-    if let Ok(mut waiting) = prompts.waiting.lock() {
-        waiting.remove(&id);
-    }
+    // Say when it isn't the server itself that asks, but one on the way there.
+    let label = match (&question.asker, &route) {
+        (Some(asker), Some(route)) if route.proxied && *asker != route.target => asker.clone(),
+        _ => request.label.clone(),
+    };
+    let answer = ask_person(prompts, request, show, |request| PromptEvent { request, host: label, prompt: text, kind: kind.name(), retry, kept: key.is_some(), key: None });
     if let Ok(mut attempts) = prompts.attempts.lock() {
         let attempt = attempts.entry(request.attempt.clone()).or_default();
         attempt.asked_at = Some(Instant::now());
         match &answer {
             None => attempt.cancelled = true,
-            Some(_) if secret_kind != "password" => attempt.answered.push(text.clone()),
             Some(value) => {
-                attempt.answered.push(text.clone());
-                if let Some(passwords) = app.try_state::<Passwords>() {
-                    if let Ok(mut map) = passwords.0.lock() {
-                        map.insert(request.host.clone(), value.clone());
-                    }
+                attempt.answered.push(asked);
+                if let Some(key) = &key {
+                    passwords.keep(&request.host, key, value.clone(), since);
                 }
             }
         }
     }
-    reply(&mut writer, answer)
+    answer
+}
+
+/// Shows a question and waits for the answer. None if it was cancelled, or nobody waits for it any more.
+fn ask_person(prompts: &Prompts, asked: &PromptRequest, show: &dyn Fn(PromptEvent), event: impl FnOnce(u64) -> PromptEvent) -> Option<String> {
+    let id = prompts.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Ok(mut waiting) = prompts.waiting.lock() {
+        waiting.insert(id, (asked.host.clone(), sender));
+    }
+    show(event(id));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let answer = loop {
+        match receiver.recv_timeout(Duration::from_millis(500)) {
+            Ok(answer) => break answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let ended = prompts.attempts.lock().map_or(true, |attempts| attempts.get(&asked.attempt).is_some_and(|attempt| attempt.cancelled));
+                if ended || Instant::now() > deadline { break None }
+            }
+        }
+    };
+    if let Ok(mut waiting) = prompts.waiting.lock() {
+        waiting.remove(&id);
+    }
+    if answer.is_none() {
+        // Takes it off the screen if it is still there.
+        show(PromptEvent { request: id, host: String::new(), prompt: String::new(), kind: "closed", retry: false, kept: false, key: None });
+    }
+    answer
+}
+
+/// Asks the person to compare a new server's key. ssh writes an accepted one to known_hosts.
+fn accept_key(prompts: &Prompts, passwords: &Passwords, request: &PromptRequest, key: ask::NewKey, route: Option<&ask::Route>, names_askers: bool, show: &dyn Fn(PromptEvent)) -> bool {
+    let since = passwords.times_forgotten(&request.host);
+    // Also marks the time, so that the connection isn't given up meanwhile.
+    let note = |change: &dyn Fn(&mut Attempt)| {
+        let Ok(mut attempts) = prompts.attempts.lock() else { return false };
+        let attempt = attempts.entry(request.attempt.clone()).or_default();
+        attempt.asked_at = Some(Instant::now());
+        change(attempt);
+        !attempt.cancelled
+    };
+    if !note(&|_| {}) {
+        return false;
+    }
+    let Ok(mut accepted) = prompts.keys.lock() else { return false };
+    // While this waited its turn, the server may have been removed.
+    if !note(&|_| {}) || passwords.times_forgotten(&request.host) != since {
+        return false;
+    }
+    if !accepted.contains(&key) {
+        let question = ask::key_question(&key, route);
+        let answer = ask_person(prompts, request, show, |id| PromptEvent { request: id, host: request.label.clone(), prompt: String::new(), kind: "key", retry: false, kept: false, key: Some(question) });
+        if answer.as_deref() != Some("yes") {
+            note(&|attempt| attempt.cancelled = true);
+            return false;
+        }
+        // With an older ssh the question could be a server's own words, so it isn't taken as known.
+        if names_askers {
+            accepted.push(key);
+        }
+    }
+    note(&|attempt| attempt.accepted_key = true)
 }
 
 /// The person answered (or cancelled) a login prompt.
 #[tauri::command]
 pub fn ssh_prompt_answer(app: AppHandle, request: u64, answer: Option<String>) -> Result<()> {
     let prompts = app.state::<Prompts>();
-    if let Some(sender) = prompts.waiting.lock().map_err(err)?.remove(&request) {
+    if let Some((_, sender)) = prompts.waiting.lock().map_err(err)?.remove(&request) {
         let _ = sender.send(answer);
     }
     Ok(())
 }
 
-fn password_for(app: &AppHandle, id: &str) -> Option<String> {
-    app.try_state::<Passwords>()?.0.lock().ok()?.get(id).cloned()
+/// The accounts on the way to a server, from the SSH settings as they are now.
+fn route(app: &AppHandle, id: &str) -> Option<ask::Route> {
+    let host = find_host(&app.state::<Store>(), id).ok()?;
+    let destination = resolve(&host)?.destination?;
+    Some(ask::Route::new(&destination, &|hop| ssh_g(&["--".into(), hop.to_owned()])?.destination))
 }
 
 /// Route `cmd`'s login prompts through the app. Returns the attempt id, to check afterwards
@@ -634,6 +805,16 @@ fn apply_prompt_env(cmd: &mut Command, exe: Option<PathBuf>, relay: Option<(u16,
     }
 }
 
+/// Refuses what an attempt still asks after its ssh was stopped: the ssh signing in to a jump host is
+/// a process of its own, and only notices a little later.
+fn end_attempt(app: &AppHandle, attempt: &Option<String>) {
+    if let (Some(attempt), Some(prompts)) = (attempt, app.try_state::<Prompts>()) {
+        if let Ok(mut attempts) = prompts.attempts.lock() {
+            attempts.entry(attempt.clone()).or_default().cancelled = true;
+        }
+    }
+}
+
 /// Shown when a login failed while the prompt relay wasn't available.
 const NO_RELAY: &str = "Still couldn't start its sign-in prompt, so it couldn't send a password or code. Restart Still and try again.";
 
@@ -651,16 +832,45 @@ fn cancelled(app: &AppHandle, attempt: &Option<String>) -> bool {
     app.try_state::<Prompts>().and_then(|prompts| prompts.attempts.lock().ok().map(|attempts| attempts.get(attempt).is_some_and(|item| item.cancelled))).unwrap_or(false)
 }
 
+fn accepted_key(app: &AppHandle, attempt: &Option<String>) -> bool {
+    let Some(attempt) = attempt else { return false };
+    app.try_state::<Prompts>().and_then(|prompts| prompts.attempts.lock().ok().map(|attempts| attempts.get(attempt).is_some_and(|item| item.accepted_key))).unwrap_or(false)
+}
+
 #[tauri::command]
-pub fn ssh_set_password(app: AppHandle, id: String, password: Option<String>) -> Result<()> {
-    drop_worker(&app, &id);
-    let state = app.state::<Passwords>();
-    let mut map = state.0.lock().map_err(err)?;
-    match password {
-        Some(value) if !value.is_empty() => { map.insert(id, value); }
-        _ => { map.remove(&id); }
+pub async fn ssh_set_password(app: AppHandle, id: String, password: Option<String>) -> Result<()> {
+    blocking(move || {
+        forget_login(&app, &id);
+        if let Some(value) = password.filter(|value| !value.is_empty()) {
+            if let Some(key) = route(&app, &id).as_ref().and_then(ask::target_key) {
+                let passwords = app.state::<Passwords>();
+                passwords.keep(&id, &key, value, passwords.times_forgotten(&id));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Ends what Still has open on a server and forgets what was typed to sign in to it.
+fn forget_login(app: &AppHandle, id: &str) {
+    // First, so that a request in progress sees this was on purpose and doesn't sign in again.
+    if let Some(workers) = app.try_state::<Workers>() {
+        workers.close_current(id);
     }
-    Ok(())
+    if let Some(passwords) = app.try_state::<Passwords>() {
+        passwords.forget_host(id);
+    }
+    if let Some(prompts) = app.try_state::<Prompts>() {
+        prompts.cancel_host(id);
+    }
+    if let Some(sharing) = app.try_state::<Sharing>() {
+        sharing.close_host(id);
+    }
+    if let Some(forwards) = app.try_state::<Forwards>() {
+        forwards.stop_host(id);
+    }
+    drop_worker(app, id);
 }
 
 pub fn program() -> String {
@@ -765,28 +975,6 @@ pub fn touch(store: &Store, id: &str) {
     });
 }
 
-/// Where connection-sharing sockets live (Unix only). Unix socket paths are
-/// limited to about 104 bytes, so fall back to /tmp for long cache paths.
-fn control_dir(app: &AppHandle) -> Option<PathBuf> {
-    if cfg!(windows) {
-        return None;
-    }
-    let preferred = app.path().app_cache_dir().ok()?.join("ssh");
-    let dir = if preferred.to_string_lossy().len() + 42 < 100 {
-        preferred
-    } else {
-        let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "user".into());
-        PathBuf::from(format!("/tmp/still-ssh-{user}"))
-    };
-    std::fs::create_dir_all(&dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Some(dir)
-}
-
 /// The effective destination for a saved or configured host: `ssh -G` with the same options a
 /// launch uses (it applies the SSH configuration without connecting).
 pub fn effective_destination(
@@ -796,139 +984,41 @@ pub fn effective_destination(
     use crate::run_env::Block;
     let store = app.state::<Store>();
     let host = find_host(&store, host_id).map_err(|_| Block::new("destination-unknown"))?;
-    let all = base_args(app, &host, true).map_err(|_| Block::new("destination-unknown"))?;
-    let args = without_control_options(&all);
-    let mut cmd = command(program(), &std::env::temp_dir());
-    cmd.arg("-G").args(&args).arg("--").arg(destination(&host));
-    let output = cmd
-        .output()
-        .map_err(|_| Block::new("destination-unknown"))?;
+    validate(&host).map_err(|_| Block::new("destination-unknown"))?;
+    resolve(&host).and_then(|resolved| resolved.destination).ok_or(Block::new("destination-unknown"))
+}
+
+/// What ssh would do for a destination, from `ssh -G`.
+struct Resolved {
+    destination: Option<crate::run_env::dest::Destination>,
+    /// StrictHostKeyChecking=no: ssh would also go on with a changed key.
+    unchecked: bool,
+}
+
+impl Resolved {
+    fn proxied(&self) -> bool {
+        self.destination.as_ref().is_some_and(|found| found.proxyjump.is_some() || found.proxycommand.is_some())
+    }
+}
+
+fn resolve(host: &SshHost) -> Option<Resolved> {
+    let mut args = host_args(host);
+    args.extend(["--".into(), destination(host)]);
+    ssh_g(&args)
+}
+
+fn ssh_g(args: &[String]) -> Option<Resolved> {
+    let output = command(program(), &std::env::temp_dir()).arg("-G").args(args).output().ok()?;
     if !output.status.success() {
-        return Err(Block::new("destination-unknown"));
+        return None;
     }
-    crate::run_env::dest::parse_ssh_g(&String::from_utf8_lossy(&output.stdout))
-        .ok_or(Block::new("destination-unknown"))
-}
-
-/// SSH options minus the connection-sharing ones (`-o ControlMaster=…` and friends), each removed
-/// together with its `-o`; they don't affect where a connection goes.
-fn without_control_options(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let control = |value: &str| {
-            value.starts_with("ControlMaster")
-                || value.starts_with("ControlPath")
-                || value.starts_with("ControlPersist")
-        };
-        if args[index] == "-o" && args.get(index + 1).is_some_and(|value| control(value)) {
-            index += 2;
-            continue;
-        }
-        out.push(args[index].clone());
-        index += 1;
-    }
-    out
-}
-
-#[cfg(test)]
-mod permit_control_tests {
-    use super::permit_control_options;
-
-    const DIGEST: &str = "0123456789abcdef0123456789abcdef";
-
-    #[cfg(unix)]
-    fn private(name: &str) -> std::path::PathBuf {
-        let dir = std::path::Path::new("/tmp").join(format!("s{}{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        dir
-    }
-
-    #[cfg(unix)]
-    fn own() -> Vec<String> {
-        ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_permit_launch_shares_only_a_destination_specific_socket() {
-        let dir = private("d4a");
-        let options = permit_control_options(Some(&dir), DIGEST);
-        assert_eq!(options[1], "ControlMaster=auto");
-        assert_eq!(options[3], format!("ControlPath={}/%C-0123456789ab", dir.display()));
-        assert_eq!(options[5], "ControlPersist=300");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_path_too_long_for_a_socket_opens_its_own_connection() {
-        let base = private("d4b");
-        let long = base.join("x".repeat(60));
-        std::fs::create_dir_all(&long).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(long.to_string_lossy().len() + 54 > 100);
-        assert_eq!(permit_control_options(Some(&long), DIGEST), own());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_that_is_not_private_opens_its_own_connection() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = private("d4c");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(permit_control_options(Some(&dir), DIGEST), own(), "group/other access");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = dir.with_extension("lnk");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert_eq!(permit_control_options(Some(&link), DIGEST), own(), "a symbolic link");
-        assert_eq!(permit_control_options(None, DIGEST), own(), "no folder");
-        assert_eq!(permit_control_options(Some(&dir), "zz"), own(), "a malformed digest");
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_has_no_connection_sharing() {
-        assert!(permit_control_options(None, DIGEST).is_empty());
-    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let unchecked = text.lines().any(|line| matches!(line.trim(), "stricthostkeychecking false" | "stricthostkeychecking no" | "stricthostkeychecking off"));
+    Some(Resolved { destination: crate::run_env::dest::parse_ssh_g(&text), unchecked })
 }
 
 #[cfg(test)]
 mod destination_tests {
-    #[test]
-    fn control_options_are_removed_with_their_flag() {
-        let args: Vec<String> = [
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPath=/x/%C",
-            "-o",
-            "ControlPersist=300",
-            "-o",
-            "ServerAliveInterval=15",
-            "-p",
-            "22",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-        assert_eq!(
-            super::without_control_options(&args),
-            vec!["-o", "ServerAliveInterval=15", "-p", "22"]
-        );
-    }
-
     /// The prefix is built in one zeroed buffer without reallocating (a debug assertion checks the
     /// capacity), and quotes exactly like `quote`.
     #[test]
@@ -963,114 +1053,78 @@ mod destination_tests {
 
 /// The pinned destination for a launch: recomputed now, and refused unless it is exactly the one
 /// the launch's ticket was resolved and redeemed for.
-fn pinned(app: &AppHandle, host_id: &str, permit_destination: &str) -> Result<Vec<String>> {
+///
+/// D4: the launch only shares a connection that was opened with the same pins (`Sharing::join`), so
+/// one opened for another destination is never reused. When it can't share, it says so to ssh, so
+/// that a ControlPath in the person's own settings isn't used either.
+fn pinned(app: &AppHandle, host_id: &str, permit_destination: &str) -> Result<(Vec<String>, Option<Seat>)> {
     let destination = effective_destination(app, host_id)
         .map_err(|block| format!("Not started: RUNENV:{}", block.code))?;
     if destination.digest() != permit_destination {
         return Err("Not started: RUNENV:destination-changed".into());
     }
     let mut options = destination.pin_options();
-    options.extend(permit_control_options(control_dir(app).as_deref(), &destination.digest()));
-    Ok(options)
-}
-
-/// D4: connection sharing for a launch that carries variables. The socket is specific to the
-/// pinned destination (`%C-<first 12 of its digest>`), so a master opened for another destination
-/// that maps to the same `%C` is never reused. When the expanded path would be too long for a Unix
-/// socket (over 100 bytes; `%C` expands to 40 characters), or the folder isn't private (mode 0700,
-/// owned by this user, not a symbolic link), the launch opens its own connection instead
-/// (`ControlMaster=no`, `ControlPath=none`). Windows has no connection sharing.
-pub(crate) fn permit_control_options(dir: Option<&std::path::Path>, destination_digest: &str) -> Vec<String> {
-    let own = || {
-        vec![
-            "-o".to_string(),
-            "ControlMaster=no".to_string(),
-            "-o".to_string(),
-            "ControlPath=none".to_string(),
-        ]
-    };
-    if cfg!(windows) {
-        return Vec::new();
-    }
-    let Some(dir) = dir else {
-        return own();
-    };
-    if !private_dir(dir) {
-        return own();
-    }
-    let short: String = destination_digest.chars().take(12).collect();
-    if short.len() != 12 || !short.chars().all(|c| c.is_ascii_hexdigit()) {
-        return own();
-    }
-    let dir_text = dir.to_string_lossy();
-    // "<dir>/" + 40 (%C) + "-" + 12
-    if dir_text.len() + 1 + 40 + 1 + 12 > 100 || dir_text.contains('%') {
-        return own();
-    }
-    vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={dir_text}/%C-{short}"),
-        "-o".into(),
-        "ControlPersist=300".into(),
-    ]
-}
-
-#[cfg(unix)]
-fn private_dir(dir: &std::path::Path) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            meta.file_type().is_dir()
-                && meta.permissions().mode() & 0o777 == 0o700
-                && meta.uid() == current_uid()
+    let seat = match join(app, host_id, &destination.digest(), true) {
+        Some((shared, seat)) => { options.extend(shared); Some(seat) }
+        None => {
+            if !cfg!(windows) { options.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from)); }
+            None
         }
-        Err(_) => false,
-    }
+    };
+    Ok((options, seat))
 }
 
-#[cfg(not(unix))]
-fn private_dir(_dir: &std::path::Path) -> bool {
-    false
+fn join(app: &AppHandle, host_id: &str, digest: &str, pinned: bool) -> Option<(Vec<String>, Seat)> {
+    app.try_state::<Sharing>()?.join(app.path().app_cache_dir().ok(), host_id, digest, pinned)
 }
 
-/// This process's user id, from a file it just created (no libc call needed).
-#[cfg(unix)]
-fn current_uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *UID.get_or_init(|| {
-        let probe = std::env::temp_dir().join(format!("still-uid-{}", std::process::id()));
-        let uid = std::fs::File::create(&probe)
-            .and_then(|file| file.metadata())
-            .map(|meta| meta.uid())
-            .unwrap_or(u32::MAX);
-        let _ = std::fs::remove_file(&probe);
-        uid
-    })
+/// A command's ssh options, and its place on a shared connection: keep that while the ssh runs.
+struct Link {
+    args: Vec<String>,
+    seat: Option<Seat>,
+    /// Another server (or a proxy command) is in between.
+    proxied: bool,
 }
 
-fn base_args(app: &AppHandle, host: &SshHost, batch: bool) -> Result<Vec<String>> {
+/// Options for a command that shares the server's signed-in connection when it can.
+fn shared_link(app: &AppHandle, host: &SshHost) -> Result<Link> {
     validate(host)?;
+    let resolved = resolve(host);
+    let mut link = Link { args: connect_args(host, resolved.as_ref()), seat: None, proxied: resolved.as_ref().is_some_and(Resolved::proxied) };
+    if let Some((shared, seat)) = resolved.and_then(|found| found.destination).and_then(|found| join(app, &host.id, &found.digest(), false)) {
+        link.args.splice(0..0, shared);
+        link.seat = Some(seat);
+    }
+    Ok(link)
+}
+
+/// Options for a command with a connection of its own (or one that pins its own sharing).
+fn own_args(host: &SshHost) -> Result<Vec<String>> {
+    validate(host)?;
+    Ok(connect_args(host, resolve(host).as_ref()))
+}
+
+fn connect_args(host: &SshHost, resolved: Option<&Resolved>) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(dir) = control_dir(app) {
-        args.extend([
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            format!("ControlPath={}/%C", dir.to_string_lossy()),
-            "-o".into(),
-            "ControlPersist=300".into(),
-        ]);
-    }
+    let mut option = |text: String| args.extend(["-o".to_owned(), text]);
     // Keep idle connections alive through routers and firewalls, and notice dead ones quickly.
-    args.extend(["-o".into(), "ServerAliveInterval=15".into(), "-o".into(), "ServerAliveCountMax=4".into(), "-o".into(), "TCPKeepAlive=yes".into()]);
-    if batch {
-        // No terminal here: login prompts go through Still (see Prompts above). New host keys are
-        // trusted on first use, as a terminal would ask; a changed key is refused.
-        args.extend(["-o".into(), "NumberOfPasswordPrompts=3".into(), "-o".into(), "StrictHostKeyChecking=accept-new".into(), "-o".into(), "ConnectTimeout=12".into()]);
+    for text in ["ServerAliveInterval=15", "ServerAliveCountMax=4", "TCPKeepAlive=yes", "NumberOfPasswordPrompts=3"] {
+        option(text.into());
     }
+    // Behind a jump host this time also covers signing in there, which can mean comparing a key or typing a password.
+    option(format!("ConnectTimeout={}", if resolved.is_some_and(Resolved::proxied) { 310 } else { 12 }));
+    // ssh asks about a new server's key, which Still shows (`accept_key`), and refuses a changed one.
+    // Someone who turned the check off isn't asked, but a changed key is refused for them too.
+    if resolved.is_some_and(|found| found.unchecked) {
+        option("StrictHostKeyChecking=accept-new".into());
+    }
+    args.extend(host_args(host));
+    args
+}
+
+/// Where the connection goes, for a saved server.
+fn host_args(host: &SshHost) -> Vec<String> {
+    let mut args = Vec::new();
     if host.source != "config" {
         if let Some(port) = host.port {
             args.extend(["-p".into(), port.to_string()]);
@@ -1082,7 +1136,7 @@ fn base_args(app: &AppHandle, host: &SshHost, batch: bool) -> Result<Vec<String>
             args.extend(["-J".into(), jump.clone()]);
         }
     }
-    Ok(args)
+    args
 }
 
 fn destination(host: &SshHost) -> String {
@@ -1092,8 +1146,8 @@ fn destination(host: &SshHost) -> String {
     }
 }
 
-pub fn session_args(app: &AppHandle, host: &SshHost, remote_path: Option<&str>) -> Result<Vec<String>> {
-    let mut args = base_args(app, host, false)?;
+pub fn session_args(app: &AppHandle, host: &SshHost, remote_path: Option<&str>) -> Result<(Vec<String>, Option<Seat>)> {
+    let Link { mut args, seat, .. } = shared_link(app, host)?;
     for forward in &host.forwards {
         args.extend(["-L".into(), forward.clone()]);
     }
@@ -1106,7 +1160,7 @@ pub fn session_args(app: &AppHandle, host: &SshHost, remote_path: Option<&str>) 
     if let Some(path) = start {
         args.push(format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", cd_target(path)));
     }
-    Ok(args)
+    Ok((args, seat))
 }
 
 fn cd_target(path: &str) -> String {
@@ -1117,21 +1171,6 @@ fn cd_target(path: &str) -> String {
         format!("\"$HOME\"/{}", quote(rest))
     } else {
         format!("-- {}", quote(path))
-    }
-}
-
-fn friendly(stderr: &str) -> String {
-    let message = stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The SSH command failed.").trim().to_owned();
-    if stderr.contains("Host key verification failed") {
-        "Confirm this server's host key first: open a terminal to it once, then try again.".into()
-    } else if stderr.contains("Permission denied") {
-        "The server didn't accept the login. Check the user name and password (or key), then try again.".into()
-    } else if stderr.contains("Could not resolve hostname") {
-        "Could not find that server. Check the host name.".into()
-    } else if stderr.contains("Connection refused") || stderr.contains("timed out") {
-        format!("Could not reach the server: {message}")
-    } else {
-        message
     }
 }
 
@@ -1263,6 +1302,7 @@ struct Worker {
     stdin: std::sync::Arc<Mutex<std::process::ChildStdin>>,
     replies: std::sync::mpsc::Receiver<String>,
     next: u64,
+    _seat: Option<Seat>,
 }
 
 /// A running ssh process, also listed in `Workers::live` so quitting can stop it without waiting
@@ -1297,6 +1337,14 @@ pub struct Workers {
     live: Mutex<HashMap<u64, std::sync::Arc<Mutex<std::process::Child>>>>,
     next: std::sync::atomic::AtomicU64,
     stopping: std::sync::atomic::AtomicBool,
+    /// By server: its connection's process, and how often its connection was closed on purpose.
+    current: Mutex<HashMap<String, Current>>,
+}
+
+#[derive(Default)]
+struct Current {
+    closings: u64,
+    child: Option<std::sync::Arc<Mutex<std::process::Child>>>,
 }
 
 impl Workers {
@@ -1325,6 +1373,34 @@ impl Workers {
         if let Ok(mut live) = self.live.lock() {
             live.remove(&id);
         }
+    }
+
+    /// How often this server's connection was closed on purpose.
+    fn closings(&self, host: &str) -> u64 {
+        self.current.lock().ok().and_then(|map| map.get(host).map(|entry| entry.closings)).unwrap_or(0)
+    }
+
+    /// Notes a server's new connection. False when it was closed since `closings` gave `before`.
+    fn set_current(&self, host: &str, child: &Tracked, before: u64) -> bool {
+        let Ok(mut map) = self.current.lock() else { return false };
+        let entry = map.entry(host.to_owned()).or_default();
+        if entry.closings != before { return false }
+        entry.child = Some(child.child.clone());
+        true
+    }
+
+    /// Stops a server's connection without waiting for the request that is using it.
+    fn close_current(&self, host: &str) {
+        let child = self.current.lock().ok().and_then(|mut map| {
+            let entry = map.entry(host.to_owned()).or_default();
+            entry.closings += 1;
+            entry.child.take()
+        });
+        let Some(child) = child else { return };
+        if let Ok(mut child) = child.lock() {
+            // Reaped by whoever holds it.
+            let _ = child.kill();
+        };
     }
 
     /// Kills and reaps every listed ssh process. It never takes a server's slot lock, so it
@@ -1368,6 +1444,10 @@ fn stop_helpers(app: &AppHandle, quitting: bool) {
     if let Some(prompts) = app.try_state::<Prompts>() {
         prompts.shut_down();
     }
+    // Last, so that nothing above is still opening one.
+    if let Some(sharing) = app.try_state::<Sharing>() {
+        sharing.close_all(quitting);
+    }
 }
 
 /// Called when the whole app quits (`RunEvent::Exit`).
@@ -1381,34 +1461,56 @@ pub fn before_update(app: &AppHandle) {
     stop_helpers(app, false);
 }
 
-fn start_worker(app: &AppHandle, host: &SshHost) -> Result<Worker> {
+const CLOSED: &str = "The connection to this server was closed.";
+
+/// Why a server's connection couldn't be started.
+enum NotStarted {
+    /// Signing in or connecting failed: trying again right away wouldn't help.
+    Failed(Failed),
+    /// The connection works, but not for this: use one-off commands.
+    Unavailable,
+    /// The server gave up while the person compared its key, which is known now.
+    KeyTookLong,
+}
+
+/// `before`: `Workers::closings` when the request came. If the connection is closed on purpose while
+/// it starts, it isn't started again.
+fn start_worker(app: &AppHandle, host: &SshHost, before: u64) -> std::result::Result<Worker, NotStarted> {
     // With a terminal, OpenSSH sends each keystroke and each echo at once (TCP_NODELAY and
     // low-delay QoS); without one it may hold small packets back, which makes terminals riding
     // on this connection feel slow. The remote end switches the terminal to raw bytes first.
-    match start_worker_mode(app, host, true) {
-        Err(message) if message.starts_with("WORKER") => start_worker_mode(app, host, false),
+    let first = match start_worker_mode(app, host, true, before) {
+        Err(NotStarted::KeyTookLong) => start_worker_mode(app, host, true, before),
+        other => other,
+    };
+    match first {
+        Err(NotStarted::Unavailable) => start_worker_mode(app, host, false, before),
         other => other,
     }
 }
 
-fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worker> {
-    let workers = app.try_state::<Workers>().ok_or_else(|| "WORKER: unavailable".to_string())?;
+fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) -> std::result::Result<Worker, NotStarted> {
+    let failed = |message: String| NotStarted::Failed(Failed::connection(message));
+    let workers = app.try_state::<Workers>().ok_or(NotStarted::Unavailable)?;
     if workers.is_stopping() {
-        return Err("WORKER: Still is closing".into());
+        return Err(NotStarted::Unavailable);
     }
+    let link = shared_link(app, host).map_err(failed)?;
     let mut cmd: Command = command(program(), &std::env::temp_dir());
     let launch = format!("{}if command -v python3 >/dev/null 2>&1; then exec python3 -u -c {}; else exec sh -c {}; fi", if tty { "stty raw -echo -opost 2>/dev/null; " } else { "" }, quote(RELAY_PY), quote(WORKER_LOOP));
-    cmd.args(base_args(app, host, true)?).arg(if tty { "-tt" } else { "-T" }).arg("--").arg(destination(host)).arg(format!("sh -c {}", quote(&launch)));
+    cmd.args(&link.args).arg(if tty { "-tt" } else { "-T" }).arg("--").arg(destination(host)).arg(format!("sh -c {}", quote(&launch)));
     let attempt = use_prompts(app, &mut cmd, host);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => "The ssh command was not found. Install OpenSSH and try again.".to_string(),
-        _ => err(error),
-    })?;
+    let mut child = cmd.spawn().map_err(|error| failed(not_spawned(error)))?;
     let stdin = std::sync::Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let Some(child) = workers.track(child) else { return Err("WORKER: Still is closing".into()) };
+    let Some(child) = workers.track(child) else { return Err(NotStarted::Unavailable) };
+    if !workers.set_current(&host.id, &child, before) {
+        end_attempt(app, &attempt);
+        child.end(Some(&workers));
+        return Err(failed(CLOSED.into()));
+    }
     let sessions: std::sync::Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
     let terminal_app = app.clone();
     let open_sessions = sessions.clone();
@@ -1459,6 +1561,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
     // Wait for the shell loop to start. While someone is typing a password or code, keep waiting.
     let started = Instant::now();
     let mut relay = false;
+    let mut timed_out = false;
     let ready = loop {
         match replies.recv_timeout(Duration::from_millis(400)) {
             Ok(line) if line == "STILL READY" => break true,
@@ -1466,7 +1569,8 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
             Ok(_) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if child.try_wait().is_some() || (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330) {
+                timed_out = (started.elapsed() > Duration::from_secs(30) && !prompting(app, &attempt)) || started.elapsed() > Duration::from_secs(330);
+                if timed_out || child.try_wait().is_some() {
                     break false;
                 }
             }
@@ -1478,20 +1582,45 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool) -> Result<Worke
                 if relay { map.insert(host.id.clone(), Relay { stdin: stdin.clone(), sessions }); } else { map.remove(&host.id); }
             }
         }
-        return Ok(Worker { child, stdin, replies, next: 1 });
+        return Ok(Worker { child, stdin, replies, next: 1, _seat: link.seat });
     }
+    let was_cancelled = cancelled(app, &attempt);
+    let accepted_key = accepted_key(app, &attempt);
+    end_attempt(app, &attempt);
     child.end(Some(&workers));
+    if workers.closings(&host.id) != before {
+        return Err(failed(CLOSED.into()));
+    }
     let stderr = errors.lock().map(|text| text.clone()).unwrap_or_default();
-    if cancelled(app, &attempt) {
-        Err("LOGIN: Login cancelled.".into())
+    if accepted_key && !was_cancelled && !workers.is_stopping() && cause_is_waiting(&stderr, started.elapsed()) {
+        Err(NotStarted::KeyTookLong)
+    } else if was_cancelled {
+        Err(failed("Login cancelled.".into()))
     } else if workers.is_stopping() {
-        Err("WORKER: Still is closing".into())
+        Err(NotStarted::Unavailable)
     } else if attempt.is_none() && stderr.contains("Permission denied") {
-        Err(format!("LOGIN: {NO_RELAY}"))
+        Err(failed(NO_RELAY.into()))
+    } else if !ask::can_ask() && (timed_out || stderr.trim() == "Host key verification failed.") {
+        Err(failed("The server didn't let Still in. If it is new to this computer or needs a password, Still can only ask you about that with OpenSSH 8.4 or newer. Update OpenSSH and try again.".into()))
+    } else if timed_out && link.proxied {
+        Err(failed("The server took too long to answer through the jump host.".into()))
     } else if stderr.trim().is_empty() {
-        Err("WORKER: no reply".into())
+        Err(NotStarted::Unavailable)
     } else {
-        Err(format!("LOGIN: {}", friendly(&stderr)))
+        Err(NotStarted::Failed(explain(&stderr)))
+    }
+}
+
+/// A server ends a sign-in that takes too long, usually after two minutes. ssh says no more than that
+/// the connection closed.
+fn cause_is_waiting(stderr: &str, took: Duration) -> bool {
+    took > Duration::from_secs(30) && !explain(stderr).message.contains("didn't accept") && ["closed", "reset", "Broken pipe", "timed out", "disconnect"].iter().any(|word| stderr.contains(word))
+}
+
+fn not_spawned(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "The ssh command was not found. Install OpenSSH and try again.".to_string(),
+        _ => err(error),
     }
 }
 
@@ -1529,41 +1658,55 @@ fn ask_worker(worker: &mut Worker, script: &str, input: Option<&[u8]>, timeout: 
 
 /// Run a short script on the server and return its standard output.
 pub(crate) fn exec(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
+    exec_or(app, host, script, input, timeout).map_err(|failed| failed.message)
+}
+
+fn exec_or(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> std::result::Result<Vec<u8>, Failed> {
+    let closings = || app.try_state::<Workers>().map(|workers| workers.closings(&host.id)).unwrap_or(0);
+    let before = closings();
     if let Some(slot) = worker_slot(app, &host.id) {
-        let mut guard = slot.lock().map_err(err)?;
-        for attempt in 0..2 {
+        let mut guard = slot.lock().map_err(|error| Failed::command(err(error)))?;
+        for _ in 0..2 {
+            if closings() != before {
+                // Removed or signed out meanwhile: don't sign in again behind the person's back.
+                return Err(Failed::connection(CLOSED));
+            }
             if guard.is_none() {
-                match start_worker(app, host) {
+                match start_worker(app, host, before) {
                     Ok(worker) => *guard = Some(worker),
-                    // A refused or cancelled login: don't try again behind the person's back.
-                    Err(message) if message.starts_with("LOGIN: ") => return Err(message["LOGIN: ".len()..].to_owned()),
-                    Err(message) if message.starts_with("WORKER:") => break,
-                    Err(message) if attempt == 1 => return Err(message),
-                    Err(_) => continue,
+                    Err(NotStarted::Failed(failed)) => return Err(failed),
+                    Err(NotStarted::Unavailable) => break,
+                    Err(NotStarted::KeyTookLong) => return Err(Failed::connection("The server stopped waiting. Try again.")),
                 }
             }
             let worker = guard.as_mut().unwrap();
             match ask_worker(worker, script, input.as_deref(), timeout) {
-                Ok(result) => return result,
+                Ok(result) => return result.map_err(Failed::command),
                 Err(reason) => {
                     // The connection broke (or hung): drop it and try once more on a new one.
                     if let Some(dead) = guard.take() {
                         dead.child.end(app.try_state::<Workers>().as_deref());
                     }
                     if reason == "timeout" {
-                        return Err("The server took too long to answer.".into());
+                        return Err(Failed::command("The server took too long to answer."));
                     }
                 }
             }
         }
     }
-    exec_once(app, host, script, input, timeout)
+    if closings() != before {
+        return Err(Failed::connection(CLOSED));
+    }
+    exec_once(app, host, script, input, timeout, before)
 }
 
 /// Forget a server's connection (after a password change or when it is removed).
 pub fn drop_worker(app: &AppHandle, id: &str) {
     if let Some(relays) = app.try_state::<Relays>() {
         if let Ok(mut map) = relays.0.lock() { map.remove(id); }
+    }
+    if let Some(workers) = app.try_state::<Workers>() {
+        workers.close_current(id);
     }
     if let Some(slot) = worker_slot(app, id) {
         if let Ok(mut guard) = slot.lock() {
@@ -1575,19 +1718,18 @@ pub fn drop_worker(app: &AppHandle, id: &str) {
 }
 
 /// Run a short script on the server with a one-off ssh command.
-fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64) -> Result<Vec<u8>> {
-    let workers = app.try_state::<Workers>().ok_or_else(|| "Still is closing.".to_string())?;
+fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8>>, timeout: u64, before: u64) -> std::result::Result<Vec<u8>, Failed> {
+    let closing = || Failed::connection("Still is closing.");
+    let workers = app.try_state::<Workers>().ok_or_else(closing)?;
     if workers.is_stopping() {
-        return Err("Still is closing.".into());
+        return Err(closing());
     }
+    let link = shared_link(app, host).map_err(Failed::connection)?;
     let mut cmd: Command = command(program(), &std::env::temp_dir());
-    cmd.args(base_args(app, host, true)?).arg("--").arg(destination(host)).arg(script);
+    cmd.args(&link.args).arg("--").arg(destination(host)).arg(script);
     let attempt = use_prompts(app, &mut cmd, host);
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => "The ssh command was not found. Install OpenSSH and try again.".to_string(),
-        _ => err(error),
-    })?;
+    let mut child = cmd.spawn().map_err(|error| Failed::connection(not_spawned(error)))?;
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) {
         thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
@@ -1595,7 +1737,7 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
     }
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let Some(child) = workers.track(child) else { return Err("Still is closing.".into()) };
+    let Some(child) = workers.track(child) else { return Err(closing()) };
     let out = thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
@@ -1611,22 +1753,26 @@ fn exec_once(app: &AppHandle, host: &SshHost, script: &str, input: Option<Vec<u8
         if let Some(status) = child.try_wait() {
             break status;
         }
-        if workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
-            let closing = workers.is_stopping();
+        let closed = workers.closings(&host.id) != before;
+        if closed || workers.is_stopping() || (Instant::now() > deadline && !prompting(app, &attempt)) {
+            end_attempt(app, &attempt);
+            let stopping = workers.is_stopping();
             child.end(Some(&workers));
-            return Err(if closing { "Still is closing." } else { "The server took too long to answer." }.into());
+            return Err(if stopping { closing() } else if closed { Failed::connection(CLOSED) } else { Failed::command("The server took too long to answer.") });
         }
         thread::sleep(Duration::from_millis(15));
     };
     child.end(Some(&workers));
+    let was_cancelled = cancelled(app, &attempt);
+    end_attempt(app, &attempt);
     let bytes = out.join().unwrap_or_default();
     let stderr = errors.join().unwrap_or_default();
     match status.code() {
         Some(0) => Ok(bytes),
-        Some(255) if cancelled(app, &attempt) => Err("Login cancelled.".into()),
-        Some(255) if attempt.is_none() && stderr.contains("Permission denied") => Err(NO_RELAY.into()),
-        Some(255) => Err(friendly(&stderr)),
-        _ => Err(stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The remote command failed.").trim().to_owned()),
+        Some(255) if was_cancelled => Err(Failed::connection("Login cancelled.")),
+        Some(255) if attempt.is_none() && stderr.contains("Permission denied") => Err(Failed::connection(NO_RELAY)),
+        Some(255) => Err(explain(&stderr)),
+        _ => Err(Failed::command(stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("The remote command failed.").trim())),
     }
 }
 
@@ -1670,8 +1816,12 @@ pub async fn ssh_hosts(app: AppHandle, store: State<'_, Store>) -> Result<SshOve
 }
 
 #[tauri::command]
-pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
-    let mut host = host;
+pub async fn ssh_save_host(app: AppHandle, store: State<'_, Store>, host: SshHost) -> Result<SshHost> {
+    let store = store.inner().clone();
+    blocking(move || save_host(&app, &store, host)).await
+}
+
+fn save_host(app: &AppHandle, store: &Store, mut host: SshHost) -> Result<SshHost> {
     host.source = "saved".into();
     host.host = host.host.trim().to_owned();
     host.name = if host.name.trim().is_empty() { host.host.clone() } else { host.name.trim().to_owned() };
@@ -1685,9 +1835,13 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
         host.id = format!("host-{}", now());
     }
     let saved = host.clone();
-    // Its folders were trusted on the machine it was.
+    // Its folders were trusted, and its password typed, for the machine it was.
+    let mut moved = false;
     let machine = |host: &SshHost| (host.host.clone(), host.user.clone(), host.port, host.jump.clone());
-    if store.read(|config| config.ssh_hosts.iter().any(|item| item.id == host.id && machine(item) != machine(&host)))? { crate::trust::forget_host(&host.id)?; }
+    if store.read(|config| config.ssh_hosts.iter().any(|item| item.id == host.id && machine(item) != machine(&host)))? {
+        crate::trust::forget_host(&host.id)?;
+        moved = true;
+    }
     store.update(|config| {
         match config.ssh_hosts.iter_mut().find(|item| item.id == host.id) {
             Some(existing) => *existing = host,
@@ -1695,16 +1849,23 @@ pub fn ssh_save_host(store: State<Store>, host: SshHost) -> Result<SshHost> {
         }
         Ok(())
     })?;
+    if moved { forget_login(app, &saved.id); }
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn ssh_delete_host(store: State<Store>, id: String) -> Result<()> {
-    crate::trust::forget_host(&id)?;
-    store.update(|config| {
-        config.ssh_hosts.retain(|host| host.id != id);
+pub async fn ssh_delete_host(app: AppHandle, store: State<'_, Store>, id: String) -> Result<()> {
+    let store = store.inner().clone();
+    blocking(move || {
+        crate::trust::forget_host(&id)?;
+        store.update(|config| {
+            config.ssh_hosts.retain(|host| host.id != id);
+            Ok(())
+        })?;
+        forget_login(&app, &id);
         Ok(())
     })
+    .await
 }
 
 #[tauri::command]
@@ -1964,7 +2125,7 @@ pub(crate) fn search_remote(runner: &dyn crate::remote_fs::Runner, root: &str, f
     Ok((matches.into_iter().filter_map(|item| resolved.get(&item.path).cloned().map(|rel| (item, rel))).collect(), truncated))
 }
 
-#[tauri::command]
+#[tauri::command(async)] // off the window's thread: it asks ssh for its settings
 #[allow(clippy::too_many_arguments)]
 pub fn ssh_run(
     app: AppHandle,
@@ -1995,7 +2156,7 @@ pub fn ssh_run(
         crate::run_env::launch::Op::Run,
         "ssh",
     )?;
-    let pins = pinned(&app, &host_id, permit.target_digest())?;
+    let (pins, seat) = pinned(&app, &host_id, permit.target_digest())?;
     let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
     let runner = match extension.as_str() {
         "py" => "python3 -u",
@@ -2006,7 +2167,7 @@ pub fn ssh_run(
         "rb" => "ruby",
         _ => return Err("Remote run supports Python, JavaScript, shell, Java, Go, and Ruby files.".into()),
     };
-    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    let mut ssh_args = own_args(&host)?;
     ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
@@ -2014,6 +2175,7 @@ pub fn ssh_run(
     let label = format!("$ ssh {} {runner} {path}{}\n", host.name, quoted_args);
     let prompts_app = app.clone();
     jobs.start(app, id, true, move |job| {
+        let _seat = seat;
         job.use_permit(permit, None);
         job.emit("command", label);
         // The variables go on the remote command line (documented); the permit checks the spawn.
@@ -2079,22 +2241,23 @@ pub struct RelayTerminal {
 }
 
 /// Opens a terminal on the server over the connection that is already signed in (starting it,
-/// and signing in, if needed). Errors with "NORELAY" when the server has no python3.
-pub fn relay_terminal(app: &AppHandle, store: &Store, host_id: &str, id: &str, cols: u16, rows: u16, path: Option<&str>) -> Result<RelayTerminal> {
+/// and signing in, if needed). Fails without `connection` when a plain ssh terminal may still work,
+/// for example because the server has no python3.
+pub fn relay_terminal(app: &AppHandle, store: &Store, host_id: &str, id: &str, cols: u16, rows: u16, path: Option<&str>) -> std::result::Result<RelayTerminal, Failed> {
     use base64::Engine;
-    let host = find_host(store, host_id)?;
+    let host = find_host(store, host_id).map_err(Failed::connection)?;
     let existing = || app.try_state::<Relays>().and_then(|relays| relays.0.lock().ok().and_then(|map| map.get(host_id).cloned()));
     let relay = match existing() {
         Some(relay) => relay,
         None => {
             // Start (and sign in to) the connection with a harmless request.
-            exec(app, &host, "true", None, 30)?;
-            existing().ok_or("NORELAY")?
+            exec_or(app, &host, "true", None, 30)?;
+            existing().ok_or_else(|| Failed::command("The server has no python3."))?
         }
     };
-    relay.sessions.lock().map_err(err)?.insert(id.to_owned());
+    relay.sessions.lock().map_err(|error| Failed::command(err(error)))?.insert(id.to_owned());
     let start = path.or(host.remote_path.as_deref()).unwrap_or("");
-    relay_send(&relay, &format!("T open {id} {} {} {}", cols.max(2), rows.max(2), base64::engine::general_purpose::STANDARD.encode(start)))?;
+    relay_send(&relay, &format!("T open {id} {} {} {}", cols.max(2), rows.max(2), base64::engine::general_purpose::STANDARD.encode(start))).map_err(Failed::command)?;
     let (resize_relay, close_relay) = (relay.clone(), relay.clone());
     let (resize_id, close_id) = (id.to_owned(), id.to_owned());
     Ok(RelayTerminal {
@@ -2119,7 +2282,7 @@ pub fn prompt_env(app: &AppHandle, host: &SshHost) -> Vec<(String, String)> {
 /// Runs a Python file on the server under Still's debugger. The driver is the same one used
 /// locally; over SSH its messages travel as marked lines on stderr and its commands as marked
 /// lines on stdin, so no port needs forwarding.
-#[tauri::command]
+#[tauri::command(async)] // off the window's thread: it asks ssh for its settings
 #[allow(clippy::too_many_arguments)]
 pub fn ssh_debug_start(
     app: AppHandle,
@@ -2157,7 +2320,7 @@ pub fn ssh_debug_start(
         crate::run_env::launch::Op::Debug(debugger),
         "ssh",
     )?;
-    let pins = pinned(&app, &host_id, permit.target_digest())?;
+    let (pins, seat) = pinned(&app, &host_id, permit.target_digest())?;
     if path.ends_with(".java") {
         let setup = serde_json::json!({ "breakpoints": breakpoints, "watches": watches, "stopOnEntry": stop_on_entry, "pauseOn": pause_on.unwrap_or_else(|| "uncaught".into()) });
         let (sender, commands) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -2165,6 +2328,7 @@ pub fn ssh_debug_start(
         let events = app.clone();
         let session_id = id.clone();
         return jobs.start(app, id, true, move |job| {
+            let _seat = seat;
             job.use_permit(permit, None);
             let result = java_debug(
                 job,
@@ -2186,7 +2350,7 @@ pub fn ssh_debug_start(
     }
     let driver = base64::engine::general_purpose::STANDARD.encode(crate::debug::DRIVER);
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
-    let mut ssh_args = without_control_options(&base_args(&app, &host, true)?);
+    let mut ssh_args = own_args(&host)?;
     ssh_args.extend(pins);
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
@@ -2204,6 +2368,7 @@ pub fn ssh_debug_start(
     let prompts_app = app.clone();
     let session_id = id.clone();
     jobs.start(app, id, true, move |job| {
+        let _seat = seat;
         job.use_permit(permit, None);
         job.emit("command", label);
         let prefix = job
@@ -2395,7 +2560,7 @@ fn java_debug(
     };
     let quoted_args: String = args.iter().map(|arg| format!(" {}", quote(arg))).collect();
     job.emit("command", format!("$ ssh {} jdb {class}{quoted_args}\n", host.name));
-    let mut ssh_args = without_control_options(&base_args(app, host, true)?);
+    let mut ssh_args = own_args(host)?;
     ssh_args.extend(pins.iter().cloned());
     ssh_args.push("--".into());
     ssh_args.push(destination(host));
@@ -2452,6 +2617,17 @@ struct Forward {
 pub struct Forwards(std::sync::Mutex<HashMap<String, Forward>>);
 
 impl Forwards {
+    fn stop_host(&self, host_id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.retain(|_, forward| {
+                if forward.host_id != host_id { return true }
+                let _ = forward.child.kill();
+                let _ = forward.child.wait();
+                false
+            });
+        }
+    }
+
     pub fn stop_all(&self) {
         if let Ok(mut map) = self.0.lock() {
             for (_, mut forward) in map.drain() { let _ = forward.child.kill(); let _ = forward.child.wait(); }
@@ -2487,6 +2663,8 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
     let host = find_host(&store, &host_id)?;
     blocking(move || {
         let forwards = app.state::<Forwards>();
+        let workers = app.state::<Workers>();
+        let before = workers.closings(&host_id);
         {
             let mut map = forwards.0.lock().map_err(err)?;
             map.retain(|_, forward| matches!(forward.child.try_wait(), Ok(None)));
@@ -2495,37 +2673,42 @@ pub async fn ssh_forward_start(app: AppHandle, store: State<'_, Store>, host_id:
             }
         }
         let local = free_port(local_port.unwrap_or(remote_port))?;
-        // A connection of its own: drop the shared-connection options.
-        let mut args = Vec::new();
-        let mut base = base_args(&app, &host, true)?.into_iter();
-        while let Some(arg) = base.next() {
-            if arg == "-o" {
-                if let Some(value) = base.next() {
-                    if !value.starts_with("ControlMaster=") && !value.starts_with("ControlPath=") && !value.starts_with("ControlPersist=") { args.push(arg); args.push(value); }
-                }
-            } else { args.push(arg) }
-        }
+        // A connection of its own, so that it can be stopped on its own.
+        let args = own_args(&host)?;
         let mut cmd = command(program(), &std::env::temp_dir());
         cmd.args(&args).args(["-N", "-o", "ExitOnForwardFailure=yes", "-L", &format!("127.0.0.1:{local}:127.0.0.1:{remote_port}"), "--"]).arg(destination(&host));
-        use_prompts(&app, &mut cmd, &host);
+        let attempt = use_prompts(&app, &mut cmd, &host);
         let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(err)?;
         // Ready once the local end accepts connections (the login may ask for a password first).
         let started = std::time::Instant::now();
         loop {
             if let Ok(Some(_)) = child.try_wait() {
+                end_attempt(&app, &attempt);
                 let mut text = String::new();
                 if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut text); }
-                let reason = text.lines().filter(|line| !line.trim().is_empty()).last().unwrap_or("the connection closed").trim().to_owned();
-                return Err(format!("Could not forward port {remote_port}: {reason}"));
+                return Err(format!("Could not forward port {remote_port}: {}", explain(&text).message));
+            }
+            if workers.closings(&host_id) != before {
+                end_attempt(&app, &attempt);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CLOSED.into());
             }
             if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], local)), Duration::from_millis(200)).is_ok() { break }
-            if started.elapsed() > Duration::from_secs(90) { let _ = child.kill(); let _ = child.wait(); return Err("The server took too long to answer.".into()) }
+            if started.elapsed() > Duration::from_secs(90) && !prompting(&app, &attempt) { end_attempt(&app, &attempt); let _ = child.kill(); let _ = child.wait(); return Err("The server took too long to answer.".into()) }
             thread::sleep(Duration::from_millis(150));
         }
         let id = format!("{}:{remote_port}", host.id);
-        let forward = Forward { child, host_id: host.id.clone(), host_name: host.name.clone(), remote_port, local_port: local };
+        let mut forward = Forward { child, host_id: host.id.clone(), host_name: host.name.clone(), remote_port, local_port: local };
         let info = forward_info(&id, &forward);
-        forwards.0.lock().map_err(err)?.insert(id, forward);
+        let mut map = forwards.0.lock().map_err(err)?;
+        // `forget_login` counts the closing before it stops the forwards on this list.
+        if workers.closings(&host_id) != before {
+            let _ = forward.child.kill();
+            let _ = forward.child.wait();
+            return Err(CLOSED.into());
+        }
+        map.insert(id, forward);
         Ok(info)
     })
     .await
@@ -2592,7 +2775,7 @@ pub async fn ssh_listening_ports(app: AppHandle, store: State<'_, Store>, id: St
 
 /// Starts the language server for a language on the server, over SSH; it reads and writes LSP
 /// on stdin/stdout like a local one. If none is installed there, it exits at once with NOSERVER.
-#[tauri::command]
+#[tauri::command(async)] // off the window's thread: it asks ssh for its settings
 pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::lsp::Servers>, id: String, root: String, language: String) -> Result<crate::lsp::Started> {
     let host = find_host(&store, &id)?;
     crate::trust::require_remote(&id, &root)?;
@@ -2611,19 +2794,19 @@ pub fn ssh_lsp_start(app: AppHandle, store: State<Store>, servers: State<crate::
         "cd -- {root} && PATH=\"$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/go/bin:$HOME/.cargo/bin:$PATH\"; for choice in {choices}; do program=${{choice%%:*}}; option=${{choice#*:}}; if command -v \"$program\" >/dev/null 2>&1; then exec \"$program\" $option; fi; done; echo NOSERVER >&2; exit 3",
         root = quote(&root), choices = choices,
     );
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let Link { args: mut ssh_args, seat, .. } = shared_link(&app, &host)?;
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
     ssh_args.push(script);
     let mut cmd = command(program(), &std::env::temp_dir());
     cmd.args(&ssh_args);
     use_prompts(&app, &mut cmd, &host);
-    crate::lsp::spawn(&app, &servers, key, &format!("{language} server on {}", host.name), cmd)
+    crate::lsp::spawn(&app, &servers, key, &format!("{language} server on {}", host.name), cmd, seat)
 }
 
 /// Runs pytest on the server; its output streams to the Output pane and the JUnit report comes
 /// back after a marker line, to fill the Tests panel.
-#[tauri::command]
+#[tauri::command(async)] // off the window's thread: it asks ssh for its settings
 pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id: String, host_id: String, root: String, target: Option<String>) -> Result<()> {
     let host = find_host(&store, &host_id)?;
     crate::trust::require_remote(&host_id, &root)?;
@@ -2635,7 +2818,7 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
         root = quote(&root), report = quote(&report),
         target = target.as_deref().map(|value| value.split_whitespace().map(|part| format!(" {}", quote(part))).collect::<String>()).unwrap_or_default(),
     );
-    let mut ssh_args = base_args(&app, &host, true)?;
+    let Link { args: mut ssh_args, seat, .. } = shared_link(&app, &host)?;
     ssh_args.push("--".into());
     ssh_args.push(destination(&host));
     ssh_args.push(script);
@@ -2644,6 +2827,7 @@ pub fn ssh_tests_run(app: AppHandle, store: State<Store>, jobs: State<Jobs>, id:
     let label = format!("$ ssh {} python3 -m pytest{}\n", host.name, target.as_deref().map(|value| format!(" {value}")).unwrap_or_default());
     let report_id = id.clone();
     jobs.start(app, id, true, move |job| {
+        let _seat = seat;
         job.emit("command", label);
         let mut cmd = command(program(), &std::env::temp_dir());
         cmd.args(&ssh_args);
@@ -3054,7 +3238,20 @@ mod step7_tests {
         let mut child = fake_child();
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let (_sender, replies) = std::sync::mpsc::channel();
-        Worker { child: workers.track(child).unwrap(), stdin, replies, next: 1 }
+        Worker { child: workers.track(child).unwrap(), stdin, replies, next: 1, _seat: None }
+    }
+
+    #[test]
+    fn a_connection_closed_while_it_starts_is_noticed() {
+        let workers = Workers::default();
+        let before = workers.closings("h");
+        workers.close_current("h");
+        let child = workers.track(fake_child()).unwrap();
+        assert!(!workers.set_current("h", &child, before));
+        assert!(workers.set_current("h", &child, workers.closings("h")));
+        workers.close_current("h");
+        assert!(!workers.set_current("h", &child, before + 1));
+        child.end(Some(&workers));
     }
 
     #[test]
@@ -3132,7 +3329,7 @@ mod step7_tests {
         let (port, gate) = (bridge.port, bridge.gate.clone());
         *prompts.bridge.lock().unwrap() = Some(bridge);
         let (sender, receiver) = std::sync::mpsc::channel();
-        prompts.waiting.lock().unwrap().insert(1, sender);
+        prompts.waiting.lock().unwrap().insert(1, ("h".into(), sender));
         prompts.shut_down();
         assert!(gate.is_closed());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
@@ -3143,5 +3340,154 @@ mod step7_tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::run_env::dest::Destination;
+    use std::cell::RefCell;
+
+    struct World {
+        prompts: Prompts,
+        passwords: Passwords,
+        route: ask::Route,
+        shown: RefCell<Vec<PromptEvent>>,
+    }
+
+    impl World {
+        fn new(jump: Option<&str>) -> World {
+            let to = |user: &str, host: &str, jump: Option<&str>| Destination { user: user.into(), hostname: host.into(), port: 22, proxyjump: jump.map(str::to_owned), proxycommand: None, hostkeyalias: None };
+            let route = ask::Route::new(&to("ann", "db", jump), &|_| Some(to("gus", "gate", None)));
+            World { prompts: Prompts::default(), passwords: Passwords::default(), route, shown: RefCell::default() }
+        }
+
+        /// One prompt of a sign-in; the person, if asked, types `typed`.
+        fn ask(&self, attempt: &str, process: u32, prompt: &str, typed: Option<&str>) -> Option<String> {
+            let request = PromptRequest { token: String::new(), attempt: attempt.into(), host: "host-1".into(), label: "Database".into(), prompt: prompt.into(), process };
+            answer_for(&self.prompts, &self.passwords, &request, Some(self.route.clone()), true, &|event| {
+                if event.kind == "closed" { return }
+                let (_, sender) = self.prompts.waiting.lock().unwrap().remove(&event.request).unwrap();
+                sender.send(typed.map(str::to_owned)).unwrap();
+                self.shown.borrow_mut().push(event);
+            })
+        }
+
+        fn shown(&self) -> Vec<(String, &'static str, bool, bool)> {
+            self.shown.borrow_mut().drain(..).map(|event| (event.host, event.kind, event.retry, event.kept)).collect()
+        }
+    }
+
+    #[test]
+    fn each_server_only_gets_the_password_typed_for_it() {
+        let world = World::new(Some("gate"));
+        assert_eq!(world.ask("1", 7, "gus@gate's password: ", Some("gate-pw")).as_deref(), Some("gate-pw"));
+        assert_eq!(world.ask("1", 6, "ann@db's password: ", Some("db-pw")).as_deref(), Some("db-pw"));
+        assert_eq!(world.shown(), [("gus@gate".into(), "password", false, true), ("Database".into(), "password", false, true)], "the dialog names the jump host");
+        // The next connection fills in both, each in its own place.
+        assert_eq!(world.ask("2", 9, "(gus@gate) Password: ", None).as_deref(), Some("gate-pw"));
+        assert_eq!(world.ask("2", 8, "ann@db's password: ", None).as_deref(), Some("db-pw"));
+        assert!(world.shown().is_empty());
+        // Nobody named: asked, and not remembered.
+        assert_eq!(world.ask("3", 8, "Password: ", Some("x")).as_deref(), Some("x"));
+        assert_eq!(world.shown(), [("Database".into(), "password", false, false)]);
+        world.passwords.forget_host("host-1");
+        assert_eq!(world.ask("4", 8, "ann@db's password: ", None), None);
+        assert_eq!(world.shown().len(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_server_cancels_its_prompt_and_what_is_typed_there_is_not_kept() {
+        let world = World::new(None);
+        let request = PromptRequest { token: String::new(), attempt: "1".into(), host: "host-1".into(), label: "Database".into(), prompt: "ann@db's password:".into(), process: 1 };
+        let answer = |typed: bool| answer_for(&world.prompts, &world.passwords, &request, Some(world.route.clone()), true, &|event| {
+            if event.kind == "closed" { return }
+            world.passwords.forget_host("host-1");
+            if typed {
+                let (_, sender) = world.prompts.waiting.lock().unwrap().remove(&event.request).unwrap();
+                sender.send(Some("late".into())).unwrap();
+            }
+            world.prompts.cancel_host("other");
+            world.prompts.cancel_host("host-1");
+        });
+        assert_eq!(answer(true).as_deref(), Some("late"));
+        assert!(world.passwords.0.lock().unwrap().answers.is_empty());
+        assert_eq!(answer(false), None);
+    }
+
+    #[test]
+    fn a_refused_password_is_asked_again_and_not_reused() {
+        let world = World::new(None);
+        world.ask("1", 5, "ann@db's password: ", Some("wrong"));
+        assert_eq!(world.ask("1", 5, "ann@db's password: ", None), None, "cancelled the second time");
+        assert_eq!(world.shown(), [("Database".into(), "password", false, true), ("Database".into(), "password", true, true)]);
+        assert_eq!(world.ask("1", 5, "ann@db's password: ", Some("x")), None, "cancelling ends the attempt");
+        world.ask("2", 5, "ann@db's password: ", Some("right"));
+        assert_eq!(world.shown().len(), 1, "the wrong one was forgotten");
+    }
+
+    #[test]
+    fn a_passphrase_is_kept_as_the_dialog_says_and_works_for_every_hop() {
+        let world = World::new(Some("gate"));
+        let prompt = "Enter passphrase for key '/h/.ssh/id_codesign': ";
+        assert_eq!(world.ask("1", 7, prompt, Some("open")).as_deref(), Some("open"));
+        assert_eq!(world.shown(), [("Database".into(), "passphrase", false, true)]);
+        assert_eq!(world.ask("1", 6, prompt, None).as_deref(), Some("open"), "the same key for the next server");
+        assert_eq!(world.ask("2", 6, prompt, None).as_deref(), Some("open"));
+        assert_eq!(world.ask("2", 6, prompt, Some("typed")).as_deref(), Some("typed"), "the same ssh again: it was wrong");
+        assert_eq!(world.shown(), [("Database".into(), "passphrase", true, true)]);
+    }
+
+    #[test]
+    fn codes_are_never_kept() {
+        let world = World::new(None);
+        world.ask("1", 5, "(ann@db) Verification code: ", Some("123456"));
+        world.ask("2", 5, "(ann@db) Verification code: ", Some("654321"));
+        assert_eq!(world.shown().iter().map(|event| (event.1, event.3)).collect::<Vec<_>>(), [("code", false), ("code", false)]);
+        assert_eq!(world.ask("3", 5, "Accept updated hostkeys? (yes/no): ", None), None);
+        assert!(world.shown().is_empty());
+    }
+
+    fn new_key(host: &str, print: &str) -> String {
+        format!("The authenticity of host '{host} (1.2.3.4)' can't be established.\nED25519 key fingerprint is SHA256:{print}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ")
+    }
+
+    #[test]
+    fn a_new_key_is_only_accepted_by_the_person() {
+        let world = World::new(Some("gate"));
+        assert_eq!(world.ask("1", 7, &new_key("gate", "aaaa"), Some("yes")).as_deref(), Some("yes"));
+        assert_eq!(world.ask("1", 6, &new_key("db", "bbbb"), None), None);
+        let shown: Vec<_> = world.shown.borrow_mut().drain(..).map(|event| (event.kind, event.key.unwrap())).collect();
+        assert_eq!(shown.iter().map(|(kind, key)| (*kind, key.server.as_str(), key.fingerprint.as_str())).collect::<Vec<_>>(), [("key", "gate", "SHA256:aaaa"), ("key", "db", "SHA256:bbbb")]);
+        assert_eq!(world.ask("1", 6, "ann@db's password: ", Some("x")), None, "cancelling ends the sign-in");
+        // Another connection asks again only about what wasn't accepted, or has another key.
+        assert_eq!(world.ask("2", 7, &new_key("gate", "aaaa"), None).as_deref(), Some("yes"));
+        assert!(world.shown().is_empty());
+        assert_eq!(world.ask("3", 7, &new_key("gate", "cccc"), None), None);
+        assert_eq!(world.ask("4", 6, &new_key("db", "bbbb"), None), None);
+        assert_eq!(world.shown().len(), 2);
+    }
+
+    #[test]
+    fn a_question_goes_when_its_sign_in_ends_and_an_old_ssh_is_asked_every_time() {
+        let world = World::new(None);
+        let ask = |attempt: &str, names_askers: bool, typed: Option<&str>| {
+            let request = PromptRequest { token: String::new(), attempt: attempt.into(), host: "host-1".into(), label: "Database".into(), prompt: new_key("db", "aaaa"), process: 1 };
+            let kinds = RefCell::new(Vec::new());
+            let answer = answer_for(&world.prompts, &world.passwords, &request, Some(world.route.clone()), names_askers, &|event| {
+                kinds.borrow_mut().push(event.kind);
+                match typed {
+                    Some(typed) => world.prompts.waiting.lock().unwrap().remove(&event.request).unwrap().1.send(Some(typed.into())).unwrap(),
+                    None => world.prompts.attempts.lock().unwrap().get_mut(attempt).unwrap().cancelled = true,
+                }
+            });
+            (answer, kinds.into_inner())
+        };
+        assert_eq!(ask("1", true, None), (None, vec!["key", "closed"]));
+        assert_eq!(ask("2", false, Some("yes")), (Some("yes".into()), vec!["key"]));
+        assert_eq!(ask("3", false, Some("yes")).1, ["key"]);
+        assert_eq!(ask("4", true, Some("yes")).1, ["key"]);
+        assert!(ask("5", true, None).1.is_empty());
     }
 }
