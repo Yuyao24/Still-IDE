@@ -5,10 +5,10 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { Terminal as Xterm } from '@xterm/xterm'
 import {
-  Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
+  Check, ChevronLeft, ChevronRight, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
   FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, House, Moon, Package,  Pencil, Play, Plus,
   RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, Sun, TerminalSquare, Trash2, WrapText, X,
-  Camera, Eye, PenLine, LayoutGrid, Maximize2, Minimize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
+  Camera, Eye, PenLine, LayoutGrid, Maximize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
 } from 'lucide-react'
 import {
   agentFiles, api, backups, clipboard, desktop, editorSupport, fileName, fileTemplate, history, type BlameLine, type FileCommit, fileSystem, home, mod, normalize, parentPath, pickFile, pickFolder, ssh, textHash,
@@ -65,7 +65,7 @@ import { rebaseEdit } from './agentEdits'
 import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, draftOver, FlushError, hasConflict, isDirty, isEdited, isNotebookPath, keptVersions, markGone, markSaved as markSavedIf, onDisk, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
-import { Icon, IconButton, LayoutIcon, Menu, relativeTime, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
+import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 
 type Side = 'explorer' | 'search' | 'git' | 'packages' | 'remote'
 type Drawer = 'terminal' | 'output' | 'problems' | 'debug' | 'tests' | 'profile' | 'database'
@@ -3338,7 +3338,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const mapped = mappable && mapWanted
     return <div key={pane} data-pane={pane} className={'pane' + (pane === focused ? ' is-current' : '') + (many ? ' has-head' : '')} onMouseDown={() => focusPane(pane)}>
       {many && <div className="pane-head">
-        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="split-dot" aria-label="unsaved" />}</span>
+        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="unsaved-mark" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
       {tab && outsideBar(tab)}
@@ -3698,9 +3698,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
                 <span>{fileName(tab.path)}{tab.diff && (tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff')}</span>
               </button>
               {dirty(tab)
-                // Unsaved: a dot that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
+                // Unsaved: a small square that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
                 ? <button type="button" className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
-                    <Icon glyph={Circle} size={7} className="tab-dot" /><Icon glyph={X} size={12} className="tab-x" />
+                    <i className="unsaved-mark tab-dot" /><Icon glyph={X} size={12} className="tab-x" />
                   </button>
                 : <IconButton glyph={X} className="tab-close" label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
             </div>)}
@@ -3724,7 +3724,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {runnable && !remote && <IconButton glyph={Hammer} label={(mode === 'Java' ? 'Compile' : 'Check') + ' active file (' + mod + '+Shift+Enter)'} disabled={Boolean(job) || runningRequest || !jobReady} onClick={() => { void run(true) }} />}
             {active.diff && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
           </div>}
-          <IconButton glyph={maximized === 'editor' ? Minimize2 : Maximize2} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />
+          <MaximizeButton maximized={maximized === 'editor'} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />
         </div>
 
         <section className="editor-wrap" id="editor-panel" role="tabpanel" aria-labelledby={active ? 'file-tab-' + tabs.indexOf(active) : undefined}>
@@ -3796,12 +3796,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           </div>}
           <div className="drawer-actions">
             {drawer === 'terminal' && desktop && <IconButton glyph={Plus} label={'New terminal (' + mod + '+Shift+`)'} onClick={() => remote ? remoteSession() : newSession()} />}
-            {job && <IconButton glyph={Square} label="Stop process" onClick={() => { void invoke('stop_job', { id: job.id }).catch(notify) }} />}
+            {/* One button: a triangle to run, a square to stop while something is running. */}
+            {(job || (runnable && active)) && <button type="button" className="icon-btn" title={job ? 'Stop process' : 'Run ' + fileName(active!.path) + ' (' + mod + '+Enter)'} aria-label={job ? 'Stop process' : 'Run active file'}
+              disabled={!job && (runningRequest || !jobReady)} onClick={() => { if (job) void invoke('stop_job', { id: job.id }).catch(notify); else void run() }}><SwapIcon first={Play} second={Square} on={Boolean(job)} motion="stop" /></button>}
             {drawer !== 'problems' && <IconButton glyph={Trash2} label={drawer === 'terminal' ? 'Clear terminal' : 'Clear output'} onClick={() => {
               if (drawer === 'terminal') terminal.current?.clear()
               else { setOutput([]); setSampleRun(false) }
             }} />}
-            <IconButton glyph={maximized === 'terminal' ? Minimize2 : Maximize2} label={(maximized === 'terminal' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('terminal')} />
+            <MaximizeButton maximized={maximized === 'terminal'} label={(maximized === 'terminal' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('terminal')} />
             <IconButton glyph={X} label={'Hide (' + mod + '+J)'} onClick={() => { setDrawerOpen(false); editor.current?.focus() }} />
           </div>
         </div>
