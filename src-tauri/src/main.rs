@@ -9,6 +9,7 @@ mod container;
 mod db;
 mod debug;
 mod docs;
+mod encoding;
 mod env_file;
 mod history;
 mod key_protect;
@@ -33,6 +34,7 @@ mod terminal;
 mod uninstall;
 mod run_env;
 mod safe_fs;
+mod saved_secrets;
 mod sensitive;
 mod workspace;
 mod write_lock;
@@ -44,6 +46,9 @@ fn main() {
         return;
     }
     run_env::keep_default_store();
+    if uninstall::before_uninstall_mode() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -137,6 +142,7 @@ fn main() {
             projects::save_png,
             ssh::ssh_set_password,
             ssh::ssh_command,
+            ssh::ssh_stop_command,
             ai::ai_key_status,
             ai::ai_key_set,
             ai_http::ai_fetch_start,
@@ -166,6 +172,7 @@ fn main() {
             run_env::launch::run_env_resolve,
             run_env::launch::run_env_release,
             ai::ai_run_command,
+            ai::ai_stop_command,
             workspace::workspace_info,
             workspace::list_directory,
             workspace::list_files,
@@ -311,6 +318,7 @@ fn main() {
 fn stop_programs(app: &tauri::AppHandle) {
     let _ = app.state::<terminal::TerminalState>().stop(None);
     app.state::<process::Jobs>().stop_for_quit();
+    ai::stop_commands();
     app.state::<lsp::Servers>().stop_all();
     app.state::<notebook::Kernels>().stop_all();
     app.state::<ssh::Forwards>().stop_all();

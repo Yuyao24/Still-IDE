@@ -17,11 +17,12 @@
 //! they serve the person, not the assistant.
 use crate::{
     config::{SshHost, Store},
+    encoding::{self, Encoding},
     remote_fs::{self, Runner},
     safe_fs::{self, Dir, Expect, Identity, WriteError},
     sensitive::{self, is_sensitive, is_still_file, relative_text, PathCheck},
     ssh,
-    workspace::{self, relative, resolve, root, Result, DISK_CHANGED, DISK_DELETED, FILE_LIMIT},
+    workspace::{self, relative, resolve, root, Result, DISK_CHANGED, DISK_DELETED, FILE_LIMIT, READ_ONLY},
     write_lock::{self, Held},
 };
 use serde::{Deserialize, Serialize};
@@ -162,16 +163,9 @@ fn open_checked(base: &Path, asked: &str) -> Result<(safe_fs::Opened, PathCheck)
     Ok((opened, check))
 }
 
-fn text_of(bytes: Vec<u8>) -> Result<String> {
-    if bytes.contains(&0) {
-        return Err("This file contains binary data.".into());
-    }
-    String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".into())
-}
-
 fn read_opened(opened: &mut safe_fs::Opened) -> Result<String> {
     let bytes = safe_fs::read_all(&mut opened.file, FILE_LIMIT).map_err(|_| "The editor opens text files up to 4 MB.".to_string())?;
-    text_of(bytes)
+    Ok(encoding::decode(bytes)?.0)
 }
 
 /// Whether a file (existing or about to be created) may hold secrets. For an existing file, the open
@@ -197,6 +191,7 @@ struct WritePlan {
     /// The current text (normalized), for an existing file.
     current: Option<String>,
     crlf: bool,
+    encoding: Encoding,
     check: PathCheck,
 }
 
@@ -208,7 +203,10 @@ fn plan_write(base: &Path, asked: &str) -> Result<WritePlan> {
         let (mut opened, check) = open_checked(base, asked)?;
         let bytes = safe_fs::read_all(&mut opened.file, FILE_LIMIT).map_err(|_| "The editor opens text files up to 4 MB.".to_string())?;
         let hash = safe_fs::sha256(&bytes);
-        let text = text_of(bytes)?;
+        let (text, encoding) = encoding::decode(bytes)?;
+        if opened.file.metadata().is_ok_and(|metadata| workspace::read_only(&opened.real, &metadata)) {
+            return Err(READ_ONLY.into());
+        }
         let parent = opened.real.parent().ok_or(CANT_SAVE)?;
         let anchor = safe_fs::open_dir(parent).map_err(|_| CANT_SAVE.to_string())?;
         if anchor.real != parent {
@@ -222,6 +220,7 @@ fn plan_write(base: &Path, asked: &str) -> Result<WritePlan> {
             name,
             expect: Expect::Existing { identity: opened.identity, hash },
             crlf: text.contains("\r\n"),
+            encoding,
             current: Some(normalize(&text)),
             check,
         });
@@ -249,7 +248,7 @@ fn plan_write(base: &Path, asked: &str) -> Result<WritePlan> {
     }
     target.push(&name);
     let check = if check.sensitive { check } else { verdict(false, is_sensitive(&relative_text(&target))) };
-    Ok(WritePlan { anchor, folders: rest, name, expect: Expect::Absent, current: None, crlf: false, check })
+    Ok(WritePlan { anchor, folders: rest, name, expect: Expect::Absent, current: None, crlf: false, encoding: Encoding::Utf8, check })
 }
 
 fn write_error(base: &Path, error: WriteError) -> String {
@@ -282,8 +281,9 @@ fn run_write(_held: &Held, base: &Path, anchor_real: &Path, anchor_identity: Ide
     safe_fs::write_in(&dir, name, contents, expect).map_err(|error| write_error(base, error))
 }
 
-fn with_line_endings(text: String, crlf: bool) -> Vec<u8> {
-    if crlf { text.replace('\n', "\r\n").into_bytes() } else { text.into_bytes() }
+/// The new text as the file is stored: its own line endings and encoding.
+fn stored(text: String, crlf: bool, encoding: Encoding) -> Result<Vec<u8>> {
+    encoding::encode(if crlf { text.replace('\n', "\r\n") } else { text }, encoding)
 }
 
 // ---- Shared logic (testable without the app) ------------------------------------------------------
@@ -346,7 +346,7 @@ fn prepare_local(ops: &Ops, base: &Path, project: String, op: &str, asked: &str,
                 folders: plan.folders,
                 name: plan.name,
                 expect: plan.expect,
-                contents: with_line_endings(after.clone(), plan.crlf),
+                contents: stored(after.clone(), plan.crlf, plan.encoding)?,
             };
             let id = ops.insert(Op { project, created: now, kind }, now)?;
             Ok(Prepared { id: Some(id), status, before: Some(before.unwrap_or_default()), after: Some(after), sensitive: plan.check.sensitive })
@@ -413,7 +413,7 @@ fn write_locked(held: &Held, base: &Path, asked: &str, contents: String, previou
     if plan.current.is_none() && previous.as_deref().is_some_and(|text| !text.is_empty()) {
         return Err(DISK_DELETED.into());
     }
-    let bytes = with_line_endings(normalize(&contents), plan.crlf);
+    let bytes = stored(normalize(&contents), plan.crlf, plan.encoding)?;
     run_write(held, base, &plan.anchor.real.clone(), plan.anchor.identity, &plan.folders, &plan.name, &plan.expect, &bytes)
 }
 
@@ -430,7 +430,7 @@ fn search_local(base: &Path, query: &str) -> Result<workspace::SearchResult> {
             return None;
         }
         let bytes = safe_fs::read_all(&mut opened.file, 1024 * 1024).ok()?;
-        String::from_utf8(bytes).ok()
+        Some(encoding::decode(bytes).ok()?.0)
     })
 }
 
@@ -496,7 +496,7 @@ fn remote_read(runner: &dyn Runner, root: &str, path: &str) -> Result<String> {
     }
     let found = resolved_file(place)?;
     let (bytes, _) = remote_fs::read(runner, root, path, false, Some(&found))?;
-    Ok(normalize(&ssh::text_of(bytes)?))
+    Ok(normalize(&encoding::decode(bytes)?.0))
 }
 
 fn remote_write(runner: &dyn Runner, root: &str, path: &str, contents: String, previous: Option<String>) -> Result<()> {
@@ -528,14 +528,14 @@ fn prepare_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: String, o
             (Kind::RemoteRead { asked: asked.to_string(), resolved }, Prepared { id: None, status: "ready", before: None, after: None, sensitive })
         }
         "edit" | "write" => {
-            let (current, expect, crlf) = match place {
+            let (current, expect, crlf, encoding) = match place {
                 remote_fs::Place::File(found) => {
                     let (bytes, resolved) = remote_fs::read(runner, root, asked, false, Some(&found))?;
                     let sha = hex(&safe_fs::sha256(&bytes));
-                    let text = ssh::text_of(bytes)?;
-                    (Some(normalize(&text)), Some((sha, resolved.path, resolved.ident)), text.contains("\r\n"))
+                    let (text, encoding) = encoding::decode(bytes)?;
+                    (Some(normalize(&text)), Some((sha, resolved.path, resolved.ident)), text.contains("\r\n"), encoding)
                 }
-                remote_fs::Place::New(_) => (None, None, false),
+                remote_fs::Place::New(_) => (None, None, false, Encoding::Utf8),
                 remote_fs::Place::Unresolved => return Err("Still couldn't work out where this path really leads on the server, so it was refused.".into()),
                 _ => return Err(CANT_SAVE.into()),
             };
@@ -550,7 +550,7 @@ fn prepare_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: String, o
             let Some(after) = after else {
                 return Ok(Prepared { id: None, status, before: current, after: None, sensitive });
             };
-            (Kind::RemoteWrite { asked: asked.to_string(), expect, contents: with_line_endings(after.clone(), crlf) }, Prepared { id: None, status, before: Some(current.unwrap_or_default()), after: Some(after), sensitive })
+            (Kind::RemoteWrite { asked: asked.to_string(), expect, contents: stored(after.clone(), crlf, encoding)? }, Prepared { id: None, status, before: Some(current.unwrap_or_default()), after: Some(after), sensitive })
         }
         _ => return Err("Unknown operation.".into()),
     };
@@ -563,7 +563,7 @@ fn commit_remote(ops: &Ops, runner: &dyn Runner, root: &str, project: &str, id: 
     match op.kind {
         Kind::RemoteRead { asked, resolved } => {
             let (bytes, _) = remote_fs::read(runner, root, &asked, false, Some(&resolved)).map_err(|_| READ_CHANGED.to_string())?;
-            Ok(Committed { contents: Some(normalize(&ssh::text_of(bytes)?)) })
+            Ok(Committed { contents: Some(normalize(&encoding::decode(bytes)?.0)) })
         }
         Kind::RemoteWrite { asked, expect, contents } => {
             let expect = expect.as_ref().map(|(sha256, resolved, ident)| remote_fs::Expect { sha256, resolved, ident });
@@ -685,21 +685,40 @@ pub async fn ssh_read_checked(app: AppHandle, store: State<'_, Store>, id: Strin
     let host = ssh::find_host(&store, &id)?;
     blocking(move || {
         let (bytes, resolved) = remote_fs::read(&remote_fs::Ssh { app: &app, host: &host }, &root, &path, false, None)?;
-        Ok(CheckedText { contents: ssh::text_of(bytes)?, sensitive: is_sensitive(&path) || is_sensitive(&resolved.rel) })
+        Ok(CheckedText { contents: encoding::decode(bytes)?.0, sensitive: is_sensitive(&path) || is_sensitive(&resolved.rel) })
     })
     .await
 }
 
+#[derive(Serialize)]
+pub struct AgentList {
+    files: Vec<String>,
+    /// The project has more files than the list holds.
+    more: bool,
+}
+
+/// The assistant's list stops here.
+const LISTED: usize = 100_000;
+
 /// The project's files for the assistant's list_files: names only, without Still's own temporary
 /// and backup copies (the editor still shows those, labelled, so they can be recovered).
 #[tauri::command]
-pub async fn agent_list(app: AppHandle, store: State<'_, Store>, target: Target) -> Result<Vec<String>> {
+pub async fn agent_list(app: AppHandle, store: State<'_, Store>, target: Target) -> Result<AgentList> {
     let place = Place::new(&app, &store, &target)?;
-    let all = match place {
-        Place::Local(base) => workspace::list_files(base.display().to_string()).await?.into_iter().filter(|entry| !entry.directory).map(|entry| entry.path).collect(),
-        Place::Remote { app, host, root } => blocking(move || ssh::files_remote(&remote_fs::Ssh { app: &app, host: &host }, &root)).await?,
-    };
-    Ok(visible_to_agent(all))
+    blocking(move || {
+        let (all, more) = match place {
+            Place::Local(base) => files_local(&base, LISTED),
+            Place::Remote { app, host, root } => ssh::find_remote(&remote_fs::Ssh { app: &app, host: &host }, &root, 0, LISTED)?,
+        };
+        Ok(AgentList { files: visible_to_agent(all), more })
+    })
+    .await
+}
+
+fn files_local(base: &Path, limit: usize) -> (Vec<String>, bool) {
+    let mut walk = workspace::Walk::new(base, base);
+    let files = walk.by_ref().take(limit).map(|entry| entry.path).collect();
+    (files, walk.next().is_some())
 }
 
 fn visible_to_agent(paths: Vec<String>) -> Vec<String> {
@@ -764,6 +783,34 @@ mod tests {
     }
     fn commit(project: &Project, ops: &Ops, id: &str) -> Result<Committed> {
         commit_local(ops, &project.base(), &project.key(), id, Instant::now())
+    }
+
+    #[test]
+    fn the_assistant_keeps_a_files_encoding_and_leaves_read_only_files_alone() {
+        let project = Project::new("encoding");
+        let base = project.path("").canonicalize().unwrap();
+        let file = base.join("old.txt");
+        fs::write(&file, b"caf\xe9\n").unwrap();
+        assert_eq!(read_local(&base, "old.txt").unwrap(), "café\n");
+        write_local(&base, "old.txt", "cafés\n".into(), Some("café\n".into())).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"caf\xe9s\n");
+        assert_eq!(search_local(&base, "cafés").unwrap().matches.len(), 1);
+        let before = fs::metadata(&file).unwrap().permissions();
+        let mut permissions = before.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert_eq!(write_local(&base, "old.txt", "x\n".into(), Some("cafés\n".into())).unwrap_err(), READ_ONLY);
+        assert_eq!(fs::read(&file).unwrap(), b"caf\xe9s\n");
+        fs::set_permissions(&file, before).unwrap();
+    }
+
+    #[test]
+    fn the_assistants_list_says_when_it_is_not_complete() {
+        let project = Project::new("list");
+        let base = project.path("").canonicalize().unwrap();
+        for name in ["a.py", "b.py", "c.py"] { fs::write(base.join(name), "").unwrap() }
+        let all = files_local(&base, 100).0.len();
+        assert_eq!((files_local(&base, all).1, files_local(&base, all - 1).1), (false, true));
     }
 
     #[test]

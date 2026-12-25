@@ -10,6 +10,7 @@ import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { updateProblem } from './updateProblem'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
 import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
@@ -1243,6 +1244,7 @@ function CopyPath({ path }: { path: string }) {
 function UpdateCheck() {
   const { settings, update } = useSettings()
   const [state, setState] = useState<'idle' | 'checking' | 'current' | 'error'>('idle')
+  const [problem, setProblem] = useState('')
   return <div className="mt-3">
     <div className="flex items-center gap-3">
       <button className="text-btn" disabled={state === 'checking'} onClick={() => {
@@ -1250,9 +1252,9 @@ function UpdateCheck() {
         void findUpdate().then(found => {
           if (found) { dispatchEvent(new CustomEvent('still-update', { detail: found })); setState('idle') }
           else setState('current')
-        }).catch(() => setState('error'))
+        }).catch(error => { setProblem(updateProblem(error)); setState('error') })
       }}>{state === 'checking' ? 'Checking…' : 'Check for updates'}</button>
-      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? "Couldn't reach GitHub. The repository needs to be public for updates." : ''}</span>
+      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? problem : ''}</span>
     </div>
     <Toggle label="Check for updates automatically" description="Looks for a newer build when Still starts and every few hours. Updates install only when you choose Restart to update." checked={settings.autoUpdate} onChange={value => update({ autoUpdate: value })} />
   </div>
@@ -1293,7 +1295,7 @@ function About({ notify }: { notify: Notify }) {
     </section>
     <section className="settings-group danger-zone">
       <h3>Uninstall Still</h3>
-      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
+      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, saved passwords and API keys, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
       {!desktop && <p className="help">Uninstalling is available in the desktop app. You can also run the scripts in the uninstall folder of the source code.</p>}
       {desktop && !plan && <button className="text-btn danger" onClick={() => { void inspect() }} disabled={loading}><Icon glyph={Trash2} size={13} />{loading ? 'Checking this computer…' : 'Review what will be removed…'}</button>}
       {plan && <div className="uninstall-plan">

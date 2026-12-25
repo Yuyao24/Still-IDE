@@ -15,7 +15,7 @@
 use crate::{
     backup, history,
     sensitive,
-    workspace::{err, root, Result},
+    workspace::{err, folder, Result},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -351,7 +351,7 @@ pub fn scan(env: &Env) -> Result<Plan> {
                 continue;
             };
             let (base, tree, complete) = trees.entry(project.clone()).or_insert_with(|| {
-                let base = root(project).ok();
+                let base = crate::workspace::folder(project).ok();
                 let (tree, complete) = base.as_deref().map(walk).unwrap_or_default();
                 (base, tree, complete)
             });
@@ -388,7 +388,7 @@ pub fn scan(env: &Env) -> Result<Plan> {
         };
         // A known local project is judged by where each file really leads; one whose folder can't be
         // found right now, and backups Still can't tie to a project, by name and flag, unverified.
-        let found = project.as_deref().map(|project| root(project).ok());
+        let found = project.as_deref().map(|project| folder(project).ok());
         let base = match &found {
             Some(Some(path)) => backup::Base::Local(path),
             Some(None) => backup::Base::Unavailable,
