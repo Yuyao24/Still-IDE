@@ -20,6 +20,8 @@ mod tests;
 mod tools;
 mod trust;
 mod config;
+#[cfg(any(windows, test))]
+mod first_window;
 mod git;
 mod git_account;
 mod packages;
@@ -85,7 +87,10 @@ fn main() {
             // Windows 11 rounds the corners of borderless windows; Still's window is square, like the
             // rest of its interface (the startup screen and windowed mode included).
             #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("main") { square_corners(&window); }
+            if let Some(window) = app.get_webview_window("main") {
+                square_corners(&window);
+                first_window::fit(&window);
+            }
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();

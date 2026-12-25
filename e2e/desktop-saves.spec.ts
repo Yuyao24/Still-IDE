@@ -42,6 +42,16 @@ test('format on save still formats the file it saves', async ({ page }) => {
   await expectText(page, 'alpha = 1\nmine = 1')
 })
 
+test('a formatter that returns nothing never empties the file', async ({ page }) => {
+  await start(page, { formatOnSave: true })
+  await page.evaluate(() => { window.replies.format_code = () => ({ text: '', tool: 'prettier', hint: null }) })
+  await typeAtEnd(page, 'mine   = 1')
+  await page.keyboard.press('Control+s')
+  await expect.poll(async () => (await disk(page))['a.py']).toBe('alpha = 1\nmine   = 1')
+  await expectText(page, 'alpha = 1\nmine   = 1')
+  await expect(page.locator('.toast')).toContainText('prettier returned nothing for a.py')
+})
+
 test('an edit by the assistant while a file is being formatted is kept', async ({ page }) => {
   await start(page, { formatOnSave: true })
   await typeAtEnd(page, 'mine   = 1')

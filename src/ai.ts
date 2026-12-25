@@ -19,10 +19,13 @@ export const compatible: Record<CompatibleProvider, { label: string; base: strin
   github: { label: 'GitHub Models', base: 'https://models.github.ai/inference', keyName: 'GitHub token', placeholder: 'github_pat_…', where: 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.', models: ['openai/gpt-4.1', 'openai/gpt-4.1-mini'], fast: 'openai/gpt-4.1-mini', noTools: /deepseek|llama|codestral|phi-|mistral-small/i },
   openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'], fast: 'gpt-4.1-mini' },
   gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'], fast: 'gemini-2.5-flash-lite' },
-  deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-chat', 'deepseek-reasoner'], fast: 'deepseek-chat', noTools: /reasoner/i },
+  deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-flash', 'deepseek-v4-pro'], fast: 'deepseek-flash' },
   kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.moonshot.ai → API keys.', models: ['kimi-k2-turbo-preview', 'kimi-k2-0905-preview', 'moonshot-v1-32k'], fast: 'kimi-k2-turbo-preview' },
 }
 export const isCompatible = (provider: Provider): provider is CompatibleProvider => provider in compatible
+/** The saved model, unless its provider has retired the name: DeepSeek ended these two in July 2026. */
+export const currentModel = (provider: Provider, saved: string | undefined) =>
+  provider === 'deepseek' && (saved === 'deepseek-chat' || saved === 'deepseek-reasoner') ? 'deepseek-flash' : saved ?? ''
 export type Mode = 'ask' | 'agent'
 export const claudeModels = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
@@ -962,7 +965,7 @@ async function compatError(provider: CompatibleProvider, response: Response) {
   return answered(name, response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
-export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
+export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; reasoning_content?: string; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
 
 async function githubError(response: Response) {
   if (response.status === 401) {
@@ -995,7 +998,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
     }).catch(error => { throw unreachable(label, error) })
     if (!response.ok || !response.body) throw await compatError(provider, response)
     redactor.markDelivered(outgoing.carried)
-    let content = '', finished = false, tooLong = false
+    let content = '', reasoning = '', finished = false, tooLong = false
     const calls: { id: string; name: string; arguments: string }[] = []
     for await (const line of streamedLines(response.body, options.signal)) {
       if (!line.startsWith('data:')) continue
@@ -1008,7 +1011,7 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
       if (choice?.finish_reason) { finished = true; tooLong = choice.finish_reason === 'length' }
       const delta = choice?.delta
       if (!delta) continue
-      if (delta.reasoning_content) events.thinking(delta.reasoning_content)
+      if (delta.reasoning_content) { events.thinking(delta.reasoning_content); reasoning += delta.reasoning_content }
       if (delta.content) { events.text((!content && round > 0 ? '\n\n' : '') + delta.content); content += delta.content }
       for (const call of delta.tool_calls ?? []) {
         const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
@@ -1017,14 +1020,16 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
         if (call.function?.arguments) slot.arguments += call.function.arguments
       }
     }
+    // DeepSeek refuses the next request when a reply comes back without the thinking that went with it.
+    const thought = provider === 'deepseek' ? { reasoning_content: reasoning } : {}
     if (!finished) {
       // Whatever it was about to do is not done.
       events.note(cutOffNote(label))
-      messages.push({ role: 'assistant', content: content || NOTHING_SAID })
+      messages.push({ role: 'assistant', content: content || NOTHING_SAID, ...thought })
       return redactCompat(redactor, messages, 'store').messages
     }
     const made = calls.filter(Boolean)
-    messages.push({ role: 'assistant', content: content || null, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
+    messages.push({ role: 'assistant', content: content || null, ...thought, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
     if (!made.length) {
       if (tooLong) events.note(LENGTH_NOTE)
       return redactCompat(redactor, messages, 'store').messages
@@ -1089,7 +1094,7 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   if (settings.provider === 'deepseek') {
     const response = await providerFetch('deepseek')('https://api.deepseek.com/beta/completions', {
       method: 'POST', headers: compatHeaders('deepseek'), signal: options.signal,
-      body: JSON.stringify({ model: settings.model || 'deepseek-chat', prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
+      body: JSON.stringify({ model: currentModel('deepseek', settings.model) || compatible.deepseek.fast, prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
     })
     if (!response.ok) throw await compatError('deepseek', response)
     const body = await response.json() as { choices?: { text?: string }[] }
