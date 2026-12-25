@@ -42,12 +42,17 @@ check('store refuses a tab with versions waiting', /throw new ConflictError/.tes
 check('store marks saved by compare-and-set', /markSavedIf\(item, base,/.test(store))
 check('storeAll is gone (Save all, auto save and stop-on-failure are separate)', where(/\bstoreAll\b/).length === 0, where(/\bstoreAll\b/).join(' | '))
 const closeCalls = lines.flatMap((line, index) => /(?<![.\w])closeTabs\(/.test(line) && !/function closeTabs\(/.test(line) ? [index + 1] : [])
-const allowed = ['closeTabsSafely', 'deleteEntry', 'discard'].map(name => {
+// Besides those: a tab with nothing unsaved whose file Still's own Git action removed (lookAt), text just
+// saved under another name (saveAs), and comparisons, which hold no text of their own (followFiles).
+const allowed = ['closeTabsSafely', 'deleteEntry', 'discard', 'lookAt', 'saveAs', 'followFiles'].map(name => {
   const from = lines.findIndex(line => new RegExp('function ' + name + '\\(').test(line))
   const indent = lines[from].match(/^\s*/)[0]
   return [from + 1, lines.findIndex((line, index) => index > from && line === indent + '}') + 1]
 })
 check('tabs close only through closeTabsSafely (or after a delete that asked first)', closeCalls.every(line => allowed.some(([from, to]) => line > from && line < to)), closeCalls.join(', '))
+check('lookAt closes only a tab with nothing unsaved', /if \(now && !dirty\(now\)\) \{ closeTabs\(\[now\]\)/.test(body('lookAt')))
+check('saveAs closes only a deleted file’s tab, and never one with versions waiting', /if \(now\?\.gone\) \{ if \(!holdsVersions\(now\)\) closeTabs\(\[now\]\) \}/.test(body('saveAs')))
+check('followFiles closes only comparisons', /tabs\.filter\(item => item\.compare\)/.test(body('followFiles')))
 for (const name of ['closePane', 'setDocView', 'finishMove', 'deleteEntry', 'unsavedWarning', 'takeExternal']) {
   check(name + ' collects pending pane text first', /flushPendingFor\(/.test(body(name)))
 }

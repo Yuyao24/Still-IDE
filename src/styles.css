@@ -843,6 +843,18 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .doc-split.preview-only { grid-template-columns: minmax(0, 1fr); }
 .doc-pane { position: relative; min-width: 0; min-height: 0; }
 .doc-pane + .doc-pane { border-left: 1px solid var(--line); }
+/* A file changed or deleted outside Still: the bar above its editor. */
+.outside-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 48px; padding: 8px 18px; border-bottom: 1px solid var(--line); background: var(--accent-fill); font-size: 12px; color: var(--secondary); }
+.outside-bar::before { content: ''; flex: none; width: 6px; height: 6px; background: var(--amber); }
+.outside-bar p { flex: 1 1 200px; min-width: 0; margin: 0; padding-left: 4px; line-height: 1.45; overflow-wrap: anywhere; }
+.outside-bar b { font-weight: 500; color: var(--ink); }
+.outside-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.outside-columns { flex: none; display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink); }
+.outside-columns span { min-width: 0; padding: 9px 18px; font-weight: 500; }
+.outside-columns span + span { border-left: 1px solid var(--line); }
+.outside-columns em { font-style: normal; font-weight: 400; color: var(--muted); }
+.outside-actions { flex-wrap: wrap; margin-top: 14px; }
+.tab.is-gone .tab-select > span { text-decoration: line-through; text-decoration-thickness: 1px; }
 .conflict-raw { position: absolute; inset: 0; display: flex; flex-direction: column; }
 .conflict-raw-bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; font-size: 12px; color: var(--secondary); border-bottom: 1px solid var(--line); background: var(--accent-fill); }
 .conflict-raw-bar::before { content: ''; width: 6px; height: 6px; background: var(--amber); flex-shrink: 0; }
