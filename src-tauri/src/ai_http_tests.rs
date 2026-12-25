@@ -268,10 +268,10 @@ fn post(url: String, body: &str) -> Outgoing {
 // ---- The policy file and the production rules -------------------------------------------------
 
 #[test]
-fn the_policy_lists_exactly_the_seven_providers_and_no_credential_headers() {
+fn the_policy_lists_exactly_the_six_providers_and_no_credential_headers() {
     let mut names: Vec<&String> = specs().keys().collect();
     names.sort();
-    assert_eq!(names, ["anthropic", "deepseek", "gemini", "github-api", "github-models", "kimi", "openai"]);
+    assert_eq!(names, ["anthropic", "deepseek", "gemini", "github-api", "kimi", "openai"]);
     for (name, spec) in specs() {
         for header in &spec.headers {
             assert!(!matches!(header.as_str(), "authorization" | "x-api-key" | "cookie" | "proxy-authorization" | "host"), "{name} must not let the page set {header}");
@@ -281,7 +281,7 @@ fn the_policy_lists_exactly_the_seven_providers_and_no_credential_headers() {
     }
     assert!(Policy::for_provider("ollama").is_err(), "Ollama never goes through here");
     assert!(Policy::for_provider("evil").is_err());
-    assert_eq!(Policy::for_provider("github-models").unwrap().key_source(), KeySource::Keychain("github".into()), "GitHub Models uses the Settings → AI token");
+    assert!(Policy::for_provider("github-models").is_err(), "GitHub Models has closed");
     assert_eq!(Policy::for_provider("github-api").unwrap().key_source(), KeySource::GitAccount, "pull requests use only the signed-in account");
     for name in ["anthropic", "openai", "gemini", "deepseek", "kimi"] {
         assert_eq!(Policy::for_provider(name).unwrap().key_source(), KeySource::Keychain(name.into()));
@@ -345,10 +345,9 @@ fn github_api_is_limited_to_the_operations_still_uses() {
     ] {
         assert!(!check(method.clone(), url), "{method} {url} must be refused");
     }
-    // The Models host takes no GitHub API calls either: the two ids never mix.
-    let models = Policy::for_provider("github-models").unwrap();
-    assert!(models.check_url(&Method::GET, &Url::parse("https://models.github.ai/catalog/models").unwrap()).is_ok());
-    assert!(models.check_url(&Method::GET, &Url::parse("https://api.github.com/repos/o/r/pulls").unwrap()).is_err());
+    // An AI provider takes no GitHub API calls either: the ids never mix.
+    let openai = Policy::for_provider("openai").unwrap();
+    assert!(openai.check_url(&Method::GET, &Url::parse("https://api.github.com/repos/o/r/pulls").unwrap()).is_err());
 }
 
 #[test]
@@ -377,7 +376,6 @@ fn only_listed_headers_pass_and_credentials_never_do() {
     };
     assert_eq!(names("anthropic"), ["accept", "anthropic-beta", "anthropic-version", "content-type"]);
     assert_eq!(names("openai"), ["accept", "content-type"]);
-    assert_eq!(names("github-models"), ["accept", "content-type", "x-github-api-version"]);
     assert_eq!(names("github-api"), ["accept", "content-type", "x-github-api-version"]);
     let bad = vec![("content-type".to_string(), "application/json\r\nx-injected: 1".to_string())];
     assert!(Policy::for_provider("openai").unwrap().filter_headers(&bad).is_err(), "a value with a line break is refused");
@@ -853,65 +851,65 @@ fn run_to_end(rt: &tokio::runtime::Runtime, requests: &Requests, id: &str, polic
 }
 
 #[test]
-fn each_github_provider_reads_only_its_own_credential() {
-    let models_token = marker("STILLTEST-MODELS");
+fn ai_providers_and_pull_requests_read_only_their_own_credential() {
+    let saved_key = marker("STILLTEST-SAVED");
     let account_token = marker("STILLTEST-ACCOUNT");
     let rt = runtime();
     let requests = Requests::default();
     let server = Server::start(|_| ok("{}"));
 
-    // GitHub Models: only the Settings → AI token, never the account.
-    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
-    let models = policy("github-models", &[&server]);
-    run_to_end(&rt, &requests, "m-1", &models, store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap();
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "GitHub Models asks for its own token only");
+    // An AI provider: only its Settings → AI key, never the account.
+    let store = fake_store(&[("openai", &saved_key), ("github-account", &account_token)]);
+    let openai = policy("openai", &[&server]);
+    run_to_end(&rt, &requests, "m-1", &openai, store.clone(), post(server.url("/v1/responses"), "{}")).unwrap();
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("openai".into())], "OpenAI asks for its own key only");
     let seen = server.requests().pop().unwrap();
-    assert_eq!(seen.header("authorization"), Some(format!("Bearer {models_token}")));
-    assert!(!seen.contains(&account_token), "the account token never goes to GitHub Models");
+    assert_eq!(seen.header("authorization"), Some(format!("Bearer {saved_key}")));
+    assert!(!seen.contains(&account_token), "the account token never goes to an AI provider");
 
-    // Pull requests: only the signed-in account, never the Models token.
-    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
+    // Pull requests: only the signed-in account, never the saved key.
+    let store = fake_store(&[("openai", &saved_key), ("github-account", &account_token)]);
     let api = policy("github-api", &[&server]);
     run_to_end(&rt, &requests, "p-1", &api, store.clone(), get(server.url("/repos/my-org/my_repo.js/pulls?state=open&per_page=50"))).unwrap();
     assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "pull requests ask for the account only");
     let seen = server.requests().pop().unwrap();
     assert_eq!(seen.header("authorization"), Some(format!("Bearer {account_token}")));
-    assert!(!seen.contains(&models_token), "the Models token never goes to the pull-request API");
+    assert!(!seen.contains(&saved_key), "the saved key never goes to the pull-request API");
 }
 
 #[test]
 fn a_missing_credential_never_falls_back_to_the_other_one() {
-    let models_token = marker("STILLTEST-MODELS");
+    let saved_key = marker("STILLTEST-SAVED");
     let account_token = marker("STILLTEST-ACCOUNT");
     let rt = runtime();
     let requests = Requests::default();
     let server = Server::start(|_| ok("[]"));
 
-    // No Models token, though an account is signed in: nothing is sent at all.
+    // No saved key, though an account is signed in: nothing is sent at all.
     let store = fake_store(&[("github-account", &account_token)]);
-    let failure = run_to_end(&rt, &requests, "m-2", &policy("github-models", &[&server]), store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap_err();
+    let failure = run_to_end(&rt, &requests, "m-2", &policy("openai", &[&server]), store.clone(), post(server.url("/v1/responses"), "{}")).unwrap_err();
     assert_eq!(failure, Failure::NoKey);
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "the account was never asked for");
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("openai".into())], "the account was never asked for");
     assert_eq!(server.connections(), 0);
 
-    // Not signed in, though a Models token is saved: the request goes without any credential
-    // (public repositories still work), and the Models token is never read.
-    let store = fake_store(&[("github", &models_token)]);
+    // Not signed in, though a key is saved: the request goes without any credential
+    // (public repositories still work), and the saved key is never read.
+    let store = fake_store(&[("openai", &saved_key)]);
     let (status, _) = run_to_end(&rt, &requests, "p-2", &policy("github-api", &[&server]), store.clone(), get(server.url("/repos/octo/hello-world/pulls?state=open&per_page=50"))).unwrap();
     assert_eq!(status, 200);
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "the Models token was never asked for");
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "the saved key was never asked for");
     let seen = server.requests().pop().unwrap();
     assert_eq!(seen.header("authorization"), None, "no credential at all");
-    assert!(!seen.contains(&models_token));
+    assert!(!seen.contains(&saved_key));
 
     // If git can't be asked, the request fails; nothing else is tried and nothing is sent.
-    let failing = Arc::new(FakeCredentials { keys: vec![("github".into(), models_token.clone())], asked: Mutex::new(Vec::new()), fail: true });
+    let failing = Arc::new(FakeCredentials { keys: vec![("openai".into(), saved_key.clone())], asked: Mutex::new(Vec::new()), fail: true });
     let before = server.connections();
     let failure = run_to_end(&rt, &requests, "p-3", &policy("github-api", &[&server]), failing.clone(), get(server.url("/repos/octo/hello/pulls?state=open&per_page=50"))).unwrap_err();
     assert_eq!(failure, Failure::AccountUnreadable);
     assert_eq!(*failing.asked.lock().unwrap(), vec![KeySource::GitAccount]);
     assert_eq!(server.connections(), before);
-    assert!(!failure.message().contains(&models_token));
+    assert!(!failure.message().contains(&saved_key));
     assert_eq!(requests.live_count(), 0);
 }
 
@@ -1139,7 +1137,7 @@ fn sensitive_commands_are_limited_to_the_main_window() {
 fn unknown_policy_fields_are_rejected_at_every_level() {
     // The real file parses, with every provider and the GitHub operation limit intact.
     let parsed = parse_policy(POLICY_JSON).expect("the built-in policy is valid");
-    assert_eq!(parsed.len(), 7);
+    assert_eq!(parsed.len(), 6);
     assert!(parsed["github-api"].operations.as_ref().is_some_and(|operations| operations.len() == 8));
     let base: serde_json::Value = serde_json::from_str(POLICY_JSON).unwrap();
     let with = |change: &dyn Fn(&mut serde_json::Value)| {

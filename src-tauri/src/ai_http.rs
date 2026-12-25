@@ -105,7 +105,7 @@ pub(crate) struct Policy {
 }
 
 /// Where a provider's credential comes from (Step 9). Each provider has exactly one source and
-/// never falls back to another: GitHub Models uses the "github" key saved in Settings → AI; the
+/// never falls back to another: the AI providers use the keys saved in Settings → AI; the
 /// pull-request API uses only the GitHub account git is signed in to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeySource {

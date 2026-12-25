@@ -1,7 +1,7 @@
-// The assistant behind the Chat island. Three providers share one set of tools:
-// Claude through the official Anthropic SDK (tool runner, streamed), GitHub Models
-// (OpenAI, Llama, Mistral, DeepSeek… with a GitHub token) and a local model through
-// Ollama. Tools that change anything wait for the person's approval. The same providers
+// The assistant behind the Chat island. Every provider shares one set of tools:
+// Claude through the official Anthropic SDK (tool runner, streamed), OpenAI, Gemini,
+// DeepSeek and Kimi through their own APIs, and a local model through Ollama.
+// Tools that change anything wait for the person's approval. The same providers
 // also power inline code suggestions (ghost text, like Copilot).
 
 import type Anthropic from '@anthropic-ai/sdk'
@@ -10,13 +10,12 @@ import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { desktop } from './bridge'
 import { sensitiveHint } from './sensitive'
 
-export type Provider = 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+export type Provider = 'anthropic' | 'ollama' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
 /** Providers that need a saved key or token. */
 export type KeyedProvider = Exclude<Provider, 'ollama'>
 /** Providers that speak the OpenAI chat-completions API (with tools). */
-export type CompatibleProvider = 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
-export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string; noTools?: RegExp }> = {
-  github: { label: 'GitHub Models', base: 'https://models.github.ai/inference', keyName: 'GitHub token', placeholder: 'github_pat_…', where: 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.', models: ['openai/gpt-4.1', 'openai/gpt-4.1-mini'], fast: 'openai/gpt-4.1-mini', noTools: /deepseek|llama|codestral|phi-|mistral-small/i },
+export type CompatibleProvider = 'openai' | 'gemini' | 'deepseek' | 'kimi'
+export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string }> = {
   openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.3-astra'], fast: 'gpt-6-luna' },
   gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'], fast: 'gemini-3.5-flash-lite' },
   deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-flash', 'deepseek-v4-pro'], fast: 'deepseek-flash' },
@@ -39,7 +38,7 @@ export const claudeModels = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
 ]
 
-export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; githubModel: string; autoApproveEdits: boolean
+export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; autoApproveEdits: boolean
   /** The chosen model for OpenAI, Gemini, DeepSeek and Kimi. */
   compatModels?: Partial<Record<CompatibleProvider, string>> }
 
@@ -165,12 +164,10 @@ export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : f
 // `Response`, so the SDK, the stream parsers and every error message work as before.
 
 /** Where a request goes. Rust has a fixed list of hosts (and, for github-api, operations) for each. */
-export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-models' | 'github-api'
+export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-api'
 /** The saved key each remote uses in the browser preview. Pull requests ('github-api') use only the
- *  GitHub account git is signed in to (desktop, read by Rust), never the GitHub Models token. */
-const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': null }
-/** The remote a chat provider talks to (GitHub Models for the "github" provider). */
-export const remoteFor = (provider: KeyedProvider): RemoteId => provider === 'github' ? 'github-models' : provider
+ *  GitHub account git is signed in to (desktop, read by Rust). */
+const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-api': null }
 /** What the Anthropic SDK is given instead of a key: Rust replaces whatever the page sends. */
 const KEY_ADDED_BY_STILL = 'key-added-by-still'
 /** Rust's answer for a cancelled request; it becomes an AbortError, as fetch does. */
@@ -863,23 +860,7 @@ async function ollamaError(model: string, response: Response) {
   return answered('Ollama', response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
-// ---- GitHub Models -------------------------------------------------------------------
-// GitHub's model catalog (the models GitHub Copilot users reach) through its OpenAI-style
-// inference API. A GitHub token with the "Models: read" permission is all it needs.
-
-const githubApi = 'https://models.github.ai'
-const githubHeaders = () => ({ accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
-
-export interface GithubModel { id: string; name: string; publisher: string; tools: boolean }
-export const githubFallbackModels: GithubModel[] = [
-  { id: 'openai/gpt-4.1', name: 'GPT-4.1', publisher: 'OpenAI', tools: true },
-  { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 mini', publisher: 'OpenAI', tools: true },
-  { id: 'openai/gpt-4o', name: 'GPT-4o', publisher: 'OpenAI', tools: true },
-  { id: 'openai/o4-mini', name: 'o4-mini', publisher: 'OpenAI', tools: true },
-  { id: 'deepseek/DeepSeek-V3-0324', name: 'DeepSeek V3', publisher: 'DeepSeek', tools: false },
-  { id: 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8', name: 'Llama 4 Maverick', publisher: 'Meta', tools: false },
-  { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
-]
+// ---- OpenAI, Gemini, DeepSeek and Kimi -------------------------------------------------
 
 /** What reading an error response's body gave: its text, or that it was too large or couldn't be read. */
 export type ErrorBody = { text: string } | { tooLarge: true } | { failed: true }
@@ -935,20 +916,9 @@ export async function discard(response: Response) {
   await response.body?.cancel().catch(() => {})
 }
 
-export async function githubModels(): Promise<GithubModel[]> {
-  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() }).catch(error => { throw unreachable('GitHub', error) })
-  if (!response.ok) await discard(response)
-  if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
-  if (!response.ok) throw answered('GitHub', response.status)
-  const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
-  return body.filter(model => !model.supported_output_modalities || model.supported_output_modalities.includes('text'))
-    .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
-}
-
 /** The models an OpenAI-compatible provider offers the saved key (GET /models). */
 export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
-  if (provider === 'github') return (await githubModels()).map(model => model.id)
-  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) }).catch(error => { throw unreachable(compatible[provider].label, error) })
+  const response = await providerFetch(provider)(compatible[provider].base + '/models', { headers: compatHeaders }).catch(error => { throw unreachable(compatible[provider].label, error) })
   if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
   if (!response.ok) throw answered(compatible[provider].label, response.status)
@@ -956,9 +926,8 @@ export async function compatModels(provider: CompatibleProvider): Promise<string
   return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
 }
 /** No key here: Rust adds it. */
-const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? githubHeaders() : { 'content-type': 'application/json' }
+const compatHeaders = { 'content-type': 'application/json' }
 async function compatError(provider: CompatibleProvider, response: Response) {
-  if (provider === 'github') return githubError(response)
   const name = compatible[provider].label
   // A rejected key: only our own words (providers' texts for this often quote part of the key), and
   // the body isn't read at all.
@@ -1008,20 +977,7 @@ interface ResponsesEvent {
   response?: { error?: { message?: string } | null; incomplete_details?: { reason?: string } | null }
 }
 
-async function githubError(response: Response) {
-  if (response.status === 401) {
-    await discard(response)
-    return new Error('GitHub rejected the token. Check it in Settings → AI.')
-  }
-  const body = await readErrorBody(response)
-  const detail = errorDetail(body)
-  const inBrackets = (text: string) => ' (' + text + ')'
-  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + errorSuffix(body, detail, inBrackets))
-  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + errorSuffix(body, detail, inBrackets))
-  return answered('GitHub Models', response.status, errorSuffix(body, detail, text => ': ' + text))
-}
-
-/** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
+/** One reply from an OpenAI-compatible model (OpenAI, Gemini, DeepSeek, Kimi), with tools
  *  when the model supports them. Returns the updated conversation. */
 export async function askCompatible(options: { provider: CompatibleProvider; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }): Promise<ChatMessage[]> {
   const { host, events, provider, model, redactor } = options
@@ -1034,8 +990,8 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
   const openai = provider === 'openai'
   for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactCompat(redactor, messages, 'request')
-    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + (openai ? '/responses' : '/chat/completions'), {
-      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
+    const response = await providerFetch(provider)(compatible[provider].base + (openai ? '/responses' : '/chat/completions'), {
+      method: 'POST', headers: compatHeaders, signal: options.signal,
       body: JSON.stringify(openai ? responsesRequest(model, outgoing.messages, specs) : { model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
     }).catch(error => { throw unreachable(label, error) })
     if (!response.ok || !response.body) throw await compatError(provider, response)
@@ -1110,13 +1066,9 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
   return redactCompat(redactor, messages, 'store').messages
 }
 
-/** GitHub Models (kept for callers that still use the older name). */
-export const askGithub = (options: { settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }) =>
-  askCompatible({ ...options, provider: 'github', model: options.settings.githubModel })
-
 // ---- Inline suggestions (ghost text) -----------------------------------------------------
 
-export interface CompleteSettings { provider: Provider; model: string; ollamaUrl: string; githubModel: string }
+export interface CompleteSettings { provider: Provider; model: string; ollamaUrl: string }
 
 const completeSystem = 'You are the code completion engine inside a code editor. You are given a file with a <CURSOR> marker. Reply with ONLY the exact text to insert at the cursor: no explanation, no Markdown fences, and never repeat code that is already before or after the cursor. Continue naturally from where the person is typing; when they have just written a function or class signature, write the complete body. Match the file\'s indentation and style. If nothing useful fits, reply with an empty message.'
 
@@ -1162,7 +1114,7 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   // DeepSeek can fill in the middle: the code after the caret goes along as `suffix`.
   if (settings.provider === 'deepseek') {
     const response = await providerFetch('deepseek')('https://api.deepseek.com/beta/completions', {
-      method: 'POST', headers: compatHeaders('deepseek'), signal: options.signal,
+      method: 'POST', headers: compatHeaders, signal: options.signal,
       body: JSON.stringify({ model: currentModel('deepseek', settings.model) || compatible.deepseek.fast, prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
     })
     if (!response.ok) throw await compatError('deepseek', response)
@@ -1171,9 +1123,9 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
-    const model = (provider === 'github' ? settings.githubModel : '') || currentModel(provider, settings.model) || compatible[provider].fast
-    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
+    const model = currentModel(provider, settings.model) || compatible[provider].fast
+    const response = await providerFetch(provider)(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders, signal: options.signal,
       body: JSON.stringify({ model, ...suggestionLimits(provider, model), messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
     if (!response.ok) throw await compatError(provider, response)

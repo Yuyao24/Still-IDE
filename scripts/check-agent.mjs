@@ -171,7 +171,7 @@ function recorder() {
   return { shown, events: { text: delta => { shown.text += delta }, thinking: delta => { shown.thinking += delta }, tool: call => { shown.tools.push(call) }, note: text => { shown.notes.push(text) } } }
 }
 
-const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'mock-model', githubModel: 'openai/gpt-4.1', autoApproveEdits: true }
+const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'mock-model', autoApproveEdits: true }
 
 /** Runs one reply with the given provider; returns the new history. */
 async function ask(provider, { host, history = [], prompt = 'Help me', redactor, signal = new AbortController().signal, events = recorder().events }) {

@@ -28,7 +28,7 @@ fn entry(provider: &str) -> Result<keyring::Entry> {
 /// A provider's key entry under `service`. The app always uses `SERVICE`; tests use their own
 /// service, so they never touch real keys.
 fn entry_in(service: &str, provider: &str) -> Result<keyring::Entry> {
-    if !matches!(provider, "anthropic" | "github" | "openai" | "gemini" | "deepseek" | "kimi") {
+    if !matches!(provider, "anthropic" | "openai" | "gemini" | "deepseek" | "kimi") {
         return Err("Unknown AI provider.".into());
     }
     keyring::Entry::new(service, &format!("{provider}-api-key")).map_err(err)

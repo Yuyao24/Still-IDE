@@ -35,17 +35,16 @@ export interface Settings {
   journal: boolean
   autocomplete: boolean
   autoUpdate: boolean
-  aiProvider: 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+  aiProvider: 'anthropic' | 'ollama' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
   /** The chosen chat model for OpenAI, Gemini, DeepSeek and Kimi. */
-  compatModels: Partial<Record<'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github', string>>
+  compatModels: Partial<Record<'openai' | 'gemini' | 'deepseek' | 'kimi', string>>
   aiModel: string
   aiEffort: 'low' | 'medium' | 'high'
   ollamaUrl: string
   ollamaModel: string
   aiAutoApprove: boolean
-  githubModel: string
   aiComplete: boolean
-  aiCompleteProvider: 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+  aiCompleteProvider: 'anthropic' | 'ollama' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
   aiCompleteModel: string
   /** Legacy: one syntax palette for both kinds. */
   syntaxTheme: string
@@ -175,7 +174,6 @@ export const defaults: Settings = {
   ollamaUrl: 'http://localhost:11434',
   ollamaModel: '',
   aiAutoApprove: false,
-  githubModel: 'openai/gpt-4.1',
   aiComplete: false,
   aiCompleteProvider: 'anthropic',
   aiCompleteModel: 'claude-opus-5-5',
