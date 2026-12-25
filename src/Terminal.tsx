@@ -37,6 +37,9 @@ interface Props {
 }
 
 const mac = navigator.platform.startsWith('Mac')
+/** Alt+F4 and Alt+Space belong to the window (close it, open its menu). xterm would send them to the shell and
+ *  keep them from the system. */
+const windowKey = (event: KeyboardEvent) => !mac && event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && (event.key === 'F4' || event.code === 'Space')
 /** Pasted text goes through xterm, so programs can tell it from typing (bracketed paste). */
 export const pasteInto = async (terminal: Xterm) => { const text = await clipboard.read(); if (text) terminal.paste(text); terminal.focus() }
 
@@ -71,6 +74,7 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     terminal.onSelectionChange(() => { if (copying.current && terminal.hasSelection()) void clipboard.write(terminal.getSelection()).catch(() => {}) })
     // Ctrl+Shift+C and Ctrl+Shift+V, as in other terminals. (On a Mac, Cmd+C and Cmd+V already work.)
     terminal.attachCustomKeyEventHandler(event => {
+      if (windowKey(event)) return false
       if (mac || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ) return true
       // By the letter on the key; where the layout has no Latin letters, by the key's place.
       const letter = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code.replace('Key', '').toLowerCase()
