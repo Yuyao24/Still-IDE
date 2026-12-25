@@ -989,6 +989,23 @@ fn copying_never_overwrites_and_stays_inside_the_project() {
 // ---- Search and listing ------------------------------------------------------------------------
 
 #[test]
+fn files_are_listed_a_part_at_a_time() {
+    for v in variants() {
+        let c = Case::new("find-parts", &v);
+        let deep = "1/2/3/4/5/6/7/8/9/deep.py";
+        for path in ["a.py", "b.py", "src/c.py", deep, ".git/config", "node_modules/x.js"] { c.file(path, ""); }
+        let (first, more) = crate::ssh::find_remote(&c.runner(), &c.root(), 0, 3).unwrap();
+        assert!(first.len() == 3 && more, "{}: {first:?}", v.name);
+        let (second, more) = crate::ssh::find_remote(&c.runner(), &c.root(), 3, 3).unwrap();
+        assert!(second.len() == 1 && !more, "{}: {second:?}", v.name);
+        let mut all = [first, second].concat();
+        all.sort();
+        assert_eq!(all, [deep, "a.py", "b.py", "src/c.py"], "{}", v.name);
+        assert!(!crate::ssh::find_remote(&c.runner(), &c.root(), 0, 4).unwrap().1, "{}", v.name);
+    }
+}
+
+#[test]
 fn grep_can_stay_in_one_folder() {
     for v in variants() {
         let c = Case::new("grep-folder", &v);

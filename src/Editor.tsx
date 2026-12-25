@@ -56,11 +56,11 @@ const look = EditorView.theme({
   '.cm-content': { padding: '20px 0 32px', caretColor: 'var(--ink)' },
   '.cm-line': { padding: '0 28px 0 14px' },
   '.cm-gutters': { backgroundColor: 'var(--editor)', color: 'var(--muted)', borderRight: '0', fontSize: 'calc(var(--editor-font-size) - 2px)' },
-  '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 22px', minWidth: '46px', opacity: '.75' },
+  '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 22px', minWidth: '46px', color: 'var(--line-number)' },
   '.cm-foldGutter .cm-gutterElement': { padding: '0 3px', color: 'var(--muted)', cursor: 'pointer' },
   // See-through so a selection on the current line still shows underneath.
   '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--ink) 3.5%, transparent)' },
-  '.cm-activeLineGutter': { backgroundColor: 'var(--current-line)', color: 'var(--ink)' },
+  '.cm-gutterElement.cm-activeLineGutter': { backgroundColor: 'var(--current-line)', color: 'var(--ink)' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--caret, var(--ink))', borderLeftWidth: '2px' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { background: 'var(--text-selection) !important' },
   '.cm-selectionLayer .cm-selectionBackground': { opacity: '.75' },

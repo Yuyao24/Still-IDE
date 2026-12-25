@@ -10,11 +10,12 @@ import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
 import IntroMark from './IntroMark'
+import type { Notify } from './notices'
 
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
-export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
+export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: Notify }) {
   const { settings, update } = useSettings()
   const [welcome, setWelcome] = useState(true)
   const page = useRef<HTMLDivElement>(null)
@@ -93,7 +94,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <p>Bring your settings, themes, snippets and shortcuts from another computer. Export them there from Settings → Projects → Settings file.</p>
           <div className="intro-options">
             <button className="intro-option" disabled={!desktop} onClick={() => {
-              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify)
+              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify.fail)
             }}>
               <span><b>Import a Still settings file…</b><small>{desktop ? 'still-settings.json' : 'Available in the Still desktop app'}</small></span>
             </button>
