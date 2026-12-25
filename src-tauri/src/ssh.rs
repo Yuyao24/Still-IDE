@@ -1017,6 +1017,100 @@ fn ssh_g(args: &[String]) -> Option<Resolved> {
     Some(Resolved { destination: crate::run_env::dest::parse_ssh_g(&text), unchecked })
 }
 
+/// The relay's own Python, run here as the server would run it.
+#[cfg(all(test, unix))]
+mod relay_stop_tests {
+    use super::*;
+    use base64::Engine;
+    use std::io::{BufRead, BufReader};
+
+    struct Relayed {
+        child: std::process::Child,
+        stdin: Option<std::process::ChildStdin>,
+        lines: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl Relayed {
+        /// None if this computer has no python3.
+        fn start() -> Option<Relayed> {
+            let mut child = Command::new("python3").args(["-u", "-c", RELAY_PY]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+            let stdout = child.stdout.take().unwrap();
+            let (sender, lines) = std::sync::mpsc::channel();
+            thread::spawn(move || for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) { let _ = sender.send(line); });
+            let relay = Relayed { stdin: child.stdin.take(), child, lines };
+            assert_eq!(relay.line(), "STILL READY relay");
+            Some(relay)
+        }
+        fn line(&self) -> String {
+            self.lines.recv_timeout(Duration::from_secs(10)).expect("no answer")
+        }
+        fn send(&mut self, text: &str) {
+            self.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        fn ask(&mut self, id: u32, script: &str) {
+            self.send(&format!("{id}\n{}\n\n", base64::engine::general_purpose::STANDARD.encode(script)));
+        }
+    }
+
+    impl Drop for Relayed {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A script that starts another program and writes that program's id to a file, and that id.
+    fn started(relay: &mut Relayed, name: &str) -> String {
+        let file = std::env::temp_dir().join(format!("still-relay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        relay.ask(1, &format!("#still-stop {name}\nsleep 25 & echo $! > '{}'; wait", file.display()));
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pid = std::fs::read_to_string(&file).unwrap_or_default();
+            if pid.ends_with('\n') {
+                let _ = std::fs::remove_file(&file);
+                return pid.trim().to_owned();
+            }
+            assert!(Instant::now() < end, "the command didn't start");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_gone(pid: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap().stdout;
+            let state = String::from_utf8_lossy(&state).trim().to_owned();
+            if state.is_empty() || state.starts_with('Z') { return }
+            assert!(Instant::now() < end, "process {pid} is still running ({state})");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_named_command_and_the_connection_goes_on() {
+        let Some(mut relay) = Relayed::start() else { eprintln!("SKIPPED: no python3"); return };
+        let child = started(&mut relay, "one");
+        relay.send("T stop other\nT stop one\n");
+        assert!(relay.line().starts_with("STILL 1 -9 "));
+        assert_gone(&child);
+        relay.ask(2, "echo hi; exit 3");
+        assert!(relay.line().starts_with("STILL 2 3 aGkK"));
+        // Stopped before it began: it never runs.
+        relay.send("T stop two\n");
+        relay.ask(3, "#still-stop two\necho hi");
+        assert!(relay.line().starts_with("STILL 3 127 "));
+    }
+
+    #[test]
+    fn a_command_ends_with_the_connection() {
+        let Some(mut relay) = Relayed::start() else { eprintln!("SKIPPED: no python3"); return };
+        let child = started(&mut relay, "closing");
+        relay.stdin.take();
+        assert_gone(&child);
+    }
+}
+
 #[cfg(test)]
 mod destination_tests {
     /// The prefix is built in one zeroed buffer without reallocating (a debug assertion checks the
@@ -1211,17 +1305,33 @@ def send(line):
         sys.stdout.buffer.write((line + '\n').encode()); sys.stdout.buffer.flush()
 b64 = lambda data: base64.b64encode(data).decode()
 work = tempfile.mkdtemp(prefix='still.')
+runs, stopped, runs_lock = {}, set(), threading.Lock()
 def run(rid, body, data):
     path = os.path.join(work, 's' + rid)
     with open(path, 'wb') as handle: handle.write(body)
+    # A script that starts with this mark can be stopped, with everything it started, by its name.
+    first = body.split(b'\n', 1)[0].decode('utf-8', 'replace')
+    name = first[len('#still-stop '):] if first.startswith('#still-stop ') else ''
     try:
-        done = subprocess.run(['sh', path], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        send('STILL %s %d %s %s' % (rid, done.returncode, b64(done.stdout), b64(done.stderr)))
+        with runs_lock:
+            if name and name in stopped: raise RuntimeError('The command was stopped.')
+            proc = subprocess.Popen(['sh', path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=bool(name))
+            if name: runs[name] = proc
+        out, errs = proc.communicate(data)
+        send('STILL %s %d %s %s' % (rid, proc.returncode, b64(out), b64(errs)))
     except Exception as error:
         send('STILL %s 127 %s %s' % (rid, '', b64(str(error).encode())))
     finally:
+        with runs_lock: runs.pop(name, None)
         try: os.unlink(path)
         except OSError: pass
+def stop(name):
+    with runs_lock:
+        stopped.add(name)
+        proc = runs.get(name)
+        if proc and proc.returncode is None:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except OSError: pass
 terms = {}
 def size(fd, cols, rows):
     try: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
@@ -1259,6 +1369,7 @@ while True:
             chunk = os.read(0, 65536)
             if not chunk:
                 for sid in list(terms): os.kill(terms[sid][0], signal.SIGHUP)
+                for name in list(runs): stop(name)
                 sys.exit(0)
             buffer += chunk
             while b'\n' in buffer:
@@ -1274,6 +1385,7 @@ while True:
                 kind, sid = parts[1], parts[2] if len(parts) > 2 else ''
                 try:
                     if kind == 'open': opened(sid, int(parts[3]), int(parts[4]), base64.b64decode(parts[5]).decode() if len(parts) > 5 else '')
+                    elif kind == 'stop': stop(sid)
                     elif kind == 'in' and sid in terms: os.write(terms[sid][1], base64.b64decode(parts[3]))
                     elif kind == 'resize' and sid in terms: size(terms[sid][1], int(parts[3]), int(parts[4]))
                     elif kind == 'close' and sid in terms: os.kill(terms[sid][0], signal.SIGHUP)
@@ -2197,17 +2309,53 @@ pub fn ssh_run(
 
 /// Runs a shell command in the remote project folder (only after the person approved it in the chat).
 #[tauri::command]
-pub async fn ssh_command(app: AppHandle, store: State<'_, Store>, id: String, root: String, command_line: String) -> Result<String> {
+pub async fn ssh_command(app: AppHandle, store: State<'_, Store>, id: String, root: String, command_line: String, stop_id: Option<String>) -> Result<String> {
     let host = find_host(&store, &id)?;
     crate::trust::require_remote(&id, &root)?;
     blocking(move || {
-        let script = format!("cd -- {} && {{ {}\n}} 2>&1; echo \"[exit $?]\"", quote(&root), command_line);
-        let out = exec(&app, &host, &script, None, 300)?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        // The name goes into the script's first line, so it can only be a plain word.
+        let name = stop_id.filter(|name| is_plain(name));
+        let listed = COMMANDS.add(name.clone());
+        let mark = name.map(|name| format!("#still-stop {name}\n")).unwrap_or_default();
+        let script = format!("{mark}cd -- {} && {{ {}\n}} 2>&1; echo \"[exit $?]\"", quote(&root), command_line);
+        if listed.stopped() {
+            return Err("The command was stopped.".into());
+        }
+        let out = exec(&app, &host, &script, None, 300);
+        if listed.stopped() {
+            return Err("The command was stopped.".into());
+        }
+        Ok(String::from_utf8_lossy(&out?).into_owned())
     })
     .await
 }
 
+/// The assistant's commands running on servers.
+static COMMANDS: crate::ai::Running = crate::ai::Running::new();
+
+fn is_plain(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric() || char == '-')
+}
+
+/// Stops one of the assistant's commands on a server and everything it started (Stop in the chat). It
+/// goes over the connection the command runs on, which the command itself keeps busy for everything
+/// else. That needs python3 on the server; without it the command runs on until it ends.
+#[tauri::command]
+pub async fn ssh_stop_command(app: AppHandle, id: String, stop_id: String) -> Result<()> {
+    if !is_plain(&stop_id) {
+        return Err("That isn't a command of the assistant.".into());
+    }
+    blocking(move || {
+        COMMANDS.stop(&stop_id, || {
+            let relay = app.try_state::<Relays>().and_then(|relays| relays.0.lock().ok().and_then(|map| map.get(&id).cloned()));
+            if let Some(relay) = relay {
+                let _ = relay_send(&relay, &format!("T stop {stop_id}"));
+            }
+        });
+        Ok(())
+    })
+    .await
+}
 
 // ---- Terminals over the relay -------------------------------------------------------
 

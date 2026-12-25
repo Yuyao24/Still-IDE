@@ -65,8 +65,10 @@ const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.out
 
 const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'm', githubModel: 'openai/gpt-4.1', autoApproveEdits: false }
 const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => ({ files: [], more: false }), readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
-const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {} } }
+const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {}, note: text => { out.note = text } } }
 const redactor = () => new ai.Redactor()
+/** What follows the status when the provider itself failed. */
+const theirs = name => `. That is a problem at ${name}, not in Still. Try again in a moment.`
 
 // ---- Claude (the real SDK) ----------------------------------------------------------------------
 
@@ -111,7 +113,7 @@ for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
   check(provider + ': an inline suggestion comes back' + (provider === 'deepseek' ? ' (fill-in-the-middle)' : ''), suggestion === 'pass' && (provider !== 'deepseek' || log.toProvider.at(-1).url === 'https://api.deepseek.com/beta/completions'), suggestion)
 }
 
-// ---- Error messages are unchanged ---------------------------------------------------------------
+// ---- Error messages ---------------------------------------------------------------
 
 for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Settings → AI.'], [403, 'OpenAI rejected the key. Check it in Settings → AI.'], [429, 'OpenAI rate limit reached. Wait a moment and try again.'], [500, 'OpenAI answered 500'], [404, 'OpenAI answered 404']]) {
   script = () => json({ error: { message: '' } }, status)
@@ -121,7 +123,7 @@ for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Se
 script = () => new Response('<html>not json</html>', { status: 502, headers: { 'content-type': 'text/html' } })
 {
   const error = await ai.askCompatible({ provider: 'kimi', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
-  check('errors: a malformed body still gives a plain message', error && error.message === 'Kimi answered 502', error && error.message)
+  check('errors: a malformed body still gives a plain message', error && error.message === 'Kimi answered 502' + theirs('Kimi'), error && error.message)
 }
 script = () => json({ message: 'Bad credentials' }, 401)
 {
@@ -252,14 +254,14 @@ function produced(status, total, size, { headers = {}, fill = 0x61, stallAfter =
 const chat = (provider, signal = new AbortController().signal) => ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal, tools: false, redactor: redactor() }).then(() => null, e => e)
 const lastId = () => log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
 const LIMIT = ai.MAX_ERROR_BODY
-const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show)'
+const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show)' + theirs('OpenAI')
 
 {
   check('body limit: error bodies are read up to 32 KiB', LIMIT === 32 * 1024)
   // A normal error still gives the usual safe message.
   script = () => json({ error: { message: 'The server had an error while processing your request.' } }, 500)
   const normal = await chat('openai')
-  check('body limit: a normal error response still gives the provider\'s safe message', normal?.message === 'OpenAI answered 500: The server had an error while processing your request.', normal && normal.message)
+  check('body limit: a normal error response still gives the provider\'s safe message', normal?.message === 'OpenAI answered 500: The server had an error while processing your request' + theirs('OpenAI'), normal && normal.message)
   // An endless-looking 4 MiB body in 1 KiB chunks: reading stops at the limit and the request is cancelled.
   let source
   script = () => { source = produced(500, 4 * 1024 * 1024, 1024); return source.response }
@@ -277,13 +279,13 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   // Exactly at the limit is still read.
   script = () => produced(500, LIMIT, 1024).response
   const atLimit = await chat('openai')
-  check('body limit: a body exactly at the limit is still read', atLimit?.message === 'OpenAI answered 500', atLimit && atLimit.message)
+  check('body limit: a body exactly at the limit is still read', atLimit?.message === 'OpenAI answered 500' + theirs('OpenAI'), atLimit && atLimit.message)
 }
 {
   // Invalid UTF-8, an empty body and a read failure give a plain message, never a crash or raw bytes.
   script = () => new Response(new Uint8Array([0xff, 0xfe, 0xfd, 0x7b, 0xc3]), { status: 500 })
   const binary = await chat('openai')
-  check('body limit: invalid UTF-8 is handled safely', binary?.message === 'OpenAI answered 500', binary && binary.message)
+  check('body limit: invalid UTF-8 is handled safely', binary?.message === 'OpenAI answered 500' + theirs('OpenAI'), binary && binary.message)
   script = () => new Response(JSON.stringify({ error: { message: 'bad \ud800 text' } }).replace('\\ud800', 'ÿ'), { status: 500 })
   const odd = await chat('openai')
   check('body limit: odd characters inside a message are shown safely', odd && odd.message.startsWith('OpenAI answered 500: bad'), odd && odd.message)
@@ -291,10 +293,10 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   check('body limit: invalid UTF-8 bytes become the replacement character', direct.text === 'a�b', JSON.stringify(direct))
   script = () => new Response(null, { status: 500 })
   const empty = await chat('openai')
-  check('body limit: an empty body gives the plain message', empty?.message === 'OpenAI answered 500', empty && empty.message)
+  check('body limit: an empty body gives the plain message', empty?.message === 'OpenAI answered 500' + theirs('OpenAI'), empty && empty.message)
   script = () => produced(500, 64 * 1024, 1024, { failAfter: 2048 }).response
   const failed = await chat('openai')
-  check('body limit: a read failure gives the plain message', failed?.message === 'OpenAI answered 500', failed && failed.message)
+  check('body limit: a read failure gives the plain message', failed?.message === 'OpenAI answered 500' + theirs('OpenAI'), failed && failed.message)
 }
 {
   // Stopping while an error body is being read is still immediate.
@@ -317,7 +319,7 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   check('body limit: the oversized-body fallback reveals nothing (OpenAI-compatible)', compat?.message === TOO_LARGE && !leaks(compat.message) === true, compat && compat.message)
   script = url => url.endsWith('/catalog/models') ? json([]) : huge(503)
   const models = await chat('github')
-  check('body limit: the oversized-body fallback reveals nothing (GitHub Models)', models?.message === 'GitHub Models answered 503 (its error response was too large to show)' && !leaks(models.message), models && models.message)
+  check('body limit: the oversized-body fallback reveals nothing (GitHub Models)', models?.message === 'GitHub Models answered 503 (its error response was too large to show)' + theirs('GitHub Models') && !leaks(models.message), models && models.message)
   script = () => huge(500)
   const claude = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, redactor: redactor() }).then(() => null, e => e)
   const explained = claude ? ai.explain(claude) : ''

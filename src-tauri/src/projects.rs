@@ -489,6 +489,7 @@ pub fn clone_project(
     jobs.start(app, id, false, move |job| {
         job.emit("command", format!("$ git clone {url} {name}\n"));
         let mut cmd = command("git", &parent);
+        crate::git_account::with_helper(&mut cmd);
         cmd.env("GIT_TERMINAL_PROMPT", "0").args(["clone", "--progress", "--", &url, &target_text]);
         let (code, _) = job.run(&mut cmd, false)?;
         Ok((code, Vec::new()))

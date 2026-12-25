@@ -208,6 +208,7 @@ button.chrome-branch:hover { color: var(--ink); }
 /* Editor island */
 .tab-strip { display: flex; align-items: stretch; flex: 0 0 50px; min-width: 0; padding: 0 12px 0 28px; border-bottom: 1px solid var(--line); user-select: none; }
 .tab-scroll { position: relative; display: flex; align-items: stretch; gap: 24px; min-width: 0; overflow: auto hidden; scrollbar-width: none; }
+.tab-list { display: contents; }
 .tab { display: flex; align-items: center; gap: 2px; flex-shrink: 0; color: var(--muted); font-size: 13px; transition: color var(--fast) var(--ease); }
 .tab:hover { color: var(--ink); }
 .tab.is-active { color: var(--ink); font-weight: 500; }
@@ -856,8 +857,8 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .bell b { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--amber); }
 .bell.is-open { color: var(--ink); }
 .note-list { position: fixed; z-index: 56; right: 24px; bottom: 40px; width: min(400px, calc(100% - 48px)); max-height: min(560px, calc(100% - 96px)); display: flex; flex-direction: column; border: 1px solid var(--float-line); background: var(--float); box-shadow: var(--lift-menu); outline: none; animation: rise var(--fast) var(--ease); }
-.note-list header { position: relative; display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 10px 0 18px; flex: none; }
-.note-list header::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 0; height: 1px; background: var(--line); }
+.note-list .note-head { position: relative; display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 10px 0 18px; flex: none; }
+.note-list .note-head::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 0; height: 1px; background: var(--line); }
 .note-list h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
 .note-list ul { margin: 0; padding: 4px 18px 8px; list-style: none; overflow: auto; }
 .note-list > p { margin: 0; padding: 34px 18px 38px; text-align: center; color: var(--muted); font-size: 12.5px; }
@@ -927,6 +928,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .doc-divider:hover::after, .doc-divider.is-dragging::after { background: var(--ink); }
 .pdf-tools { transition: opacity 260ms var(--ease), transform 260ms var(--ease); }
 .pdf-tools.is-idle { opacity: 0; transform: translateY(4px); pointer-events: none; }
+.doc-preview:focus-visible { outline-offset: -1px; }
 .doc-preview { position: absolute; inset: 0; overflow: auto; padding: 44px 48px 64px; background: var(--editor); }
 .doc-body { max-width: 72ch; margin: 0 auto; color: var(--ink); font-size: 15px; line-height: 1.75; overflow-wrap: break-word; }
 .doc-text { white-space: pre-wrap; font-family: var(--font-sans); }
@@ -1018,6 +1020,8 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .chat-diff .del { background: color-mix(in srgb, var(--red) 11%, var(--editor)); color: var(--secondary); }
 .chat-approval-actions { display: flex; gap: 8px; padding: 9px 12px; border-top: 1px solid var(--line); }
 .chat-error { color: var(--red); font-size: 12.5px; }
+/* Only for screen readers. */
+.spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .chat-working { display: flex; gap: 4px; padding: 4px 0; }
 .chat-working i { width: 5px; height: 5px; background: var(--muted); animation: pulse .7s ease-in-out infinite alternate; }
 .chat-working i:nth-child(2) { animation-delay: .15s; } .chat-working i:nth-child(3) { animation-delay: .3s; }
@@ -1481,7 +1485,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .cm-inlay-hint.pad-right { margin-right: 4px; }
 
 /* ---- Notebooks ---- */
-.nb { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.nb { position: absolute; inset: 0; display: flex; flex-direction: column; outline: none !important; }
 .nb-bar { flex: none; display: flex; align-items: center; gap: 4px; padding: 8px 18px; border-bottom: 1px solid var(--line); }
 .nb-conflict { flex: none; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--accent-fill); font-size: 12px; color: var(--secondary); }
 .nb-conflict p { margin: 0 0 8px; display: flex; gap: 8px; align-items: baseline; }
@@ -1509,6 +1513,7 @@ button.journal-row:not(:disabled):hover span { text-decoration: underline; text-
 .nb-editor .cm-line { padding: 0 12px; }
 .nb-editor .cm-gutters { display: none; }
 .nb-markdown { padding: 4px 12px; min-height: 28px; cursor: text; }
+.nb-markdown:focus-visible { outline-offset: -1px; }
 .nb-markdown .nb-empty { color: var(--muted); }
 .nb-outputs { display: flex; flex-direction: column; gap: 4px; padding: 8px 0 4px 12px; }
 .nb-out { margin: 0; max-height: 520px; overflow: auto; }
@@ -1524,7 +1529,7 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .nb-tools .icon-btn { width: 24px; height: 22px; }
 .nb-cell:hover .nb-tools, .nb-cell.is-current .nb-tools { opacity: 1; pointer-events: auto; }
 .nb-add { position: absolute; left: 66px; right: 0; bottom: -11px; display: flex; justify-content: center; gap: 8px; z-index: 2; opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
-.nb-cell:hover .nb-add { opacity: 1; pointer-events: auto; }
+.nb-cell:hover .nb-add, .nb-add:focus-within { opacity: 1; pointer-events: auto; }
 .nb-add button { height: 20px; display: flex; align-items: center; gap: 4px; padding: 0 8px; font-size: 11.5px; line-height: 1; color: var(--muted); background: var(--editor-solid, var(--editor)); border: 1px solid var(--line); }
 .nb-add button:hover { color: var(--ink); border-color: var(--dash); }
 
@@ -2033,31 +2038,56 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 
 .intro-replay { color: var(--muted); }
 
-/* The first-run introduction: Still's mark in orbit on the left, five short steps on the right. */
-.intro { position: fixed; inset: 0; z-index: 60; display: grid; grid-template-columns: minmax(360px, 42%) minmax(0, 1fr); background: var(--editor); color: var(--ink); animation: fade 380ms var(--ease); transition: background-color 500ms var(--ease), color 500ms var(--ease); }
+/* The first-run introduction: the welcome page over the whole window, then the setup: Still's icon on the left, five short steps on the right. */
+.intro { --split: max(360px, 42%); position: fixed; inset: 0; z-index: 60; overflow: hidden; color: var(--ink); }
+.intro:focus { outline: none; }
+.intro.is-preview { animation: fade 380ms var(--ease); }
+/* Before the settings are read on the very first start, so nothing else shows first. */
+.intro-cover { position: fixed; inset: 0; z-index: 60; background: var(--intro-side); }
+:root { --intro-side: color-mix(in srgb, var(--editor) 94.5%, var(--ink)); }
+:root.theme-dark { --intro-side: color-mix(in srgb, var(--editor) 72%, #000); }
 .intro.is-leaving { animation: intro-out 420ms var(--ease) forwards; pointer-events: none; }
 @keyframes intro-out { to { opacity: 0; transform: scale(1.01); } }
-/* Two tones: the left half is the theme reversed (--a on --b), so light and dark swap sides as you choose. */
-.intro-side { --a: var(--editor); --b: var(--ink); --a-mid: color-mix(in srgb, var(--a) 46%, var(--b)); --a-low: color-mix(in srgb, var(--a) 20%, var(--b)); --a-soft: color-mix(in srgb, var(--a) 62%, var(--b));
-  position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; padding: 36px; background: var(--b); color: var(--a); transition: background-color 500ms var(--ease), color 500ms var(--ease); }
-/* In dark themes the reversed half would be the theme's soft grey text colour, which looks dull as a
-   whole panel: it uses a crisp near-white paper instead, with firmer greys for the orbit. */
-.theme-dark .intro-side { --b: color-mix(in srgb, var(--ink) 14%, #fff); --a-mid: color-mix(in srgb, var(--a) 58%, var(--b)); --a-low: color-mix(in srgb, var(--a) 30%, var(--b)); --a-soft: color-mix(in srgb, var(--a) 72%, var(--b)); }
-.intro-brand { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; font: 500 13px var(--font-mono); color: var(--a-soft); }
-.intro-preview { align-self: flex-start; padding: 3px 8px; font: 11px var(--font-sans); color: var(--b); background: var(--a); }
-.intro-orbit { position: absolute; left: 50%; top: 50%; width: 300px; height: 300px; margin: -170px 0 0 -150px; }
-.intro-orbit i { position: absolute; display: block; box-sizing: border-box; }
-.intro-frame { inset: 0; border: 2px solid var(--a-low); }
-.intro-middle { left: 73px; top: 73px; width: 154px; height: 154px; border: 3px solid var(--a-low); }
-.intro-core { left: 118px; top: 118px; width: 64px; height: 64px; border: 16px solid var(--a); transition: border-color 500ms var(--ease); }
-/* Satellites move like the old ones, corner to corner, but with a softer start and landing. */
-.intro-sat { transition: left 1250ms cubic-bezier(.65, 0, .25, 1), top 1250ms cubic-bezier(.65, 0, .25, 1), background-color 500ms var(--ease), box-shadow 500ms var(--ease); box-shadow: 0 0 0 9px var(--b); }
-.intro-sat.is-grey { width: 30px; height: 30px; margin: -15px 0 0 -15px; background: var(--a-mid); transition-duration: 1600ms, 1600ms, 500ms, 500ms; }
-.intro-sat.is-bright { width: 40px; height: 40px; margin: -20px 0 0 -20px; background: var(--a); }
-.intro-hello { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 6px; }
-.intro-hello b { font-size: 30px; font-weight: 500; letter-spacing: -.01em; }
-.intro-hello span { font: 13px var(--font-mono); color: var(--a-soft); }
-.intro-main { display: grid; grid-template-columns: 190px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; min-height: 0; }
+/* The left side is a shade of the theme's own background, and lies under the whole setup: it is all there is of the
+   welcome page. The icon is one neutral black or white in every theme; --faint is how much of it the large one shows. */
+.intro-side { --mark: #161616; --soft: .38; --faint: .08; --slide: cubic-bezier(.65, 0, .25, 1); position: absolute; inset: 0; background: var(--intro-side); transition: background-color 500ms var(--ease), color 500ms var(--ease); }
+.theme-dark .intro-side { --mark: #f4f4f4; --soft: .42; --faint: .055; }
+.intro-preview { position: absolute; z-index: 1; left: 36px; top: 36px; padding: 3px 8px; font-size: 11px; color: var(--editor); background: var(--ink); }
+.intro-large { position: absolute; color: var(--mark); fill: currentColor; opacity: 0; transition: color 500ms var(--ease), opacity 280ms cubic-bezier(.2, .6, .2, 1); }
+.intro-large.is-welcome { --size: min(100vh - 72px, 100vw - 420px); right: 36px; top: 36px; width: var(--size); height: var(--size); }
+.is-welcome > .intro-side .intro-large.is-welcome { opacity: var(--faint); }
+/* It touches the window's left edge and is cut straight 36px before the panel's end; low windows make it smaller, so it stays off the small icon. */
+.intro-large.is-setup { left: 0; top: 36px; width: calc(var(--split) - 36px); height: calc(100% - 321px); overflow: visible; clip-path: inset(-36px 0 0 -100vw); }
+/* The icon and the title sit where the setup has them; the welcome page only moves them up from there. */
+.intro-mark { position: absolute; left: 36px; bottom: 138px; width: 112px; height: 112px; color: var(--mark); fill: currentColor; transition: color 500ms var(--ease), transform 880ms var(--slide) 160ms; }
+.intro-title { position: absolute; left: 36px; bottom: 62px; max-width: calc(var(--split) - 72px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 30px; line-height: 39px; font-weight: 500; letter-spacing: -.01em; transform-origin: 0 0; transition: transform 880ms var(--slide) 160ms; }
+.is-welcome > .intro-side .intro-mark { transform: translateY(-84px); }
+.is-welcome > .intro-side .intro-title { transform: translateY(-89px) scale(1.33333); }
+.intro-left { position: absolute; left: 36px; bottom: 34px; font: 13px/20px var(--font-mono); color: var(--muted); }
+.intro-left, .intro-large.is-setup { transition: color 500ms var(--ease), opacity 480ms cubic-bezier(.2, .6, .2, 1) 720ms; }
+.intro:not(.is-welcome) .intro-large.is-setup { opacity: var(--faint); }
+.is-welcome > .intro-side .intro-left { opacity: 0; }
+.intro-start { transition: opacity 280ms cubic-bezier(.2, .6, .2, 1); }
+.intro:not(.is-welcome) .intro-start { opacity: 0; }
+.intro-start p { position: absolute; left: 36px; bottom: 104px; margin: 0; font-size: 17px; line-height: 26px; color: var(--muted); }
+.intro-start button { position: absolute; left: 36px; bottom: 36px; min-width: 132px; height: 40px; }
+.intro-word { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; opacity: 0; }
+.intro-word .brand-word { font-size: 24px; }
+.intro-mark-soft { opacity: var(--soft); }
+.intro-mark rect { transition: x var(--pace) var(--slide), y var(--pace) var(--slide), width var(--pace) var(--slide), height var(--pace) var(--slide); }
+.intro-mark mask rect:last-child { fill: #000; }
+/* The opening: the small word comes and goes, the icon is drawn from its middle outwards, then the words. */
+@keyframes intro-word { 16% { opacity: 0; } 35%, 81% { opacity: 1; } 0%, 100% { opacity: 0; } }
+@keyframes intro-show { from { opacity: 0; visibility: hidden; } }
+.is-welcome > .intro-side .intro-word { animation: intro-word 1470ms linear; }
+.is-welcome > .intro-side :where(.is-centre, .is-middle, .is-outer, .intro-large.is-welcome, .intro-title, .intro-start p, .intro-start button) { animation: intro-show 480ms cubic-bezier(.2, .6, .2, 1) 3100ms backwards; }
+.is-welcome > .intro-side .is-centre { animation-duration: 400ms; animation-delay: 1740ms; }
+.is-welcome > .intro-side .is-middle { animation-duration: 400ms; animation-delay: 2060ms; }
+.is-welcome > .intro-side .is-outer { animation-duration: 400ms; animation-delay: 2380ms; }
+.is-welcome > .intro-side .intro-large.is-welcome { animation-duration: 1040ms; animation-delay: 1900ms; }
+.is-welcome > .intro-side .intro-title { animation-delay: 2780ms; }
+.intro-main { position: absolute; left: var(--split); right: 0; top: 0; bottom: 0; background: var(--editor); transition: transform 880ms cubic-bezier(.65, 0, .25, 1) 160ms, visibility 0s, background-color 500ms var(--ease); display: grid; grid-template-columns: 190px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; min-height: 0; }
+.is-welcome > .intro-main { transform: translateX(100%); visibility: hidden; }
 .intro-steps { grid-row: 1 / 3; display: flex; flex-direction: column; gap: 2px; padding: 96px 0 0 40px; }
 .intro-steps button { display: flex; align-items: center; gap: 12px; height: 42px; padding: 0; border: 0; background: none; color: var(--muted); font-size: 14px; text-align: left; }
 .intro-steps { position: relative; }
@@ -2099,8 +2129,10 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-git .settings-group > h3, .intro-git .settings-group > .help:first-of-type { display: none; }
 .intro-foot { display: flex; justify-content: space-between; align-items: center; padding: 18px 64px 36px 32px; }
 .intro-foot .paper-btn { min-width: 120px; }
-@media (max-width: 900px) { .intro { grid-template-columns: 1fr; } .intro-side { display: none; } }
-.reduce-motion .intro-sat, .reduce-motion .intro-steps::after { transition: none; }
+@media (max-width: 900px) { .intro-main { left: 0; } }
+.reduce-motion :is(.intro-mark, .intro-mark rect, .intro-title, .intro-left, .intro-large, .intro-start, .intro-main), .reduce-motion .intro-steps::after { transition: none; }
+.reduce-motion .intro-side * { animation: none !important; }
+@media (prefers-reduced-motion: reduce) { .intro-side *, .intro-main { animation: none !important; transition: none !important; } }
 
 .idle-drift pre.is-middle { animation-name: idle-rise, idle-fade-middle; }
 
@@ -2202,3 +2234,26 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .panel-error h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--ink); }
 .panel-error p { margin: 0 0 14px; font-size: 12px; color: var(--secondary); }
 .side-body .panel-error, .right-body .panel-error { padding: 18px 16px; }
+
+/* ---- Long notebook outputs, waiting database rows, the profiler's warning ---- */
+.nb-cut { display: flex; align-items: center; gap: 16px; margin: 6px 0; padding: 6px 0; border-top: 1px dashed var(--dash); border-bottom: 1px dashed var(--dash); font: 12px var(--font-sans); color: var(--muted); }
+.nb-cut > span { flex: 1; }
+.nb-long > .nb-cut:first-child { margin-top: 0; }
+.nb-out.is-part { max-height: none; }
+.db-actions .is-stop, .prof-warning .text-btn { display: inline-flex; align-items: center; gap: 6px; }
+.db-rest { display: flex; align-items: center; gap: 14px; padding: 9px 16px; font-size: 12px; color: var(--muted); }
+.prof-warning { display: flex; align-items: flex-start; gap: 10px; padding: 12px 28px; font-size: 12.5px; line-height: 1.55; color: var(--secondary); }
+.prof-warning > svg { flex: none; margin-top: 3px; color: var(--amber); }
+.prof-warning p { margin: 0; max-width: 620px; }
+.prof-warning .text-btn { margin-top: 12px; }
+
+/* ---- Where to keep the GitHub sign-in ---- */
+.modal-backdrop:has(> .keep-dialog) { z-index: 95; }
+.keep-dialog .help { margin: 0 0 12px; font-size: 13px; color: var(--secondary); }
+.keep-dialog .sheet-actions { padding-top: 20px; }
+.pick-row { display: flex; gap: 10px; align-items: flex-start; width: 100%; padding: 11px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); text-align: left; }
+.pick-row > i { flex: none; width: 14px; height: 14px; margin-top: 2px; border: 1px solid var(--muted); border-radius: 50%; }
+.pick-row[aria-checked="true"] > i { border: 4px solid var(--ink); }
+.pick-row b { display: block; font-size: 13px; font-weight: 500; color: var(--ink); }
+.pick-row small { display: block; margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.db-results > .dbg-empty { padding-left: 16px; padding-right: 16px; }

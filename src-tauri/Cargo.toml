@@ -31,8 +31,10 @@ regex = "1"
 trash = "5"
 shell-words = "1"
 base64 = "0.22"
-rusqlite = { version = "0.43", features = ["bundled"] }
-postgres = "0.19"
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+tokio-postgres = "0.7"
+# Reads a Postgres answer row by row (already in the build through tokio-postgres).
+futures-util = { version = "0.3", default-features = false }
 tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
@@ -47,9 +49,10 @@ subtle = "2.6"
 libc = "0.2"
 
 # The same windows-sys version keyring already uses: open-file checks and handle-based renames for the
-# assistant's file operations (safe_fs.rs); access lists for the commit-signing key (key_protect.rs).
+# assistant's file operations (safe_fs.rs); access lists for the commit-signing key (key_protect.rs);
+# finding Still's own entries in Credential Manager when it's uninstalled (saved_secrets.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Dwm"] }
 
 # Already locked through keyring (no new package): asks whether the default collection is locked
 # without prompting (background maintenance is skipped then); tests also create duplicate items

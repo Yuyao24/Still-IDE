@@ -56,7 +56,7 @@ import { Chat } from './Chat'
 import { DebugPanel, type DebugOp, type DebugSession, type DebugStop } from './Debug'
 import { TestsPanel, resultFor, testsIn, type TestReport, type TestResult } from './Tests'
 import { lspLanguage, startServer, toUri, workspaceSymbols, type Server as LanguageServer } from './lsp'
-import { compatible, type AgentHost, explain, keyCache, suggestCode } from './ai'
+import { compatible, type AgentHost, explain, keyCache, suggestCode, untilStopped } from './ai'
 import { Idle, useIdle } from './Idle'
 import { JournalSheet, useJournal } from './Journal'
 import { bump, clock, journal, lineChanges, remember } from './activity'
@@ -71,6 +71,7 @@ import { rebaseEdit } from './agentEdits'
 import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, draftOver, FlushError, hasConflict, isDirty, isEdited, isNotebookPath, keptVersions, markGone, markSaved as markSavedIf, onDisk, resolveConflict, restoreDraft, type Theirs, type TheirsSource } from './conflicts'
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
+import { tabKeys, tabStop } from './focus'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 import { notices, watchSave, writeProblem, type Notify } from './notices'
 import { Bell } from './NoticeList'
@@ -89,7 +90,7 @@ type DocView = 'edit' | 'split' | 'preview'
  *  `everSensitive`: Rust judged this tab's file as possibly holding secrets at some point. It never
  *  goes back to false for the tab's lifetime (rename and move included), so the assistant never gets its
  *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
-type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean }
+type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean; /** A notebook output, only to read: `diff` holds the text, so nothing treats it as a file. */ output?: boolean }
 type RightView = 'chat'
 type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
@@ -143,8 +144,10 @@ function SessionTab({ session, label, active, onPick, onClose }: { session: Term
   const words = <>{session.ssh && <Icon glyph={Server} size={11} />}<span>{label}</span></>
   if (!onPick) return <span className="session"><span className="session-name">{words}</span><i /></span>
   return <div className={'session' + (active ? ' is-active' : '') + (session.exited ? ' exited' : '')}>
-    <button type="button" role="tab" aria-selected={active} className="session-name" title={label === session.label ? undefined : session.label + ': ' + label} onClick={onPick}>{words}</button>
-    <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" onClick={() => onClose?.()} />
+    <button type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} aria-keyshortcuts="Delete" className="session-name" title={label === session.label ? undefined : session.label + ': ' + label} onClick={onPick}
+      onKeyDown={event => { if (event.key === 'Delete') { event.preventDefault(); onClose?.() } }}>{words}</button>
+    {/* Only tabs belong in a list of tabs: with the keyboard, Delete closes one. */}
+    <IconButton glyph={X} size={11} label={'Close ' + session.label} className="small" aria-hidden="true" tabIndex={-1} onClick={() => onClose?.()} />
   </div>
 }
 
@@ -1252,6 +1255,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const texShown = shownTabs.filter(tab => !tab.diff && docKind(tab.path) === 'tex' && (tab.view ?? 'split') !== 'edit').map(tab => tab.path).join('|')
   useEffect(() => { for (const path of texShown ? texShown.split('|') : []) if (!texResults[path] && !texBusy.includes(path)) compileTex(path) }, [texShown, trusted])
 
+  /** The arrow keys are going along the tabs: the file shows, but the keyboard stays there. */
+  const stayInTabs = useRef(false)
+  /** The tab being closed was closed from the row of tabs with the keyboard. */
+  const closedInTabs = useRef(false)
+  const focusOpenTab = () => tabSlider.ref.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+  function moveTab(step: number) {
+    const inRow = Boolean(document.activeElement?.closest('.tab-list'))
+    commitTabs(previous => {
+      const from = previous.findIndex(tab => tab.id === latest.current.selected), to = from + step
+      if (from < 0 || to < 0 || to >= previous.length) return previous
+      const next = previous.slice()
+      ;[next[from], next[to]] = [next[to], next[from]]
+      return next
+    })
+    // Moved in the page, the tab lost the focus.
+    if (inRow) requestAnimationFrame(focusOpenTab)
+  }
+
   function activate(path: string) {
     if (latest.current.selected === path) editor.current?.focus()
     else setSelected(path)
@@ -1312,6 +1333,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   useEffect(() => {
+    if (stayInTabs.current) { stayInTabs.current = false; return }
     if (!selected || palette !== null || dialog || !active) return
     const id = requestAnimationFrame(() => editor.current?.focus())
     return () => cancelAnimationFrame(id)
@@ -1337,13 +1359,25 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const index = current.findIndex(item => item.id === latest.current.selected)
     const next = current.filter(item => !ids.has(item.id))
     commitTabs(next)
-    if (ids.has(latest.current.selected)) setSelected(next[Math.min(Math.max(index, 0), next.length - 1)]?.id ?? '')
+    const inTabs = closedInTabs.current
+    closedInTabs.current = false
+    if (ids.has(latest.current.selected)) {
+      stayInTabs.current = inTabs && next.length > 0
+      setSelected(next[Math.min(Math.max(index, 0), next.length - 1)]?.id ?? '')
+    }
+    // What had the focus may have gone with the tab.
+    requestAnimationFrame(() => {
+      stayInTabs.current = false
+      if (inTabs && next.length) focusOpenTab()
+      else if (document.activeElement === document.body) { if (next.length) editor.current?.focus(); else document.querySelector<HTMLElement>('.empty-keys button')?.focus() }
+    })
   }
 
   /** Closes the tabs `select` picks, asking first if any have unsaved changes. Pending pane text is
    *  collected first and the tabs are picked again afterwards, so the question sees the latest state;
    *  if a pane can't hand over its text, nothing closes. */
-  function closeTabsSafely(select: () => Tab[], title: string) {
+  function closeTabsSafely(select: () => Tab[], title: string, inTabs = false) {
+    closedInTabs.current = inTabs
     const flush = flushPendingFor([...new Set(select().map(tab => tab.path))])
     if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     const chosen = select()
@@ -1356,8 +1390,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       () => closeTabs(tabsRef.current.filter(tab => ids.has(tab.id))))
   }
 
-  function closeTab(tab: Tab) {
-    closeTabsSafely(() => tabsRef.current.filter(item => item.id === tab.id), 'Close ' + fileName(tab.path) + '?')
+  function closeTab(tab: Tab, inTabs = false) {
+    closeTabsSafely(() => tabsRef.current.filter(item => item.id === tab.id), 'Close ' + fileName(tab.path) + '?', inTabs)
   }
   const closeSavedTabs = () => closeTabsSafely(() => tabsRef.current.filter(tab => !dirty(tab)), 'Close saved tabs?')
 
@@ -1783,12 +1817,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const entry: Entry = { path: tab.path, name: fileName(tab.path), directory: false }
     const { history: past, changes, ...shared } = sharedActions(tab.path, false)
     const items = tabMenu({
-      ...shared, ...(!tab.diff && { history: past }), ...(!tab.diff && !tab.gone && { changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
+      ...(!tab.output && shared), ...(!tab.diff && { history: past }), ...(!tab.diff && !tab.gone && { changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
       close: () => closeTab(tab),
       closeOthers: () => closeTabsSafely(() => tabsRef.current.filter(item => item.id !== tab.id), 'Close other tabs?'),
       closeSaved: closeSavedTabs,
       openSide: () => splitRight(tab), openBelow: () => splitRight(tab, 'bottom'),
-      show: () => showInSidebar(tab.path),
+      ...(!tab.output && { show: () => showInSidebar(tab.path) }),
     }, tab.id === selected)
     setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
   }
@@ -2140,14 +2174,52 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   // ---- Git: stashes, and staging or reverting one change from the gutter ----
   async function runStash(action: 'push' | 'pop' | 'apply' | 'drop', index?: number, message?: string) {
-    try {
-      await ownChange(async () => {
+    if ((action === 'pop' || action === 'apply') && !tabsSaved('bringing back a stash')) return
+    await ownChange(async () => {
+      try {
         await api.stash(workspace.root, action, index, message)
         notify.done(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
-        await refreshGit()
-        await refreshOpenTabs(false, undefined, true)
-      })
-    } catch (error) { notify.fail(error) }
+      } catch (error) { notify.fail(error) }
+      // After a failure too: a stash that conflicts has changed files.
+      await refreshGit()
+      void refreshFiles()
+      await refreshOpenTabs(false, undefined, true)
+    })
+  }
+  /** Before Git replaces files in the project: false, after saying so, if an open file has unsaved changes. */
+  function tabsSaved(before: string) {
+    const flush = flushPendingFor(null)
+    if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return false }
+    if (!tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) return true
+    notify('Save or close modified files before ' + before + '.')
+    return false
+  }
+  /** Switches to a pull request's branch. If that has commits of its own and the pull request has new
+   *  ones too, asks which to show (`keep`); neither is lost. */
+  async function checkoutPr(number: number, keep?: 'mine' | 'latest') {
+    if (activeJob.current || gitBusy) { notify('Wait for the current operation to finish.'); return }
+    if (!tabsSaved('switching branches')) return
+    setGitBusy(true)
+    try {
+      await ownChange(async () => {
+        const done = await api.checkoutPr(workspace.root, number, keep)
+        const extra = done.own === 1 ? '1 commit that isn\u2019t' : done.own + ' commits that aren\u2019t'
+        if (!done.switched) {
+          setDialog({
+            title: 'Update ' + done.branch + '?',
+            description: 'Pull request #' + number + ' has changed, and your branch ' + done.branch + ' has ' + extra + ' in it: made here, or replaced by the author. Updating keeps ' + (done.own === 1 ? 'it' : 'them') + ' in a separate branch, so nothing is lost.',
+            label: 'Update', action: () => { void checkoutPr(number, 'latest') },
+            secondary: { label: 'Switch without updating', action: () => { void checkoutPr(number, 'mine') } },
+          })
+          return
+        }
+        notify.done('Switched to ' + done.branch + ' (pull request #' + number + ').'
+          + (done.kept ? ' The ' + extra + ' in it ' + (done.own === 1 ? 'is' : 'are') + ' now in the branch ' + done.kept + '.' : done.own ? ' It has ' + extra + ' in the pull request.' : '')
+          + (done.problem ? ' A Git hook reported a problem: ' + done.problem : ''))
+      }).catch(notify.fail)
+      // After a failure too: Git may have switched before it failed.
+      await ownChange(async () => { await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true) })
+    } finally { setGitBusy(false) }
   }
   // Files changed on disk under the open tabs (another program, a script, Git).
   const looking = useRef(false)
@@ -2233,6 +2305,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     save: () => { void saveNow(active) }, close: () => { if (active) closeTab(active) },
     'next-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index + 1) % tabs.length].id) },
     'prev-tab': () => { const index = tabs.findIndex(tab => tab.id === selected); if (tabs.length) activate(tabs[(index - 1 + tabs.length) % tabs.length].id) },
+    'move-tab-left': () => moveTab(-1), 'move-tab-right': () => moveTab(1),
     split: () => splitRight(), run: () => { void run() }, debug: () => { void startDebug() }, tests: () => { void runTests(null) },
     format: () => { void formatDocument() }, rename: () => { editor.current?.command('rename') }, definition: () => { void goToDefinition() },
     references: () => { editor.current?.command('references') }, quickfix: () => { void showQuickFixes() },
@@ -2433,6 +2506,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     putSessions(next)
     if (activeSession === id) setActiveSession(next[Math.min(index, next.length - 1)]?.id ?? '')
     if (!next.length) terminal.current = null
+    // The tab that had the focus is gone: on to the next one, or the row of panels.
+    requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return
+      document.querySelector<HTMLElement>(next.length ? '.session-tabs [aria-selected="true"]' : '.drawer-tabs [aria-selected="true"], .drawer-pick')?.focus()
+    })
   }
 
   useEffect(() => { try { localStorage.setItem('still.breakpoints.' + workspace.root, JSON.stringify(breakpoints)) } catch { /* ignore */ } }, [breakpoints])
@@ -2575,11 +2653,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // ---- Profiler: run a Python file under the sampler, then show the flame graph ----
   const [profile, setProfile] = useState<{ data: ProfileData | MemoryData; path: string } | null>(null)
   const [profiling, setProfiling] = useState(false)
+  const [profileMemory, setProfileMemory] = useState(false)
   useEffect(() => {
     if (!desktop) return
     let stop: UnlistenFn | null = null, cancelled = false
     void listen<{ id: string; path: string; data: string }>('profile-result', ({ payload }) => {
-      try { setProfile({ data: JSON.parse(payload.data) as ProfileData | MemoryData, path: payload.path }) } catch (error) { notify.fail(error) }
+      try { const data = JSON.parse(payload.data) as ProfileData | MemoryData; setProfile({ data, path: payload.path }); setProfileMemory(data.kind === 'memory') } catch (error) { notify.fail(error) }
       setProfiling(false)
       setDrawer('profile'); setDrawerOpen(true)
     }).then(unlisten => { if (cancelled) unlisten(); else stop = unlisten })
@@ -2591,7 +2670,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (!active || profileWhy || activeJob.current) { if (profileWhy) notify(profileWhy); return }
     if (!await allowed('profile ' + fileName(active.path), 'Trust and profile')) return
     if (!await savedFirst(active)) return
-    setProfiling(true)
+    setProfiling(true); setProfileMemory(memory)
     setDrawer('profile'); setDrawerOpen(true)
     const started = await launchWithEnv(active.path, { kind: 'profile', target: 'local', memory }, 'run', 'profile', 'profile_start', { rootPath: workspace.root, path: active.path, args: runArgs[active.path] || null, memory }, { path: active.path })
     if (!started) setProfiling(false)
@@ -2717,7 +2796,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const failed = testReport?.results.filter(result => result.status === 'failed' || result.status === 'error') ?? []
     if (!failed.length) return
     // pytest takes several ids; Maven/Gradle take one pattern, so run the first file's failures.
-    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ') : failed[0].group + '#' + failed[0].name
+    const ids = testReport?.tool === 'pytest' ? failed.map(result => (result.file ?? result.group.replace(/\./g, '/') + '.py') + '::' + (result.group.split('.').filter(part => /^Test/.test(part)).map(part => part + '::').join('')) + result.name).join(' ')
+      : testReport?.tool === 'unittest' && failed[0].file ? [failed[0].file, ...failed[0].group.split('.').filter(part => /^Test|Test$|Tests$/.test(part) && !/^test_/.test(part)), ...(failed[0].name.startsWith('test') ? [failed[0].name] : [])].join('::')
+      : failed[0].group + '#' + failed[0].name
     void runTests(ids)
   }
   function jumpToTest(result: TestResult) {
@@ -2780,6 +2861,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && event.key === 'Enter' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); void showQuickFixes(); return }
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === 'KeyR' && (event.target as Element | null)?.closest?.('.cm-editor') && !(event.target as Element).closest('.nb') && !overlayOpen('.modal-backdrop, .settings-backdrop')) { event.preventDefault(); event.stopImmediatePropagation(); void showRefactors(); return }
       if (!/^F(5|9|10|11)$/.test(event.key) || event.ctrlKey || event.metaKey || event.altKey || overlayOpen('.modal-backdrop, .settings-backdrop')) return
+      // Shift+F10 opens the menu of what has the focus.
+      if (event.key === 'F10' && event.shiftKey) return
       event.preventDefault()
       const current = debugRef.current
       if (event.key === 'F5') { if (event.shiftKey) debugCommand('stop'); else if (current) debugCommand('continue'); else void startDebug() }
@@ -2815,6 +2898,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       }
       return errorText(error)
     }
+  }
+
+  /** Shows a notebook cell's whole output as plain text. Nothing is written to disk. */
+  function openOutput(path: string, text: string) {
+    const id = 'output:' + crypto.randomUUID()
+    const name = fileName(path).replace(/\.ipynb$/i, '') + ' output.txt'
+    commitTabs(previous => [...previous, { id, path: name, contents: '', saved: '', output: true, diff: { before: text, after: text } }])
+    activate(id)
   }
 
   /** Asks Rust for a launch ticket for a file. Null means don't start: the reason has been shown,
@@ -2948,7 +3039,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     let url = ''
     if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify.fail(error); return }
     const checkout = (branch: string, create = false) => {
-      if (tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) { notify('Save or close modified files before switching branches.'); return }
+      if (!tabsSaved('switching branches')) return
       setGitBusy(true)
       void ownChange(() => api.checkout(workspace.root, branch, create).then(async () => {
         await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
@@ -3035,6 +3126,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const flush = flushPendingFor([active.path])
     if (!flush.ok) { notify.fail(new FlushError(flush.failed).message); return }
     commitTabs(previous => previous.map(tab => tab.id === id ? { ...tab, view } : tab))
+    // The editor is made anew (or gone): the keyboard goes on in what shows now.
+    let frames = 30
+    const follow = () => {
+      if (document.activeElement !== document.body || latest.current.selected !== id) return
+      if (view === 'preview') document.querySelector<HTMLElement>('.pane.is-current :is(.doc-preview, .pdf-scroll, .image-view, .nb-editor .cm-content, .nb-markdown)')?.focus({ preventScroll: true })
+      else editor.current?.focus()
+      if (--frames) requestAnimationFrame(follow)
+    }
+    requestAnimationFrame(follow)
   }
 
   function cycleDocView() {
@@ -3268,7 +3368,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (event.shiftKey && event.key.toLowerCase() === 'v' && (event.target as Element | null)?.closest?.('.xterm')) return
       if (overlayOpen('.settings-backdrop, .sheet')) return
       const key = event.key.toLowerCase()
-      const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y'].includes(key)
+      const shiftOnly = event.shiftKey && ['f', 'h', 'e', 'g', 'v', '`', '~', 'u', 'r', 'd', 'm', 'a', 'y', 'pageup', 'pagedown'].includes(key)
       // Plain Ctrl/Cmd+F outside the editor would open the web view's own find bar; send it to the editor instead.
       if (key === 'f' && !event.shiftKey && !event.altKey && !(event.target as Element | null)?.closest?.('.cm-editor, input, textarea, .xterm')) {
         event.preventDefault(); editor.current?.find(); return
@@ -3289,6 +3389,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       event.preventDefault()
       if (key === 'p' || key === 'k') { palette !== null ? closePalette() : openPalette(event.shiftKey ? '>' : ''); return }
       if (palette !== null) return
+      if (key === 'pageup' || key === 'pagedown') { event.stopPropagation(); moveTab(key === 'pageup' ? -1 : 1); return }
       if (key === 'tab') { cycleTab(event.shiftKey ? -1 : 1); return }
       if (key === '.') { toggleFocus(); return }
       if (key === '\\' && !event.shiftKey) { splitRight(); return }
@@ -3520,7 +3621,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       { id: 'inline-variable', label: 'Inline variable', icon: Wand2, action: () => { editor.current?.refactor('inline-variable') } },
       ...(mode === 'Python' ? [{ id: 'extract-method', label: 'Extract function…', icon: Wand2, action: () => { editor.current?.refactor('extract-method') } }] : []),
     ] : []),
-    ...(!profileWhy ? [{ id: 'profile', label: 'Profile this file (flame graph)', icon: Flame, action: () => { void startProfile() } }, { id: 'profile-memory', label: 'Profile memory of this file', icon: Flame, action: () => { void startProfile(true) } }] : []),
+    ...(!profileWhy ? [{ id: 'profile', label: 'Profile this file (flame graph)', icon: Flame, action: () => { void startProfile() } }, { id: 'profile-memory', label: 'Profile memory of this file', icon: Flame, action: () => { setProfile(previous => previous?.data.kind === 'memory' ? null : previous); setProfileMemory(true); setDrawer('profile'); setDrawerOpen(true) } }] : []),
     ...(!testsWhy ? [
       { id: 'tests-all', label: 'Run all tests', icon: FlaskConical, action: () => runTestsFrom('all') },
       { id: 'tests-file', label: 'Run the tests in this file', icon: FlaskConical, action: () => runTestsFrom('file') },
@@ -3545,6 +3646,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     ] : []),
     ...(doc ? [{ id: 'doc-preview', label: (docView === 'preview' ? 'Edit ' : 'Preview ') + ({ markdown: 'Markdown', text: 'text', tex: 'LaTeX', svg: 'SVG', notebook: 'notebook' } as const)[doc] + ' file', shortcut: mod + '+Shift+V', icon: Eye, action: cycleDocView }] : []),
     ...(active && !active.diff && docView !== 'preview' ? [{ id: 'code-image', label: 'Create image of selected code', icon: Camera, action: captureCode }] : []),
+    ...(tabs.length > 1 ? [{ id: 'move-tab-left', label: 'Move the tab left', shortcut: mod + '+Shift+PageUp', icon: ChevronLeft, action: () => moveTab(-1) }, { id: 'move-tab-right', label: 'Move the tab right', shortcut: mod + '+Shift+PageDown', icon: ChevronRight, action: () => moveTab(1) }] : []),
     { id: 'close-saved', label: 'Close saved tabs', icon: X, action: closeSavedTabs },
     { id: 'settings', label: 'Open settings', shortcut: mod + '+,', icon: Settings2, action: () => onSettings() },
     { id: 'appearance', label: 'Customize theme…', icon: Settings2, action: () => onSettings('appearance') },
@@ -3669,10 +3771,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <button type="button" onClick={() => commitTabs(previous => previous.map(item => item.id === tab.id ? { ...item, view: 'preview' } : item))}>Resolve in Notebook view</button></div>
       <div className="conflict-raw-editor"><Editor {...props} /></div>
     </div>
+    if (tab.output) return <Editor {...props} diff={undefined} text={tab.diff!.after} readOnly />
     if (!kind || view === 'edit') return <Editor {...props} />
     if (kind === 'notebook') return <PanelBoundary key={tab.id + pane} name="Notebook"><Notebook text={tab.contents} path={tab.path} rootPath={workspace.root} canRun={desktop && !remote} allow={() => allowed('run ' + fileName(tab.path), 'Trust and run')}
       why={!desktop ? 'Running cells works in the Still desktop app.' : 'Running cells works for local projects for now.'} onChange={(text, base) => edited(tab, text, base)}
-      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} /></PanelBoundary>
+      tabId={tab.id} theirs={tab.theirs} registerFlush={registerFlush} onOpenOutput={text => openOutput(tab.path, text)} onResolve={resolving.has(tab.id) ? undefined : keep => { void resolveVersions(tab.id, keep) }} /></PanelBoundary>
     const share = docSplits[tab.path] ?? 0.5
     return <div className={'doc-split' + (view === 'preview' ? ' preview-only' : '')} style={view === 'split' ? { gridTemplateColumns: `minmax(0, ${share}fr) minmax(0, ${1 - share}fr)` } : undefined}>
       {view === 'split' && <div className="doc-pane"><Editor {...props} /></div>}
@@ -3700,7 +3803,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const mapped = mappable && mapWanted
     return <div key={pane} data-pane={pane} className={'pane' + (pane === focused ? ' is-current' : '') + (many ? ' has-head' : '')} onMouseDown={() => focusPane(pane)}>
       {many && <div className="pane-head">
-        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="unsaved-mark" aria-label="unsaved" />}</span>
+        <span className="pane-name" title={tab?.path}>{tab ? fileName(tab.path) + (tab.diff && !tab.output ? tab.compare ? ' · compare' : ' · diff' : '') : 'Empty pane'}{tab && dirty(tab) && <i className="unsaved-mark" aria-label="unsaved" />}</span>
         <IconButton glyph={X} label="Close pane" onClick={event => { event.stopPropagation(); closePane(pane) }} />
       </div>}
       {tab && outsideBar(tab)}
@@ -3738,7 +3841,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // Re-measured when the order changes too (a restored or dragged tab moves the active one).
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const hints = useMemo(() => tabHints(tabs.map(tab => tab.path)), [tabs.map(tab => tab.path).join('|')])
-  const tabNote = (tab: Tab) => tab.diff ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
+  const tabNote = (tab: Tab) => tab.diff && !tab.output ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
   const tabsOver = useTabOverflow(tabSlider.ref, selected, tabs.map(tab => tab.id).join('|'))
   const showOpenTabs = (from: HTMLElement) => setMenu({ x: 0, y: 0, items: [], panel: onClose => <OpenTabs from={from} selected={selected} tabs={tabs.map(tab => ({ id: tab.id, path: tab.path, note: tabNote(tab), unsaved: dirty(tab) }))}
     onPick={id => { activate(id); requestAnimationFrame(() => editor.current?.focus()) }} onCloseSaved={closeSavedTabs} onClose={onClose} /> })
@@ -3768,7 +3871,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const cards: OverviewCard[] = !overview ? [] : [
     // Every open file is a window, the one you're in first and larger.
     ...[...tabs].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(tab => ({
-      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
+      key: 'tab:' + tab.id, kind: 'file' as const, title: fileName(tab.path) + (tab.diff && !tab.output ? tab.compare ? ' · compare' : ' · diff' : ''), note: tab.id === selected ? 'editing' : dirty(tab) ? 'unsaved' : parentPath(tab.path),
       wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
@@ -3951,11 +4054,17 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (isNotebookPath(path)) takeExternal(path, after, 'agent', true)
       agentWrote(path, before, after)
     },
-    run: async command => {
+    run: async (command, signal) => {
       if (!desktop) return 'Commands run in the Still desktop app.'
       if (!await allowed('run this command', 'Trust and run')) throw new Error('This folder is restricted, so the command didn\u2019t run.')
-      if (remote) return invoke<string>('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command })
-      const result = await invoke<{ code: number | null; stdout: string; stderr: string; timed_out: boolean }>('ai_run_command', { rootPath: workspace.root, commandLine: command, timeoutSecs: 180 })
+      if (signal?.aborted) throw new Error('stopped')
+      const stopId = crypto.randomUUID()
+      const work: Promise<string | { code: number | null; stdout: string; stderr: string; timed_out: boolean }> = remote
+        ? invoke('ssh_command', { id: workspace.remote, root: workspace.root, commandLine: command, stopId })
+        : invoke('ai_run_command', { rootPath: workspace.root, commandLine: command, timeoutSecs: 180, id: stopId })
+      const stop = () => { void (remote ? invoke('ssh_stop_command', { id: workspace.remote, stopId }) : invoke('ai_stop_command', { id: stopId })).catch(notify.fail) }
+      const result = await untilStopped(work, signal, stop)
+      if (typeof result === 'string') return result
       return [result.stdout && 'stdout:\n' + result.stdout, result.stderr && 'stderr:\n' + result.stderr, result.timed_out ? 'Stopped after 3 minutes.' : 'exit code ' + result.code].filter(Boolean).join('\n')
     },
     open: (path, line) => jumpTo({ path, line: line ?? 1 }),
@@ -4028,8 +4137,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <div className={'slot slot-side' + (sideShown ? ' is-open' : '')} aria-hidden={!sideShown || undefined}>
       {sideMounted && <aside className="island side tall" style={{ width: maximized === 'side' ? undefined : workspaceWidth }} aria-label={sideItems.find(item => item.key === shownSide)?.label + ' island'} inert={!sideShown || undefined}>
         <nav className="side-views">
-          <div className="side-tabs" role="tablist" aria-label="Sidebar views">{sideItems.map(item => <button key={item.key} type="button" role="tab" aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
-            onClick={() => showSide(item.key)} data-tip={item.label + ' · ' + mod + '+' + item.keys} aria-label={item.label}>
+          <div className="side-tabs" role="tablist" aria-label="Sidebar views" onKeyDown={event => { tabKeys(event) }}>{sideItems.map((item, index) => <button key={item.key} type="button" role="tab" tabIndex={tabStop(shownSide === item.key, index, sideItems.some(other => other.key === shownSide))} aria-selected={shownSide === item.key} className={shownSide === item.key ? 'is-active' : ''}
+            onClick={() => showSide(item.key)} data-tip={item.label + ' · ' + mod + '+' + item.keys} aria-label={item.label + (item.key === 'git' && status.changes.length > 0 ? ', ' + Math.min(status.changes.length, 99) + ' changed' : '')}>
             <Icon glyph={item.glyph} size={14} />{item.key === 'git' && status.changes.length > 0 && <span className="nav-count">{Math.min(status.changes.length, 99)}</span>}
           </button>)}</div>
           <IconButton glyph={X} label={'Hide the sidebar (' + mod + '+B)'} onClick={() => setSidebar(null)} className="side-close" />
@@ -4058,31 +4167,31 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
       <main className="island main">
         <div className="tab-strip" onDoubleClick={event => { if (event.target === event.currentTarget || (event.target as Element).classList.contains('tab-scroll')) toggleMaximize('editor') }}>
-          <div className="tab-scroll" role="tablist" aria-label="Open files" ref={tabSlider.ref}
+          <div className="tab-scroll" ref={tabSlider.ref}
             onWheel={event => { if (!event.deltaX && !event.shiftKey) event.currentTarget.scrollLeft += event.deltaY }}>
+            <div className="tab-list" role="tablist" aria-label="Open files" onKeyDown={event => { if (tabKeys(event)) stayInTabs.current = true }}>
             {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
               onContextMenu={event => { event.preventDefault(); openTabMenu(event, tab) }}>
-              <button role="tab" type="button" id={'file-tab-' + index} aria-controls="editor-panel" aria-selected={tab.id === selected} className="tab-select"
+              <button role="tab" type="button" id={'file-tab-' + index} aria-controls="editor-panel" aria-selected={tab.id === selected} tabIndex={tabStop(tab.id === selected, index, Boolean(active))} aria-keyshortcuts="Delete" className="tab-select"
+                aria-label={dirty(tab) ? [fileName(tab.path) + tabNote(tab), hints.get(tab.path)].filter(Boolean).join(' ') + ', unsaved' : undefined}
                 title={tab.path} onClick={() => { if (!suppressTabClick.current) activate(tab.id) }}
                 onKeyDown={event => {
                   if (event.key === 'F2' && !tab.diff && !tab.gone) { event.preventDefault(); renameEntry({ path: tab.path, name: fileName(tab.path), directory: false }); return }
-                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-                  event.preventDefault()
-                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowLeft' ? tabs.length - 1 : 1)) % tabs.length
-                  activate(tabs[next].id)
+                  if (event.key === 'Delete') { event.preventDefault(); closeTab(tab, true) }
                 }}>
-                {tab.diff && <Icon glyph={GitCompareArrows} size={13} />}
+                {tab.diff && !tab.output && <Icon glyph={GitCompareArrows} size={13} />}
                 <span>{fileName(tab.path)}{tabNote(tab)}</span>{hints.has(tab.path) && <small className="tab-hint">{hints.get(tab.path)}</small>}
               </button>
               {dirty(tab)
-                // Unsaved: a small square that turns into the close X on hover or keyboard focus (styles.css). Same safe close.
-                ? <button type="button" className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
+                // Unsaved: a small square that turns into the close X on hover (styles.css). Same safe close.
+                ? <button type="button" aria-hidden="true" tabIndex={-1} className="icon-btn tab-close dirty" title={'Unsaved. Close ' + fileName(tab.path)} aria-label={'Unsaved. Close ' + fileName(tab.path)} onClick={() => closeTab(tab)}>
                     <i className="unsaved-mark tab-dot" /><Icon glyph={X} size={12} className="tab-x" />
                   </button>
-                : <IconButton glyph={X} className="tab-close" label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
+                : <IconButton glyph={X} className="tab-close" aria-hidden="true" tabIndex={-1} label={'Close ' + fileName(tab.path)} size={12} onClick={() => closeTab(tab)} />}
             </div>)}
+            </div>
             {tabSlider.bar}
             <IconButton glyph={Plus} className="tab-add" label="Find and open a file" onClick={() => openPalette('')} />
           </div>
@@ -4091,18 +4200,18 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {!active.diff && conflictCount(active.contents) > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
             {remote && <span className="crumb-host" title={workspace.hostName + ':' + workspace.root + '/' + active.path}><Icon glyph={Server} size={12} />{workspace.hostName}</span>}
             {currentSymbol && !active.diff && <button className="crumb-symbol" onClick={() => editor.current?.jump(currentSymbol.line)} title="Jump to the start of this symbol">{currentSymbol.name}</button>}
-            {active.diff && !active.compare && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
+            {active.diff && !active.compare && !active.output && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
             {!active.diff && (cursor.selected ?? 0) > 0 && docView !== 'preview' && <IconButton glyph={Camera} label="Create image of selected code" onClick={captureCode} />}
             {doc && <div className="doc-switch" role="radiogroup" aria-label="Document view">
               <IconButton glyph={PenLine} label="Edit" role="radio" aria-checked={docView === 'edit'} className={docView === 'edit' ? 'is-on' : ''} onClick={() => setDocView('edit')} />
               <IconButton glyph={Columns2} label="Edit and preview side by side" role="radio" aria-checked={docView === 'split'} className={docView === 'split' ? 'is-on' : ''} onClick={() => setDocView('split')} />
               <IconButton glyph={Eye} label={'Preview (' + mod + '+Shift+V)'} role="radio" aria-checked={docView === 'preview'} className={docView === 'preview' ? 'is-on' : ''} onClick={() => setDocView('preview')} />
             </div>}
-            {active.diff && <IconButton glyph={settings.diffLayout === 'split' ? Rows2 : Columns2} label={settings.diffLayout === 'split' ? 'Show inline diff' : 'Show side-by-side diff'}
+            {active.diff && !active.output && <IconButton glyph={settings.diffLayout === 'split' ? Rows2 : Columns2} label={settings.diffLayout === 'split' ? 'Show inline diff' : 'Show side-by-side diff'}
               onClick={() => update({ diffLayout: settings.diffLayout === 'split' ? 'inline' : 'split' })} />}
             {runnable && runArgs[active.path] && <span className="run-args" title="Program arguments">{runArgs[active.path]}</span>}
             {runnable && !remote && <IconButton glyph={Hammer} label={(mode === 'Java' ? 'Compile' : 'Check') + ' active file (' + mod + '+Shift+Enter)'} disabled={Boolean(job) || runningRequest || !jobReady} onClick={() => { void run(true) }} />}
-            {active.diff && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
+            {active.diff && !active.output && <IconButton glyph={Files} label="Open working file" onClick={() => { void openFile(active.path) }} />}
           </div>}
           <MaximizeButton maximized={maximized === 'editor'} className="tab-max" label={(maximized === 'editor' ? 'Restore' : 'Fullscreen') + ' (' + mod + '+Shift+M)'} onClick={() => toggleMaximize('editor')} />
         </div>
@@ -4164,15 +4273,15 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {drawerTabs.map(({ key, label }) => <span key={key} className="drawer-tab">{label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}</span>)}
             {sessionTabs.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} />)}
           </div>
-          {drawerShown.length ? <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref}>
-            {drawerShown.map(({ key, label }) => <button key={key} type="button" role="tab" aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
+          {drawerShown.length ? <div className="drawer-tabs" role="tablist" aria-label="Console views" ref={drawerSlider.ref} onKeyDown={event => { tabKeys(event) }}>
+            {drawerShown.map(({ key, label }) => <button key={key} type="button" role="tab" tabIndex={drawer === key ? 0 : -1} aria-selected={drawer === key} data-slide={drawer === key ? '' : undefined}
               className={'drawer-tab' + (drawer === key ? ' is-active' : '')} onClick={() => showDrawer(key, true)}>
               {label}{key === 'problems' && problems.length > 0 && <span className="nav-count">{Math.min(99, problems.length)}</span>}
             </button>)}
             {drawerSlider.bar}
           </div> : <button type="button" className="more-btn drawer-pick" aria-haspopup="menu" title="Show another panel" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs))}>{drawerTabs[drawerIndex]?.label}<Icon glyph={ChevronDown} size={12} /></button>}
           {drawerShown.length > 0 && drawerShown.length < drawerTabs.length && <button type="button" className="more-btn" aria-haspopup="menu" onClick={event => menuAbove(event.currentTarget, drawerItems(drawerTabs.filter(item => !drawerShown.includes(item))))}>More<Icon glyph={ChevronDown} size={12} /></button>}
-          {sessionTabs.length > 0 && (drawerRow.fit.sessions ? <div className="session-tabs" role="tablist" aria-label="Terminal sessions">
+          {sessionTabs.length > 0 && (drawerRow.fit.sessions ? <div className="session-tabs" role="tablist" aria-label="Terminal sessions" onKeyDown={event => { tabKeys(event) }}>
             {sessions.map(session => <SessionTab key={session.id} session={session} label={sessionLabel(session)} active={session.id === activeSession}
               onPick={() => { setActiveSession(session.id); requestAnimationFrame(() => terminal.current?.focus()) }} onClose={() => { void endSession(session.id) }} />)}
           </div> : <div className="session-tabs"><button type="button" className="more-btn" aria-haspopup="menu" title="Show another terminal" onClick={event => sessionMenu(event.currentTarget)}>
@@ -4201,7 +4310,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           {drawer === 'output' && <Output entries={output} sample={sampleRun}
             onInput={job?.kind === 'run' ? text => { void invoke('job_input', { id: job.id, text }).catch(notify.fail) } : undefined} />}
           {drawer === 'problems' && <Problems items={problems} jump={jumpTo} />}
-          {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
+          {drawer === 'profile' && <ProfilePanel data={profile?.data ?? null} path={profile?.path ?? null} file={active?.path ?? null} memory={profileMemory} onMemory={setProfileMemory} running={profiling} canRun={!profileWhy && !job} why={profileWhy}
             onRun={memory => { void startProfile(memory) }} onOpen={(file, line) => { if (/^([A-Za-z]:)?[\\/]/.test(file)) notify('That function is in ' + file + ', outside the project.'); else jumpTo({ path: file, line }) }} />}
           {drawer === 'tests' && <TestsPanel report={testReport} running={testsRunning} canRun={!testsWhy && !job} why={testsWhy} onRun={runTestsFrom} onJump={jumpToTest} coverage={settings.testCoverage} onCoverage={value => update({ testCoverage: value })}
             onRunId={id => { void runTests(id, id.includes('#') || id.endsWith('.java') || !/\.py(::|$)/.test(id) && testLanguage === 'java' ? 'java' : 'python') }}
@@ -4247,7 +4356,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       {!trusted && <RestrictedStatus onTrust={() => { void trustFolder() }} />}
       {remote ? <button className="status-item" onClick={() => showSide('remote')} title="Connected over SSH">{host ? (host.user ? host.user + '@' : '') + (host.address || host.host) : workspace.hostName}</button>
         : status.branch ? <button className="status-item" onClick={() => showSide('git')} title="Show source control">{status.branch}{status.changes.length > 0 && <span className="status-amber"> · {status.changes.length} changed</span>}</button> : null}
-      <button className="status-item" onClick={() => showDrawer('problems')} aria-label={problemCount + ' errors and ' + warningCount + ' warnings'}>
+      <button className="status-item" onClick={() => showDrawer('problems')}>
         {problemCount} {problemCount === 1 ? 'error' : 'errors'} · {warningCount} {warningCount === 1 ? 'warning' : 'warnings'}
       </button>
       {maximized && <button className="status-item status-strong" onClick={() => setMaximized(null)}>Fullscreen · Esc or {mod}+Shift+M to restore</button>}
@@ -4278,8 +4387,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       onSaveLayout={() => { try { localStorage.setItem('still.layout.custom', JSON.stringify(islands)) } catch { /* ignore */ } notify.done('Saved this layout. Pick it under Layouts as Saved.') }} />}
     {fullView === 'history' && historyFor && <FullView title={'History · ' + fileName(historyFor.path)} project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side history-side">
-        <nav className="side-views" role="tablist" aria-label="History">
-          {(['local', 'commits'] as const).map(kind => <button key={kind} role="tab" aria-selected={historyFor.tab === kind} className={historyFor.tab === kind ? 'is-active' : ''} onClick={() => { setHistoryFor({ ...historyFor, tab: kind }); setHistoryPick(null) }}><span style={{ display: 'inline' }}>{kind === 'local' ? 'Saved versions' : 'Commits'}</span></button>)}
+        <nav className="side-views" role="tablist" aria-label="History" onKeyDown={event => { tabKeys(event) }}>
+          {(['local', 'commits'] as const).map(kind => <button key={kind} role="tab" tabIndex={historyFor.tab === kind ? 0 : -1} aria-selected={historyFor.tab === kind} className={historyFor.tab === kind ? 'is-active' : ''} onClick={() => { setHistoryFor({ ...historyFor, tab: kind }); setHistoryPick(null) }}><span style={{ display: 'inline' }}>{kind === 'local' ? 'Saved versions' : 'Commits'}</span></button>)}
         </nav>
         <div className="history-list">
           {historyFor.tab === 'local' && (historyItems.local.length ? historyItems.local.map(item => <button key={item.id} className={'history-row' + (historyPick?.key === 'local:' + item.id ? ' is-active' : '')}
@@ -4294,8 +4403,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {historyPick ? <>
-          <header className="full-main-head"><b>{historyPick.label}</b><span className="muted">left: that version · right: now</span>
-            <button className="text-btn primary" onClick={() => restoreVersion(historyFor.path, historyPick.before)}>Restore this version</button></header>
+          <div className="full-main-head"><b>{historyPick.label}</b><span className="muted">left: that version · right: now</span>
+            <button className="text-btn primary" onClick={() => restoreVersion(historyFor.path, historyPick.before)}>Restore this version</button></div>
           <div className="full-editor"><Editor key={historyPick.key} path={historyFor.path} text={tabs.find(tab => tab.path === historyFor.path && !tab.diff)?.contents ?? ''}
             diff={{ before: historyPick.before, after: tabs.find(tab => tab.path === historyFor.path && !tab.diff)?.contents ?? '' }} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">Choose a version to compare it with the file as it is now.</p>}
@@ -4307,10 +4416,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         onRestored={(path, from) => { void restoredFile(path, from) }} />
     </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
-      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkout => ownChange(async () => {
-        await checkout()
-        await refreshGit(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
-      })} />
+      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkoutPr} />
     </FullView>}
     {fullView === 'files' && <FullView title="Files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
@@ -4321,7 +4427,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {filePreview ? <>
-          <header className="full-main-head"><b>{filePreview.path}</b><button className="text-btn primary" onClick={() => { setFullView(null); void openFile(filePreview.path) }}>Open in editor</button></header>
+          <div className="full-main-head"><b>{filePreview.path}</b><button className="text-btn primary" onClick={() => { setFullView(null); void openFile(filePreview.path) }}>Open in editor</button></div>
           <div className="full-editor"><Editor key={filePreview.path} path={filePreview.path} text={filePreview.text} readOnly options={{ ...editorOptions, changes: false, errors: false }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">Choose a file to preview it here. Open it in the editor when you want to change it.</p>}
       </div>
@@ -4353,8 +4459,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       </div>
       <div className="full-main">
         {gitPreview ? <>
-          <header className="full-main-head"><b>{gitPreview.path}</b><span className="muted">{gitPreview.staged ? 'Staged changes' : 'Working tree'}</span>
-            <button className="text-btn" onClick={() => { setFullView(null); void openFile(gitPreview.path) }}>Open file</button></header>
+          <div className="full-main-head"><b>{gitPreview.path}</b><span className="muted">{gitPreview.staged ? 'Staged changes' : 'Working tree'}</span>
+            <button className="text-btn" onClick={() => { setFullView(null); void openFile(gitPreview.path) }}>Open file</button></div>
           <div className="full-editor"><Editor key={gitPreview.path + gitPreview.staged} path={gitPreview.path} text={gitPreview.diff.after} diff={gitPreview.diff} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">{status.changes.length ? 'Choose a change to see what is different.' : 'Nothing has changed since the last commit.'}</p>}
       </div>
@@ -4437,10 +4543,10 @@ function FullView({ title, project, onClose, children }: { title: string; projec
     return () => removeEventListener('keydown', key)
   }, [onClose])
   return <div ref={root} className="graph-view full-view" role="dialog" aria-label={title} tabIndex={-1}>
-    <header className="graph-head">
+    <div className="graph-head">
       <span className="graph-crumbs"><b>Still</b><i>/</i>{project}<i>/</i>{title}</span>
       <button className="quiet-link" onClick={onClose}>Esc to return</button>
-    </header>
+    </div>
     <div className="full-body">{children}</div>
   </div>
 }

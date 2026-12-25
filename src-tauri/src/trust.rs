@@ -501,7 +501,7 @@ mod tests {
             let _ = block_on(crate::check::check_python(path.clone(), "import os\n".into(), Some("a.py".into()), Some(true)));
             let _ = block_on(crate::tools::tools_status(Some(path.clone())));
             for file in ["a.py", "a.ts", "a.rs"] { let _ = block_on(crate::tools::format_code(path.clone(), file.into(), "x = 1\n".into(), None)); }
-            let _ = block_on(crate::ai::ai_run_command(path.clone(), format!("echo assistant >> '{}'", ran.display()), None));
+            let _ = block_on(crate::ai::ai_run_command(path.clone(), format!("echo assistant >> '{}'", ran.display()), None, None));
         };
         open();
         assert_eq!(fs::read_to_string(&ran).unwrap_or_default(), "");

@@ -247,7 +247,7 @@ test.describe('desktop', () => {
     await expect(row(page, 'new.txt')).toBeVisible()
   }
   const called = (page: Page, command: string) => page.evaluate(command => window.log.filter(item => item[0] === command).map(item => item[1]), command)
-  const openGit = (page: Page) => page.getByRole('tab', { name: 'Git', exact: true }).click()
+  const openGit = (page: Page) => page.getByRole('tab', { name: /^Git\b/ }).click()
 
   test('a file and its tab offer the same history', async ({ page }) => {
     await start(page)
