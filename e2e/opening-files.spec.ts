@@ -3,6 +3,11 @@ import { content, disk, expectText, held, start, tab, typeAtEnd } from './deskto
 
 // Opening files that aren't there or take long, and saving ones that can't be changed.
 
+/** A notification with this text. (It's also read out, from an element of its own.) */
+const said = (page: Page, text: string) => page.locator('p').filter({ hasText: text })
+
+const toasts = (page: Page) => page.locator('.toast')
+
 /** Opens the history of a file that isn't open, with one kept version, and picks that version. */
 async function pickVersion(page: Page) {
   await page.evaluate(() => { window.disk['c.py'] = 'now = 1\n'; window.kept = ['before = 1\n'] })
@@ -20,9 +25,9 @@ test('an earlier version is restored however long its file takes to open', async
   await restore(page)
   await held(page, 'read_file_checked')
   await page.waitForTimeout(600)
-  await expect(page.getByText('Restored the earlier version')).toHaveCount(0)
+  await expect(said(page, 'Restored the earlier version')).toHaveCount(0)
   await page.evaluate(() => window.release('read_file_checked'))
-  await expect(page.getByText('Restored the earlier version')).toBeVisible()
+  await expect(said(page, 'Restored the earlier version')).toBeVisible()
   await expectText(page, 'before = 1\n')
   expect((await disk(page))['c.py']).toBe('now = 1\n')
   await content(page).click()
@@ -35,8 +40,8 @@ test('a version whose file cannot be opened is not called restored', async ({ pa
   await pickVersion(page)
   await page.evaluate(() => window.fail('read_file_checked', 'Access was denied.'))
   await restore(page)
-  await expect(page.getByText('Access was denied.')).toBeVisible()
-  await expect(page.getByText('Restored the earlier version')).toHaveCount(0)
+  await expect(said(page, 'Access was denied.')).toBeVisible()
+  await expect(said(page, 'Restored the earlier version')).toHaveCount(0)
   await expect(tab(page, 'c.py')).toHaveCount(0)
 })
 
@@ -44,7 +49,7 @@ test('a link to a file that is not there says so and opens nothing', async ({ pa
   await start(page, {}, { 'b.py': 'bravo = 1\n', 'notes.md': '[gone](docs/gone.md) and [here](b.py)\n' }, null)
   await page.keyboard.press('Control+Shift+v')
   await page.locator('.preview a, .doc-preview a').filter({ hasText: 'gone' }).first().click()
-  await expect(page.getByText('This link leads to “docs/gone.md”, which isn’t in the project.')).toBeVisible()
+  await expect(said(page, 'This link leads to “docs/gone.md”, which isn’t in the project.')).toBeVisible()
   await expect(page.locator('.tab')).toHaveCount(2)
   await page.locator('.preview a, .doc-preview a').filter({ hasText: 'here' }).first().click()
   await expect(tab(page, 'b.py')).toHaveClass(/is-active/)
@@ -54,11 +59,9 @@ test('auto save says once that a file cannot be saved, and what was typed stays'
   await start(page, { autoSave: 'delay' })
   await page.evaluate(() => window.fail('save_file', 'This file is read-only, so it wasn’t saved.'))
   await typeAtEnd(page, 'x')
-  await expect(page.getByText('This file is read-only')).toHaveCount(1)
-  await page.locator('.toast, .notice').filter({ hasText: 'read-only' }).getByRole('button').last().click().catch(() => {})
-  await page.keyboard.press('Escape')
+  await expect(toasts(page).filter({ hasText: 'This file is read-only' })).toHaveCount(1)
   await typeAtEnd(page, 'y')
   await page.waitForTimeout(2500)
   await expectText(page, 'alpha = 1\nxy')
-  expect(await page.getByText('This file is read-only').count()).toBeLessThanOrEqual(1)
+  expect(await toasts(page).filter({ hasText: 'This file is read-only' }).count()).toBeLessThanOrEqual(1)
 })
