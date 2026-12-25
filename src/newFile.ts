@@ -1,5 +1,5 @@
 // The New file window's rules: which type a name is, what each type can start with, and what the
-// typed path means. Kept apart from the window (NewFile.tsx) so they can be tested alone.
+// typed path means. Kept apart from the window (NewFileWindow.tsx) so they can be tested alone.
 import { type Entry, fileName, fileTemplate, type FileStart } from './bridge'
 
 export interface FileType { name: string; ending: string; starts?: { id: FileStart; label: string }[] }

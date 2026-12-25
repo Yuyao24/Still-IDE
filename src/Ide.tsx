@@ -44,7 +44,7 @@ import { Explorer, PackagesPanel, Palette, SourceControl, isVirtual, symbolsFor,
 import { HostDialog, OpenRemoteDialog, RemotePanel, blankHost } from './Remote'
 import { SearchPanel } from './Search'
 import { BranchMenu } from './BranchMenu'
-import { NewFileWindow } from './NewFile'
+import { NewFileWindow } from './NewFileWindow'
 import { copyName, ignoreLine } from './newFile'
 import { changeMenu, fileMenu, grouped, tabMenu, type FileActions } from './menus'
 import type { SettingsSection } from './SettingsView'
