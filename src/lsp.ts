@@ -1,6 +1,7 @@
 // Language servers in the editor: completion, hover, signature help, go to definition, find
 // references, rename and diagnostics from Pyright, jdtls, typescript-language-server and others.
 // The Rust side starts the server and passes messages; @codemirror/lsp-client speaks the protocol.
+import DOMPurify from 'dompurify'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -171,16 +172,10 @@ export interface Server { id: string; name: string; language: string; client: LS
   filesChanged: (changes: { path: string; type: 'created' | 'changed' | 'deleted' }[]) => void
 }
 
-function sanitize(html: string) {
-  const template = document.createElement('template')
-  template.innerHTML = html
-  for (const node of template.content.querySelectorAll('script, style, iframe, object, embed, link, meta, form')) node.remove()
-  for (const node of template.content.querySelectorAll('*')) {
-    for (const attribute of [...node.attributes]) {
-      if (/^on/i.test(attribute.name) || (/^(href|src)$/i.test(attribute.name) && /^\s*javascript:/i.test(attribute.value))) node.removeAttribute(attribute.name)
-    }
-  }
-  return template.innerHTML
+/** What a language server sends for a hover or a completion, made safe to show. */
+export function sanitize(html: string) {
+  // Documentation is text, code and links: nothing that could load, send or restyle anything.
+  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_TAGS: ['style', 'form', 'input', 'button', 'select', 'textarea', 'img', 'audio', 'video', 'source', 'picture'], FORBID_ATTR: ['style'] })
 }
 
 /** Starts (or reuses) the server for a language. Resolves to null when none is installed. */

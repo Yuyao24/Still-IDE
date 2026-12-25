@@ -88,6 +88,11 @@ export const notices = {
     const ids = new Set(over.map(item => item.id))
     set({ shown: state.shown.filter(id => !ids.has(id)), list: state.list.map(item => ids.has(item.id) ? { ...item, actions: [], about: undefined, seen: true } : item) })
   },
+  /** The person went elsewhere: it isn't in the way there, and stays in the list. */
+  leave(about: string) {
+    const ids = new Set(state.list.filter(item => item.about === about).map(item => item.id))
+    if (state.shown.some(id => ids.has(id))) set({ shown: state.shown.filter(id => !ids.has(id)) })
+  },
   /** The project closed: what the notices offered can't be done any more. */
   retire() { if (state.list.some(item => item.actions.length)) set({ list: state.list.map(item => item.actions.length ? { ...item, actions: [], about: undefined } : item) }) },
   /** Whether a failure about this was reported and isn’t over. */

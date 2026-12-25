@@ -77,6 +77,8 @@ export interface DialogState {
   input?: string
   placeholder?: string
   inputLabel?: string
+  /** The input may stay empty. */
+  optional?: boolean
   label: string
   danger?: boolean
   action: (value: string) => void
@@ -90,9 +92,10 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
   const [value, setValue] = useState(dialog.input ?? '')
   const form = useRef<HTMLFormElement>(null)
   useEffect(() => { const node = form.current; return () => returnFocus(node) }, [])
+  const unfilled = dialog.input !== undefined && !dialog.optional && !value.trim()
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (dialog.input !== undefined && !value.trim()) return
+    if (unfilled) return
     close()
     dialog.action(value.trim())
   }
@@ -111,7 +114,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
         <div className="mt-3 flex justify-end gap-2">
           <button type="button" className="text-btn" onClick={close} autoFocus={dialog.input === undefined}>Cancel</button>
           {dialog.secondary && <button type="button" className="text-btn" onClick={() => { close(); dialog.secondary!.action() }}>{dialog.secondary.label}</button>}
-          <button type="submit" className={'text-btn primary' + (dialog.danger ? ' danger' : '')} disabled={dialog.input !== undefined && !value.trim()}>
+          <button type="submit" className={'text-btn primary' + (dialog.danger ? ' danger' : '')} disabled={unfilled}>
             {dialog.danger && <Icon glyph={Trash2} size={13} />}{dialog.label}
           </button>
         </div>

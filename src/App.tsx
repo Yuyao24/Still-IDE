@@ -189,7 +189,8 @@ export default function App() {
     query.addEventListener('change', change)
     return () => query.removeEventListener('change', change)
   }, [])
-  // This is an app, not a web page: no reload keys, no print dialog, and no browser menu outside text.
+  // This is an app, not a web page: no reload keys, no print dialog, and no browser menu (it can go back or reload)
+  // where nothing can be typed. Text that can only be read has Still's own (textMenu.ts).
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
       const key = event.key.toLowerCase()
@@ -198,7 +199,7 @@ export default function App() {
     }
     const menu = (event: MouseEvent) => {
       const target = event.target as Element | null
-      if (event.defaultPrevented || target?.closest('input, textarea, [contenteditable="true"], .cm-content, .xterm, .console-scroll, .doc-preview')) return
+      if (event.defaultPrevented || target?.closest('input, textarea, [contenteditable="true"]')) return
       event.preventDefault()
     }
     addEventListener('keydown', keys)

@@ -265,7 +265,7 @@ struct PromptEvent {
 
 /// 32 bytes from the operating system's secure random source (through `ring`), as 64 lowercase
 /// hex characters. None if the system can't provide randomness: callers then fail closed.
-fn random_token() -> Option<String> {
+pub(crate) fn random_token() -> Option<String> {
     use ring::rand::SecureRandom;
     use std::fmt::Write as _;
     let mut bytes = [0u8; 32];
@@ -280,7 +280,7 @@ fn random_token() -> Option<String> {
 
 /// Constant-time comparison of a presented token with the expected one. The length is public (a
 /// token is always 64 characters); an empty expected token never matches.
-fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
+pub(crate) fn tokens_match(given: &[u8], expected: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     !expected.is_empty() && given.len() == expected.len() && bool::from(given.ct_eq(expected))
 }
@@ -1131,6 +1131,11 @@ mod destination_tests {
         assert_eq!(super::env_prefix(Some(text), false).as_str(), expected);
         assert!(super::env_prefix(Some(text), true).starts_with("if [ -f .env ]"));
         assert_eq!(super::env_prefix(None, false).as_str(), "");
+        // The rules of `env_file`: comments after a value, and quoted values over several lines.
+        assert_eq!(
+            super::env_prefix(Some("A=\"x y\" # note\nB='1' # it's one\nC=z # note\nD=\"C:\\new\"\nE=\"one\ntwo\"\nF=\"a\\nb\""), false).as_str(),
+            "export A='x y' B='1' C='z' D='C:\\new' E='one\ntwo' F='a\nb'; "
+        );
         // Worst cases for the buffer size: many tiny lines, and values made only of quotes.
         for text in [
             "A=\n".repeat(200),
@@ -2578,8 +2583,6 @@ pub fn ssh_debug_start(
     })
 }
 
-/// Shell lines that set a run's environment on the server: the project's .env file (optional) and
-/// the run configuration's NAME=value lines.
 /// Joins parts into one buffer allocated at its final size (no reallocation, so no stray copy of a
 /// part that holds variables); zeroed when dropped.
 fn joined(parts: &[&str]) -> zeroize::Zeroizing<String> {
@@ -2594,6 +2597,8 @@ fn joined(parts: &[&str]) -> zeroize::Zeroizing<String> {
     text
 }
 
+/// Shell lines that set a run's environment on the server: the project's .env file (optional, read
+/// by the server's own shell) and the run configuration's NAME=value lines.
 fn env_prefix(env: Option<&str>, dotenv: bool) -> zeroize::Zeroizing<String> {
     const DOTENV: &str = "if [ -f .env ]; then set -a; . ./.env; set +a; fi; ";
     let env = env.unwrap_or("");
@@ -2605,27 +2610,17 @@ fn env_prefix(env: Option<&str>, dotenv: bool) -> zeroize::Zeroizing<String> {
         prefix.push_str(DOTENV);
     }
     let mut first = true;
-    for line in env.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    // Read as the variables of a run on this computer are.
+    for (name, value) in crate::env_file::parse(env) {
+        let value = zeroize::Zeroizing::new(value);
+        // A shell can't take a name that starts with a digit, and would run nothing at all.
+        if name.starts_with(|char: char| char.is_ascii_digit()) {
             continue;
         }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        let name = name.trim().trim_start_matches("export ").trim();
-        let valid = !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !name.starts_with(|c: char| c.is_ascii_digit());
-        if !valid {
-            continue;
-        }
-        let value = value.trim();
-        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
         prefix.push_str(if first { "export " } else { " " });
         first = false;
         // The same quoting as `quote`, written straight into the buffer.
-        prefix.push_str(name);
+        prefix.push_str(&name);
         prefix.push_str("='");
         for char in value.chars() {
             if char == '\'' {
