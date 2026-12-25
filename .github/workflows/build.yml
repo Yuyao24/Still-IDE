@@ -157,7 +157,7 @@ jobs:
       - name: Stop and time limit tests (macOS)
         if: runner.os == 'macOS'
         working-directory: src-tauri
-        run: cargo test --locked -- process_tree command_tests terminal::
+        run: cargo test --locked -- process_tree command_tests terminal
 
       # macOS: a temporary, unlocked keychain for the real-store run-variable tests, so they run
       # instead of skipping. The previous keychain list and default are saved first and restored by
