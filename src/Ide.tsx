@@ -6,7 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { Terminal as Xterm } from '@xterm/xterm'
 import {
   Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CodeXml, Columns2, Copy, FilePlus2, Files, FolderOpen, FolderPlus,
-  FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, House, Moon, Package,  Pencil, Play, Plus,
+  FolderSearch, GitBranch, GitCompareArrows, GitPullRequestArrow, Hammer, History, House, Moon, Package,  Pencil, Play, Plus,
   RefreshCw, Rows2, Search, Server, Settings2, Square, SquareTerminal, Sun, TerminalSquare, Trash2, WrapText, X,
   Camera, Eye, PenLine, LayoutGrid, Maximize2, Minimize2, Network, BookOpen, Sparkles, Bug, FlaskConical, ArrowLeftRight, AlignLeft, Flame, Wand2, Database as DatabaseIcon, FileText,
 } from 'lucide-react'
@@ -25,6 +25,7 @@ import { RunConfigDialog } from './RunConfig'
 import { RETRY_ONCE, RUN_ALLOWED, blockMessage, envWarning, finishClaim, forgetPendingState, legacyProof, readArgs, refusalCode, removeLegacyPath, resolveLaunch, writeArgs, type LaunchRequest } from './runEnv'
 import { Notebook } from './Notebook'
 import { PullRequests } from './PullRequests'
+import { DeletedFiles } from './DeletedFiles'
 import { GitGraph } from './GitGraph'
 import { MergeEditor, conflictCount } from './MergeEditor'
 import { spellHook } from './spell'
@@ -305,7 +306,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [resizing, setResizing] = useState(false)
   const [overview, setOverview] = useState(false)
   // Fullscreen Files and Git (opened from the overview, like the journal and the canvas).
-  const [fullView, setFullView] = useState<'files' | 'git' | 'history' | 'pulls' | 'graph' | 'merge' | null>(null)
+  const [fullView, setFullView] = useState<'files' | 'git' | 'history' | 'deleted' | 'pulls' | 'graph' | 'merge' | null>(null)
   const [mergeFor, setMergeFor] = useState<string | null>(null)
   // History of one file: versions kept on each save (local) and the commits that changed it.
   const [historyFor, setHistoryFor] = useState<{ path: string; tab: 'local' | 'commits' } | null>(null)
@@ -1388,6 +1389,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     return path ? workspace.root.replace(/[\\/]$/, '') + separator + path.split('/').join(separator) : workspace.root
   }
 
+  const keepsDeleted = desktop && !remote && !workspace.file && !workspace.sample
   function explorerMenu(event: ReactMouseEvent, entry: Entry | null) {
     const folder = entry ? (entry.directory ? entry.path : parentPath(entry.path)) : ''
     const items: MenuEntry[] = []
@@ -1399,6 +1401,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         { label: 'Rename…', icon: Pencil, shortcut: 'F2', action: () => renameEntry(entry) },
         { label: remote ? 'Delete' : 'Move to trash', icon: Trash2, shortcut: 'Del', danger: true, action: () => deleteEntry(entry) })
     }
+    if (!entry && keepsDeleted) items.push({ label: 'Deleted files…', icon: History, action: () => setFullView('deleted') })
     items.push('separator',
       { label: 'Copy path', icon: Copy, action: () => copyText(remote ? (workspace.root + '/' + (entry?.path ?? '')).replace(/\/$/, '') : absolute(entry?.path ?? '')) },
       ...(entry ? [{ label: 'Copy relative path', icon: Copy, action: () => copyText(entry.path) }] : []))
@@ -1532,6 +1535,19 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (active?.path === path) requestAnimationFrame(apply)
     else void openFile(path).then(() => setTimeout(apply, 350))
     notify(isNotebookPath(path) ? 'Restored the earlier version in the notebook. Save to keep it.' : 'Restored the earlier version in the editor. Save to keep it, or undo to go back.')
+  }
+
+  /** A deleted file is back: shown in the tree and opened. */
+  async function restoredFile(path: string, from: string) {
+    setFullView(null)
+    const folders: string[] = []
+    for (let parent = parentPath(path); parent; parent = parentPath(parent)) folders.push(parent)
+    setExpanded(previous => new Set([...previous, ...folders]))
+    void refreshFiles(new Set([...latest.current.expanded, ...folders]))
+    void refreshGit()
+    reloadFromDisk()
+    await openFile(path)
+    notify(path === from ? fileName(path) + ' is back in ' + (parentPath(path) || workspace.name) + '.' : fileName(from) + ' was restored as ' + path + '.')
   }
 
   function searchFor(query: string) {
@@ -2900,6 +2916,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     { id: 'folder', label: 'Open folder', shortcut: mod + '+O', icon: FolderOpen, action: chooseFolder },
     { id: 'open-file', label: 'Open a single file', shortcut: mod + '+Shift+O', icon: FileText, action: chooseFile },
     ...(workspace.file ? [{ id: 'whole-folder', label: 'Open this file’s folder as a project', icon: FolderOpen, action: openFolderAsProject }] : []),
+    ...(keepsDeleted ? [{ id: 'deleted-files', label: 'Deleted files…', icon: History, action: () => setFullView('deleted') }] : []),
     { id: 'symbols', label: 'Go to symbol in project', shortcut: mod + '+T', icon: Search, action: () => openPalette('#') },
     ...(!remote ? [
       { id: 'stash', label: 'Git: stash changes', icon: GitBranch, action: stashChanges },
@@ -3662,6 +3679,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             diff={{ before: historyPick.before, after: tabs.find(tab => tab.path === historyFor.path && !tab.diff)?.contents ?? '' }} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>
         </> : <p className="full-empty">Choose a version to compare it with the file as it is now.</p>}
       </div>
+    </FullView>}
+    {fullView === 'deleted' && <FullView title="Deleted files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
+      <DeletedFiles rootPath={workspace.root} project={workspace.name} options={editorOptions} notify={notify} ask={setDialog}
+        tab={path => { const tab = tabsRef.current.find(tab => tab.path === path && !tab.diff); return { unsaved: Boolean(tab && dirty(tab)), sensitive: Boolean(tab?.everSensitive) } }}
+        onRestored={(path, from) => { void restoredFile(path, from) }} />
     </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckedOut={() => { void refreshGit(); void refreshFiles() }} />

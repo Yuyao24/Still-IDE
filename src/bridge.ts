@@ -515,11 +515,17 @@ export const protectedCopies = {
   remove: (confirm: string) => invoke<number>('quarantine_delete', { confirm }),
 }
 
+/** A deleted file with its saved versions, the latest first. `deleted` is null when it wasn't deleted in Still. */
+export interface DeletedFile { path: string; deleted: number | null; versions: { id: string; time: number; size: number }[] }
+
 export const history = {
   /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
   save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
+  deleted: (rootPath: string) => invoke<DeletedFile[]>('history_deleted', { rootPath }),
+  /** Puts a version back as the file `to`. False, changing nothing, when `to` is taken and `replace` is off. */
+  restore: (rootPath: string, path: string, id: string, to: string, replace: boolean, everSensitive: boolean) => invoke<boolean>('history_restore', { rootPath, path, id, to, replace, everSensitive }),
   blame: async (rootPath: string, path: string, contents?: string): Promise<BlameLine[]> => desktop ? invoke('git_blame', { rootPath, path, contents: contents ?? null }) : [],
   fileLog: async (rootPath: string, path: string): Promise<FileCommit[]> => desktop ? invoke('git_file_log', { rootPath, path }) : [],
   showAt: (rootPath: string, rev: string, path: string) => invoke<string>('git_show_at', { rootPath, rev, path }),

@@ -11,6 +11,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,6 +23,8 @@ const KEEP_PER_FILE: usize = 100;
 /// In each file's history folder: the project folder and the file's path (in folders older versions of
 /// Still made, every path saved into it: see `mangle`).
 pub(crate) const META: &str = "meta.json";
+/// In the history folder of a file deleted in Still: when, in milliseconds.
+const DELETED: &str = "deleted";
 
 /// The name of a project's history folder: a hash of the project folder as the editor wrote it.
 pub(crate) fn hash_root(root_path: &str) -> String {
@@ -89,7 +92,7 @@ fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|time| ti
 
 #[derive(Serialize)]
 pub struct Version {
-    id: String,
+    pub(crate) id: String,
     time: u64,
     size: u64,
 }
@@ -255,7 +258,7 @@ fn carry(base: &Path, root_path: &str, old: &str, new: &str, list: Vec<(u128, Pa
         fs::rename(file, dir.join(format!("{stamp}.txt"))).map_err(err)?;
     }
     for left in homes(base, root_path).into_iter().map(|project| project.join(key(old))).filter(|left| *left != dir && versions(left).is_empty()) {
-        let _ = fs::remove_file(left.join(META));
+        for name in [META, DELETED] { let _ = fs::remove_file(left.join(name)); }
         let _ = fs::remove_dir(left);
     }
     Ok(())
@@ -271,12 +274,124 @@ pub(crate) fn renaming(app: &AppHandle, root_path: &str, from: &str, to: &str, r
     }
 }
 
+/// Deletes a project file or folder with `delete`, and notes when in the history of each file in it.
+/// Trouble with the note never stops the deletion.
+pub(crate) fn delete_in(base: &Path, root_path: &str, path: &str, delete: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _turn = turn();
+    let path = tidy(root_path, path)?;
+    let found: Vec<String> = recorded(base, root_path, &path).into_iter()
+        .filter(|path| !protected(root_path, path) && !copies(base, root_path, path).is_empty()).collect();
+    delete()?;
+    for path in found {
+        if let Ok(dir) = make_folder(base, root_path, &path) {
+            let _ = quarantine::write_private(&dir.join(DELETED), now_ms().to_string().as_bytes(), false);
+        }
+    }
+    Ok(())
+}
+
+/// `delete_in` for the app (see `renaming`).
+pub(crate) fn deleting(app: &AppHandle, root_path: &str, path: &str, delete: impl FnOnce() -> Result<()>) -> Result<()> {
+    let gate = quarantine::gate(app);
+    let guard = gate.shared();
+    match base(app) {
+        Ok(base) if guard.is_ok() => delete_in(&base, root_path, path, delete),
+        _ => delete(),
+    }
+}
+
+/// A deleted file that has saved copies.
+#[derive(Serialize)]
+pub struct Deleted {
+    pub(crate) path: String,
+    /// When it was deleted in Still; None when it went some other way (a terminal, another branch).
+    pub(crate) deleted: Option<u64>,
+    pub(crate) versions: Vec<Version>,
+}
+
+/// The project's deleted files with copies from the last week, or deleted in Still in that time; the
+/// latest first. A file deleted in Still stays listed when a newer one has its name, with the versions
+/// from before; not when that is the same file brought back some other way. Never protected files.
+pub(crate) fn deleted_in(base: &Path, root_path: &str) -> Result<Vec<Deleted>> {
+    let project = root(root_path)?;
+    let cutoff = now_ms().saturating_sub(Duration::from_secs(KEEP_DAYS * 86_400).as_millis());
+    let mut seen = std::collections::HashSet::new();
+    let mut list = Vec::new();
+    for folder in homes(base, root_path).iter().filter_map(|home| fs::read_dir(home).ok()).flatten().flatten() {
+        for path in quarantine::read_meta(&folder.path()).map(|(_, paths)| paths).unwrap_or_default() {
+            let Ok(path) = tidy(root_path, &path) else { continue };
+            if !seen.insert(path.clone()) || protected(root_path, &path) { continue }
+            let mut versions = copies(base, root_path, &path);
+            let noted = homes(base, root_path).iter()
+                .filter_map(|home| fs::read_to_string(home.join(key(&path)).join(DELETED)).ok()?.parse::<u128>().ok()).max();
+            let deleted = match fs::symlink_metadata(project.join(&path)) {
+                // A note older than the newest copy is from an earlier deletion.
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    noted.filter(|time| versions.first().is_some_and(|(newest, _)| time >= newest)),
+                // One that can't be looked at isn't called deleted.
+                Err(_) => continue,
+                Ok(_) => {
+                    let Some(time) = noted else { continue };
+                    versions.retain(|(stamp, _)| *stamp <= time);
+                    let now = fs::read_to_string(project.join(&path)).map(|text| plain(&text)).ok();
+                    if now.is_some_and(|now| versions.iter().any(|(_, file)| fs::read_to_string(file).is_ok_and(|text| plain(&text) == now))) { continue }
+                    noted
+                }
+            };
+            let Some(newest) = versions.first().map(|(stamp, _)| *stamp) else { continue };
+            if deleted.unwrap_or(newest) < cutoff { continue }
+            list.push(Deleted { path, deleted: deleted.map(|time| time as u64), versions: described(versions) });
+        }
+    }
+    list.sort_by_key(|file| std::cmp::Reverse(file.deleted.unwrap_or(file.versions[0].time)));
+    Ok(list)
+}
+
+/// Text as the editor holds it, whatever its line endings on disk.
+fn plain(text: &str) -> String { text.replace("\r\n", "\n").replace('\r', "\n") }
+
+/// Puts version `id` of `path` back as the file `to`, making its folders again. Returns false, changing
+/// nothing, when `to` is taken; with `replace`, its text is kept in its own history first, or it stays.
+pub(crate) fn restore_in(base: &Path, root_path: &str, path: &str, id: &str, to: &str, replace: bool, ever_sensitive: bool) -> Result<bool> {
+    let text = read_in(base, root_path, path, id)?;
+    crate::write_lock::with_project_writes(|held| {
+        let full = root(root_path)?.join(relative(to)?);
+        if fs::symlink_metadata(&full).is_ok() {
+            if !replace { return Ok(false) }
+            let to = &tidy(root_path, to)?;
+            let current = plain(&fs::read_to_string(crate::workspace::resolve(&root(root_path)?, to)?).map_err(err)?);
+            save_in(base, root_path, to, &current, ever_sensitive)?;
+            let kept = !ever_sensitive && copies(base, root_path, to).first().is_some_and(|(_, file)| fs::read_to_string(file).is_ok_and(|kept| plain(&kept) == current));
+            if !kept { return Err("The file there now can't be kept in local history, so it wasn't replaced.".into()) }
+            crate::workspace::save_locked(held, root_path, to, text.clone(), &current)?;
+        } else {
+            crate::workspace::create_file(root_path.into(), to.into())?;
+            if let Err(error) = crate::workspace::save_locked(held, root_path, to, text.clone(), "") {
+                let _ = fs::remove_file(&full);
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }).inspect(|done| {
+        if !done { return }
+        // The file is back: its latest version is this one, and it's no longer deleted.
+        let _ = save_in(base, root_path, to, &text, ever_sensitive);
+        if let (Ok(path), Ok(to)) = (tidy(root_path, path), tidy(root_path, to)) {
+            if path == to { for home in homes(base, root_path) { let _ = fs::remove_file(home.join(key(&path)).join(DELETED)); } }
+        }
+    })
+}
+
+fn described(copies: Vec<(u128, PathBuf)>) -> Vec<Version> {
+    copies.into_iter().map(|(stamp, file)| Version {
+        id: stamp.to_string(), time: stamp as u64, size: fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0),
+    }).collect()
+}
+
 /// The saved copies of a file, newest first; none for protected files.
 pub(crate) fn list_in(base: &Path, root_path: &str, path: &str) -> Result<Vec<Version>> {
     if protected(root_path, path) { return Ok(Vec::new()) }
-    Ok(copies(base, root_path, &tidy(root_path, path)?).into_iter().map(|(stamp, file)| Version {
-        id: stamp.to_string(), time: stamp as u64, size: fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0),
-    }).collect())
+    Ok(described(copies(base, root_path, &tidy(root_path, path)?)))
 }
 
 pub(crate) fn read_in(base: &Path, root_path: &str, path: &str, id: &str) -> Result<String> {
@@ -303,6 +418,22 @@ pub async fn history_save(app: AppHandle, root_path: String, path: String, conte
 pub async fn history_list(app: AppHandle, root_path: String, path: String) -> Result<Vec<Version>> {
     let (base, gate) = (base(&app)?, quarantine::gate(&app));
     tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; list_in(&base, &root_path, &path) }).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn history_deleted(app: AppHandle, root_path: String) -> Result<Vec<Deleted>> {
+    let (base, gate) = (base(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || { let _guard = gate.shared()?; deleted_in(&base, &root_path) }).await.map_err(err)?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn history_restore(app: AppHandle, root_path: String, path: String, id: String, to: String, replace: bool, ever_sensitive: bool) -> Result<bool> {
+    let (base, gate) = (base(&app)?, quarantine::gate(&app));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = gate.shared()?;
+        restore_in(&base, &root_path, &path, &id, &to, replace, ever_sensitive)
+    }).await.map_err(err)?
 }
 
 #[tauri::command]

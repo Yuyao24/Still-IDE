@@ -175,7 +175,7 @@ pub fn save_file(
     crate::write_lock::with_project_writes(|held| save_locked(held, &root_path, &path, contents, &previous))
 }
 
-fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
+pub(crate) fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
     let full = resolve(&root(root_path)?, path)?;
     let on_disk = fs::read_to_string(&full).map_err(err)?;
     if on_disk.replace("\r\n", "\n").replace('\r', "\n") != previous {
@@ -282,17 +282,17 @@ pub(crate) fn rename_item(root_path: &str, from: &str, to: &str) -> Result<()> {
     fs::rename(source, target).map_err(err)
 }
 
-/// Deleting moves the item to the system trash, so it can be restored.
+/// Deleting moves the item to the system trash, so it can be restored. Its local history notes when.
 #[tauri::command]
-pub async fn delete_path(root_path: String, path: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn delete_path(app: tauri::AppHandle, root_path: String, path: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::history::deleting(&app, &root_path, &path, || {
         let base = root(&root_path)?;
         let target = resolve(&base, &path)?;
         if target == base {
             return Err("The workspace folder itself cannot be deleted here.".into());
         }
         trash::delete(target).map_err(err)
-    })
+    }))
     .await
     .map_err(err)?
 }
