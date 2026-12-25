@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { overlayOpen } from './ui'
 
-export interface OverviewCard { key: string; title: string; note?: string; wide?: boolean; hidden?: boolean; current?: boolean; full?: boolean; fullLabel?: string; body: ReactNode; code?: string; kind?: 'file' | 'tool' }
+export interface OverviewCard { key: string; title: string; note?: string; wide?: boolean; hidden?: boolean; current?: boolean; full?: boolean; body: ReactNode; code?: string; kind?: 'file' | 'tool' }
 export interface OverviewSpace { id: string; label: string; kind: 'home' | 'project' | 'server'; current?: boolean; preview?: string[] }
 export interface OverviewLayout { id: string; label: string }
 
@@ -118,7 +118,7 @@ export function Overview(props: Props) {
         <span className="ov-card-body">{card.code !== undefined ? <pre dangerouslySetInnerHTML={{ __html: card.code }} /> : card.body}</span>
       </button>
       <span className="ov-label">{card.title}</span>
-      {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>{card.fullLabel ?? 'Fullscreen'}</button>}
+      {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>Fullscreen</button>}
     </div>
   }
 

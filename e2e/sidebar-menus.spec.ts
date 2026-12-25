@@ -196,6 +196,7 @@ test.describe('desktop', () => {
           const [name, ...rest] = (at ? path.slice(at.length + 1) : path).split('/')
           found.set(name, { path: (at ? at + '/' : '') + name, name, directory: rest.length > 0 })
         }
+        if (at && !found.size) throw new Error('It wasn\'t found. It may have been moved, renamed or deleted.')
         return [...found.values()]
       }
       let calls = 0
@@ -214,6 +215,7 @@ test.describe('desktop', () => {
         create_file: ({ path }) => { window.disk[path] = '' },
         copy_path: async ({ from, to }) => { await new Promise(resolve => setTimeout(resolve, 200)); if (to in window.disk) throw new Error('exists'); window.disk[to] = window.disk[from] },
         rename_path: async ({ from, to }) => { await new Promise(resolve => setTimeout(resolve, 200)); if (to in window.disk) throw new Error('exists'); window.disk[to] = window.disk[from]; delete window.disk[from] },
+        delete_path: ({ path }) => { for (const file of Object.keys(window.disk)) if (file === path || file.startsWith(path + '/')) delete window.disk[file] },
         git_status: () => ({ branch: 'main', changes: [{ path: 'src/a.py', index: ' ', worktree: 'M' }, { path: 'new.txt', index: '?', worktree: '?' }] }),
         git_head_text: () => 'alpha = 1\n',
         git_branches: () => ({ current: 'main', local: ['main', ...Array.from({ length: 30 }, (_, index) => 'topic-' + index)], remote: ['origin/main', 'origin/topic-3', 'origin/orbit-3d'] }),
@@ -296,6 +298,21 @@ test.describe('desktop', () => {
     await page.locator('.drawer-tabs .drawer-tab', { hasText: 'Terminal' }).click()
     await expect(page.locator('.xterm:visible')).toBeVisible()
     await back(() => page.locator('.xterm:visible').click({ button: 'right' }), '.xterm-helper-textarea')
+  })
+
+  test('deleting an open folder doesn’t say it wasn’t found', async ({ page }) => {
+    await start(page, { 'src/a.py': 'alpha = 1\n', 'linked/deep/b.py': 'b = 1\n', 'new.txt': 'n\n' })
+    await row(page, 'linked').click()
+    await row(page, 'linked/deep').click()
+    await expect(row(page, 'linked/deep/b.py')).toBeVisible()
+    await row(page, 'linked').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Move to trash' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Move to trash' }).click()
+    await expect(page.getByText('linked was moved to the trash.').first()).toBeVisible()
+    await expect(row(page, 'linked')).toHaveCount(0)
+    await expect(page.getByText('It wasn\'t found')).toHaveCount(0)
+    const listed = (await called(page, 'list_directory')).map(args => args.path)
+    expect(listed.slice(listed.lastIndexOf('linked') + 1)).toContain('src')
   })
 
   test('two quick pastes make two copies, and a failed move can be tried again', async ({ page }) => {
