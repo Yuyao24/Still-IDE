@@ -1478,7 +1478,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       paste: () => paste(folder),
       refresh: !entry && (() => { void refreshFiles() }),
     }, { canPaste: Boolean(clip), permanent: remote, root: !entry })
-    setMenu({ x: event.clientX, y: event.clientY, items, width: 250 })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: entry ? event.currentTarget as HTMLElement : undefined })
   }
 
   function explorerKey(event: ReactKeyboardEvent, entry: Entry) {
@@ -1529,7 +1529,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       ignore: untracked && (() => { void ignorePath(change.path) }),
       discard: !staged && (() => discard(change)),
     }, { staged, untracked, busy: Boolean(job) || gitBusy })
-    setMenu({ x: event.clientX, y: event.clientY, items, width: 250 })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
   }
   async function ignorePath(path: string) {
     const file = '.gitignore', line = ignoreLine(path)

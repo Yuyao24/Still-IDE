@@ -158,7 +158,8 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     const prompt = text.trim()
     if (!prompt || busy) return
     if (keyed && !hasKey) { onSettings(); return }
-    setInput('')
+    // Asking an earlier question again leaves what is half typed alone.
+    if (text === input) setInput('')
     const replyId = crypto.randomUUID()
     setTurns(previous => [...previous, { id: crypto.randomUUID(), role: 'user', text: prompt, tools: [] }, { id: replyId, role: 'assistant', text: '', tools: [] }])
     setBusy(true)

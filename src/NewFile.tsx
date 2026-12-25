@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { Entry, FileStart } from './bridge'
 import { checkPath, fileTypes, nameRange, newFileText, projectPath, startFor, typeOf, withEnding, type FileType, type PathCheck } from './newFile'
 import { Modal, Segmented } from './ui'
@@ -55,13 +55,15 @@ export function NewFileWindow({ project, folder, list, remote, text, onCreate, o
     return () => { current = false; clearTimeout(timer) }
   }, [path])
 
-  const select = (text: string) => requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(...nameRange(text)) })
-  useEffect(() => { select(value) }, [])
+  // At once, not a frame later: what is typed straight after must land in the name.
+  const selectName = useRef(false)
+  const select = () => { input.current?.focus(); input.current?.setSelectionRange(...nameRange(value)) }
+  useEffect(select, [])
+  useLayoutEffect(() => { if (selectName.current) { selectName.current = false; select() } })
 
   function choose(next: FileType, byPointer: boolean) {
-    const changed = withEnding(value, next)
-    setValue(changed)
-    if (byPointer) select(changed)
+    setValue(withEnding(value, next))
+    selectName.current = byPointer
   }
 
   const problem = failed || ('problem' in target ? target.problem : check.problem) || ''

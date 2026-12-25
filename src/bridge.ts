@@ -492,7 +492,9 @@ export function fileTemplate(path: string, start?: FileStart): string {
   const extension = name.includes('.') ? name.split('.').at(-1)!.toLowerCase() : ''
   if (extension === 'java') {
     const folders = path.split('/').slice(0, -1)
-    const source = folders.findIndex(part => part === 'java' || part === 'src')
+    // The package starts after src, or after java in src/main/java and src/test/java.
+    const src = folders.indexOf('src')
+    const source = src >= 0 && folders[src + 2] !== 'java' ? src : src >= 0 ? src + 2 : folders.indexOf('java')
     const pkg = (source >= 0 ? folders.slice(source + 1) : []).filter(part => /^[a-z_][\w]*$/.test(part)).join('.')
     const kind = start ?? (/Test$/.test(base) ? 'test' : 'class')
     const body = kind === 'test'

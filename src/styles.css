@@ -176,7 +176,7 @@ button.chrome-branch:hover { color: var(--ink); }
 .project-row .project-folder { color: var(--muted); }
 .tree-scroll { flex: 1; min-height: 0; overflow: auto; padding-bottom: 10px; }
 .tree-row { width: calc(100% - 16px); height: 28px; margin: 0 8px; text-align: left; display: flex; align-items: center; gap: 7px; color: var(--secondary); font-size: 13px; white-space: nowrap; transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
-.tree-row:hover, .outline-symbol:hover { background: var(--hover); color: var(--ink); }
+.tree-row:hover, .tree-row[data-menu], .outline-symbol:hover { background: var(--hover); color: var(--ink); }
 .tree-row.is-active { background: var(--selection); color: var(--ink); font-weight: 500; }
 .tree-row .tree-name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
 .tree-row .tree-tag { flex: none; margin-left: 6px; color: var(--muted); font-size: 10.5px; }
@@ -495,7 +495,7 @@ select.field { padding-block: 5px; }
 .panel-group { margin: 15px 0; }
 .panel-group h3 { font-weight: 620; font-size: 11px; display: flex; justify-content: space-between; align-items: center; color: var(--secondary); margin: 0 0 4px; min-height: 20px; }
 .panel-row { display: flex; align-items: center; gap: 2px; min-width: 0; height: 27px; border-radius: 3px; color: var(--secondary); }
-.panel-row:hover { background: var(--hover); }
+.panel-row:hover, .panel-row[data-menu] { background: var(--hover); }
 .panel-row-main { display: flex; gap: 6px; align-items: center; text-align: left; min-width: 0; flex: 1; padding-left: 4px; height: 100%; }
 .panel-row-main span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 .panel-row .row-action { opacity: 0; width: 22px; }
