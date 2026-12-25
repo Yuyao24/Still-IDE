@@ -131,6 +131,7 @@ test('Open with Still during the introduction asks after it', async ({ page }) =
   await expect(page.locator('.intro')).toBeVisible()
   await page.waitForTimeout(300)
   for (const command of ['open_project', 'trust_check', 'detect_runtimes']) expect(await calls(page, command), command).toEqual([])
+  await page.getByRole('button', { name: 'Get started' }).click()
   await page.getByRole('button', { name: 'Skip setup' }).click()
   await expect(question(page)).toBeVisible()
   expect(await calls(page, 'detect_runtimes')).toEqual([])
