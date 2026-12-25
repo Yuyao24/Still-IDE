@@ -779,7 +779,9 @@ fn immutable_files_fail_safely() {
         let target = c.file("locked.txt", "original\n");
         Command::new("chflags").arg("uchg").arg(&target).status().unwrap();
         let error = write(&c.runner(), &c.root(), "locked.txt", b"new\n", None).unwrap_err();
-        assert!(error.starts_with("The save didn't finish cleanly") || error == message("BACKUP_CREATE") || error == message("NOTEMP"), "{}: {error}", v.name);
+        // A locked file counts as one that can't be written to, so the save stops before anything is made.
+        assert_eq!(error, message("READONLY"), "{}", v.name);
+        assert_eq!(c.leftovers(&c.root), Vec::<String>::new(), "{}: nothing left behind", v.name);
         assert_eq!(fs::read_to_string(&target).unwrap(), "original\n", "{}: contents intact", v.name);
         Command::new("chflags").arg("nouchg").arg(&target).status().unwrap();
     }
