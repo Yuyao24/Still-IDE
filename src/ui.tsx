@@ -79,7 +79,7 @@ export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: numb
   return <div ref={ref} className="exit-wrap">{children}</div>
 }
 
-export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, from, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; /** The row it was opened on: marked while the menu is open, and focused again after. */ from?: HTMLElement; autoFocus?: boolean }) {
+export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, from, onLeave, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; /** The row it was opened on: marked while the menu is open, and focused again after. */ from?: HTMLElement; /** Puts the focus back when it was not opened on something that can have it. */ onLeave?: () => void; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
@@ -95,11 +95,14 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, fr
     if (autoFocus) node.querySelector<HTMLButtonElement>(':scope > button:not(:disabled)')?.focus({ preventScroll: true })
   }, [x, y])
   useLayoutEffect(() => {
-    if (!from) return
-    from.setAttribute('data-menu', '')
+    if (nested) return
+    const node = ref.current
+    from?.setAttribute('data-menu', '')
     return () => {
-      from.removeAttribute('data-menu')
-      if (document.activeElement === document.body || ref.current?.contains(document.activeElement)) (from.matches('button') ? from : from.querySelector('button'))?.focus({ preventScroll: true })
+      from?.removeAttribute('data-menu')
+      if (document.activeElement !== document.body && !node?.contains(document.activeElement)) return
+      if (onLeave) onLeave()
+      else (from?.matches('button') ? from : from?.querySelector('button'))?.focus({ preventScroll: true })
     }
   }, [from])
   useEffect(() => {
@@ -160,7 +163,7 @@ export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, fr
   </div>
 }
 
-export interface MenuState { x: number; y: number; items: MenuEntry[]; width?: number; from?: HTMLElement; /** Shown in place of a plain list of items (the branch menu, with its search). */ panel?: (onClose: () => void) => ReactNode }
+export interface MenuState { x: number; y: number; items: MenuEntry[]; width?: number; from?: HTMLElement; onLeave?: () => void; /** Shown in place of a plain list of items (the branch menu, with its search). */ panel?: (onClose: () => void) => ReactNode }
 
 /** Centered modal sheet with a header and close button. */
 export function Modal({ title, onClose, children, wide, className = '', centered }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string; centered?: boolean }) {

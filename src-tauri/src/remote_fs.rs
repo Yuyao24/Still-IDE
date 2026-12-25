@@ -189,7 +189,17 @@ case $2 in
   copy)
     there "$from" || finish MISSING; place "$4"; check $?; to=$PLACE; there "$to" && finish EXISTS
     [ -d "$from" ] && [ ! -L "$from" ] && case $to in "$from"/*) finish INTOSELF ;; esac
-    cp -RPp "$from" "$to" 2>/dev/null || { rm -rf "$to" 2>/dev/null; finish FAILED; } ;;
+    # The new name is claimed first, in one step that fails if it is taken, so nothing that appeared
+    # meanwhile is written over, and only what was made here is removed when the copy fails.
+    if [ -L "$from" ]; then
+      cp -P "$from" "$to" 2>/dev/null || finish FAILED
+    elif [ -d "$from" ]; then
+      mkdir "$to" 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      cp -RPp "$from/." "$to/" 2>/dev/null || { chmod -R u+rwx "$to" 2>/dev/null; rm -rf "$to" 2>/dev/null; finish FAILED; }
+    elif [ -f "$from" ]; then
+      ( set -C; : > "$to" ) 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      cp -p "$from" "$to" 2>/dev/null || { rm -f "$to" 2>/dev/null; finish FAILED; }
+    else finish FAILED; fi ;;
   delete) there "$from" || finish MISSING; rm -rf "$from" 2>/dev/null || finish FAILED ;;
   *) finish BADOP ;;
 esac

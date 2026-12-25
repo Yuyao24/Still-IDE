@@ -68,10 +68,13 @@ export default function Terminal({ session, root, visible, theme, fontSize, font
     terminal.onSelectionChange(() => { if (copying.current && terminal.hasSelection()) void clipboard.write(terminal.getSelection()).catch(() => {}) })
     // Ctrl+Shift+C and Ctrl+Shift+V, as in other terminals. (On a Mac, Cmd+C and Cmd+V already work.)
     terminal.attachCustomKeyEventHandler(event => {
-      if (mac || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || !['KeyC', 'KeyV'].includes(event.code)) return true
+      if (mac || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ) return true
+      // By the letter on the key; where the layout has no Latin letters, by the key's place.
+      const letter = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code.replace('Key', '').toLowerCase()
+      if (letter !== 'c' && letter !== 'v') return true
       event.preventDefault()
       if (event.type !== 'keydown') return false
-      if (event.code === 'KeyV') void pasteInto(terminal).catch(() => {})
+      if (letter === 'v') void pasteInto(terminal).catch(() => {})
       else if (terminal.hasSelection()) void clipboard.write(terminal.getSelection()).catch(() => {})
       return false
     })

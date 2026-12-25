@@ -4,6 +4,7 @@ import { checkPath, fileTypes, nameRange, newFileText, projectPath, startFor, ty
 import { Modal, Segmented } from './ui'
 
 const remembered = 'still.newFile.type'
+const windows = /Win/.test(navigator.platform)
 const caselessDisk = /Mac|Win/.test(navigator.platform)
 
 interface Props {
@@ -33,7 +34,7 @@ export function NewFileWindow({ project, folder, list, remote, text, onCreate, o
   const input = useRef<HTMLInputElement>(null)
   const type = typeOf(value)
   const start = picked?.type === type.name ? picked.start : startFor(value)
-  const target = useMemo(() => projectPath(value, project), [value, project])
+  const target = useMemo(() => projectPath(value, project, windows && !remote), [value, project, remote])
   const path = 'path' in target ? target.path : null
 
   // Each folder is read once while the window is open.
@@ -85,8 +86,15 @@ export function NewFileWindow({ project, folder, list, remote, text, onCreate, o
   return <Modal title="New file" onClose={onClose}>
     <form className="sheet-body new-file" onSubmit={event => { void submit(event) }}>
       <span className="new-file-label" id="new-file-type">Type</span>
-      <div className="new-file-types" role="radiogroup" aria-labelledby="new-file-type">
-        {fileTypes.map(item => <button key={item.name} type="button" role="radio" aria-checked={item === type} className={'template' + (item === type ? ' is-active' : '')} onClick={event => choose(item, event.detail > 0)}>
+      <div className="new-file-types" role="radiogroup" aria-labelledby="new-file-type" onKeyDown={event => {
+        const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? fileTypes.length - 1 : 0
+        if (!step) return
+        event.preventDefault()
+        const next = (fileTypes.indexOf(type) + step) % fileTypes.length
+        choose(fileTypes[next], false)
+        event.currentTarget.querySelectorAll('button')[next].focus()
+      }}>
+        {fileTypes.map(item => <button key={item.name} type="button" role="radio" aria-checked={item === type} tabIndex={item === type ? 0 : -1} className={'template' + (item === type ? ' is-active' : '')} onClick={event => choose(item, event.detail > 0)}>
           <b>{item.name}</b><small>{item.ending || 'any ending'}</small>
         </button>)}
       </div>

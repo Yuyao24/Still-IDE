@@ -60,6 +60,11 @@ describe('the typed path', () => {
   it('refuses what is not a file inside the project', () => {
     for (const typed of ['', 'Lab', 'Lab/', 'Lab/src/', 'Lab/.py', 'Lab/../a.py', 'Lab/./a.py', '/etc/a.py', 'Lab//a.py', 'Lab/..']) expect(projectPath(typed, 'Lab'), typed).toHaveProperty('problem')
   })
+  it('refuses names Windows can’t have, on Windows only', () => {
+    for (const typed of ['C:\\x.py', 'Lab/a:b.py', 'Lab/con.py', 'Lab/a./b.py', 'Lab/what?.md']) expect(projectPath(typed, 'Lab', true), typed).toHaveProperty('problem')
+    expect(projectPath('Lab/console.py', 'Lab', true)).toEqual({ path: 'console.py' })
+    expect(projectPath('Lab/a:b.py', 'Lab')).toEqual({ path: 'a:b.py' })
+  })
   const tree: Record<string, Entry[]> = {
     '': [{ path: 'src', name: 'src', directory: true }, { path: 'README.md', name: 'README.md', directory: false }],
     src: [{ path: 'src/app.py', name: 'app.py', directory: false }],

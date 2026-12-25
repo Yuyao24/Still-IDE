@@ -9,13 +9,15 @@ interface Props {
   branches: Branches
   /** What the remote branches are listed under ("On GitHub"). */
   remoteLabel: string
+  /** The button it hangs from: it has the focus again after. */
+  from: HTMLElement
   onCheckout: (branch: string) => void
   onCreate: (name: string) => void
   onClose: () => void
 }
 
 /** Every branch, narrowed as you type. The arrow keys move, Enter chooses, Escape closes. */
-export function BranchMenu({ x, y, branches, remoteLabel, onCheckout, onCreate, onClose }: Props) {
+export function BranchMenu({ x, y, branches, remoteLabel, from, onCheckout, onCreate, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(-1)
@@ -27,6 +29,10 @@ export function BranchMenu({ x, y, branches, remoteLabel, onCheckout, onCreate, 
     const top = Math.max(6, Math.min(y, innerHeight - 252))
     setPosition({ left: Math.max(6, Math.min(x, innerWidth - width - 6)), top, height: Math.min(460, innerHeight - top - 12) })
   }, [x, y])
+  useLayoutEffect(() => {
+    const node = ref.current
+    return () => { if (document.activeElement === document.body || node?.contains(document.activeElement)) from.focus({ preventScroll: true }) }
+  }, [from])
   useEffect(() => {
     const close = (event: Event) => { if (!ref.current?.contains(event.target as Node)) onClose() }
     addEventListener('mousedown', close, true)

@@ -137,7 +137,11 @@ test.describe('preview', () => {
     await box.fill('import')
     const found = page.locator('.side-body')
     await expect(found).toContainText('test_orbit.py')
-    await expect(found).not.toContainText('Main.java')
+    await expect(found).not.toContainText('dataclasses')
+    // Asked for any other way, it is the whole project again.
+    await page.keyboard.press('Control+Shift+f')
+    await page.keyboard.press('Control+Shift+f')
+    await expect(found).toContainText('dataclasses')
   })
 
   test('the row a menu belongs to is marked, and has the focus again after', async ({ page }) => {
@@ -146,6 +150,24 @@ test.describe('preview', () => {
     await page.keyboard.press('Escape')
     await expect(row(page, 'src')).not.toHaveAttribute('data-menu', '')
     await expect(row(page, 'src')).toBeFocused()
+  })
+
+  test('a long menu fits and scrolls in the smallest window', async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 500 })
+    await row(page, 'src/app.py').click({ button: 'right' })
+    await expect(menu(page)).toBeVisible()
+    const box = (await menu(page).boundingBox())!
+    expect(box.y + box.height).toBeLessThanOrEqual(500)
+    await pick(page, 'Copy relative path')
+    await expect(menu(page)).toHaveCount(0)
+  })
+
+  test('the type can be changed with the arrow keys', async ({ page }) => {
+    await page.locator('.side-head button').first().click()
+    await page.getByRole('radio', { name: /Python/ }).focus()
+    await page.keyboard.press('ArrowRight')
+    await expect(page.getByRole('radio', { name: /^Java\b/ })).toBeFocused()
+    await expect(field(page)).toHaveValue('Orbit Lab/untitled.java')
   })
 
   test('changes since the last commit open beside each other from a tab', async ({ page }) => {
@@ -189,6 +211,8 @@ test.describe('desktop', () => {
         read_file_checked: ({ path }) => { if (!(path in window.disk)) throw new Error('missing'); return { contents: window.disk[path], sensitive: false } },
         save_file: ({ path, contents }) => { window.disk[path] = contents },
         create_file: ({ path }) => { window.disk[path] = '' },
+        copy_path: async ({ from, to }) => { await new Promise(resolve => setTimeout(resolve, 200)); if (to in window.disk) throw new Error('exists'); window.disk[to] = window.disk[from] },
+        rename_path: ({ to }) => { if (to in window.disk) throw new Error('exists') },
         git_status: () => ({ branch: 'main', changes: [{ path: 'src/a.py', index: ' ', worktree: 'M' }, { path: 'new.txt', index: '?', worktree: '?' }] }),
         git_head_text: () => 'alpha = 1\n',
         git_branches: () => ({ current: 'main', local: ['main', ...Array.from({ length: 30 }, (_, index) => 'topic-' + index)], remote: ['origin/main', 'origin/topic-3', 'origin/orbit-3d'] }),
@@ -254,6 +278,49 @@ test.describe('desktop', () => {
     await page.locator('.xterm:visible').click({ button: 'right' })
     await pick(page, 'Close this terminal')
     await expect(page.locator('.xterm')).toHaveCount(0)
+  })
+
+  test('closing a menu gives the focus back', async ({ page }) => {
+    await start(page)
+    const back = async (open: () => Promise<void>, holder: string) => {
+      await open()
+      await expect(menu(page)).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect.poll(() => page.evaluate(holder => Boolean(document.activeElement?.matches(holder)), holder)).toBe(true)
+    }
+    await back(() => page.locator('.tab', { hasText: 'a.py' }).click({ button: 'right' }), '.tab-select')
+    await openGit(page)
+    await back(() => page.locator('.branch-button').click(), '.branch-button')
+    await page.keyboard.press('Control+j')
+    await page.locator('.drawer-tab', { hasText: 'Terminal' }).click()
+    await expect(page.locator('.xterm:visible')).toBeVisible()
+    await back(() => page.locator('.xterm:visible').click({ button: 'right' }), '.xterm-helper-textarea')
+  })
+
+  test('two quick pastes make two copies, and a failed move can be tried again', async ({ page }) => {
+    await start(page, { 'a.py': 'one\n', 'src/a.py': 'two\n', 'new.txt': 'n\n' })
+    await row(page, 'new.txt').focus()
+    await page.keyboard.press('Control+c')
+    await page.keyboard.press('Control+v')
+    await page.keyboard.press('Control+v')
+    await expect.poll(() => page.evaluate(() => Object.keys(window.disk))).toEqual(expect.arrayContaining(['new copy.txt', 'new copy 2.txt']))
+    await row(page, 'a.py').focus()
+    await page.keyboard.press('Control+x')
+    await row(page, 'src').focus()
+    await page.keyboard.press('Control+v')
+    await expect.poll(() => called(page, 'rename_path')).toHaveLength(1)
+    await row(page, 'src').click({ button: 'right' })
+    await expect(page.getByRole('menuitem', { name: 'Paste' })).toBeEnabled()
+  })
+
+  test('a copy of a file with unsaved changes says so', async ({ page }) => {
+    await start(page)
+    await page.locator('.pane.is-current .cm-content').click()
+    await page.keyboard.type('x')
+    await page.locator('.tab.is-active').click({ button: 'right' })
+    await pick(page, 'Duplicate')
+    await expect(page.getByText('Copied as last saved.')).toBeVisible()
+    expect(await page.evaluate(() => window.disk['src/a copy.py'])).toBe('alpha = 2\n')
   })
 
   test('a changed file’s menu fits its state', async ({ page }) => {

@@ -253,6 +253,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [newFileIn, setNewFileIn] = useState<{ folder: string; text?: string } | null>(null)
   // The file or folder that Cut or Copy picked up in the sidebar, for Paste.
   const [clip, setClip] = useState<{ entry: Entry; cut: boolean } | null>(null)
+  const copies = useRef(Promise.resolve())
   const [chatQuote, setChatQuote] = useState<string | null>(null)
   const [editingHost, setEditingHost] = useState<SshHost | null>(null)
   const [remoteHost, setRemoteHost] = useState<SshHost | null>(null)
@@ -1070,6 +1071,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else setSelected(path)
   }
 
+  /** These open in the Database tab, never beside other files. */
+  const isDatabase = (path: string) => /\.(db|sqlite|sqlite3|db3)$/i.test(path) && desktop && !remote
   function expandParents(path: string) {
     const ancestors: string[] = []
     for (let parent = parentPath(path); parent; parent = parentPath(parent)) ancestors.push(parent)
@@ -1081,7 +1084,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   async function openFile(path: string) {
     const id = generation.current
     // A SQLite file opens in the Database tab.
-    if (/\.(db|sqlite|sqlite3|db3)$/i.test(path) && desktop && !remote) { setDbFocus(previous => ({ path, nonce: (previous?.nonce ?? 0) + 1 })); showDrawer('database'); return }
+    if (isDatabase(path)) { setDbFocus(previous => ({ path, nonce: (previous?.nonce ?? 0) + 1 })); showDrawer('database'); return }
     if (tabsRef.current.some(tab => tab.id === path)) {
       activate(path)
       const jump = pendingJump.current
@@ -1293,6 +1296,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (generation.current !== id) return
     if (text) await fs.save(path, text, '').catch(notify)
     // The window has done its part and closes; the file opens behind it.
+    setFullView(null)
     void openFile(path).then(() => {
       const folders: string[] = []
       for (let folder = parentPath(path); folder; folder = parentPath(folder)) folders.push(folder)
@@ -1359,7 +1363,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           // The new path is judged too; the flag can only stay or become true.
           for (const tab of tabsRef.current) { const next = moved(tab.path); if (next && !tab.diff) void markIfSensitive(next) }
           setSelected(previous => moved(previous) ?? previous)
-          setClip(previous => { const next = previous && moved(previous.entry.path); return previous && next ? { ...previous, entry: { ...previous.entry, path: next, name: fileName(next) } } : previous })
+          // What was cut has been moved, so it can't be pasted again.
+          setClip(previous => { const next = previous && moved(previous.entry.path); return previous?.cut && previous.entry.path === entry.path ? null : previous && next ? { ...previous, entry: { ...previous.entry, path: next, name: fileName(next) } } : previous })
+          setSearchSeed(previous => { const next = previous?.folder && moved(previous.folder); return previous && next ? { ...previous, folder: next } : previous })
           setExpanded(previous => new Set([...previous].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           void refreshFiles(new Set([...latest.current.expanded].map(path => moved(path) ?? path).concat(parentPath(to)).filter(Boolean)))
           tellServers([{ path: entry.path, type: 'deleted' }, { path: to, type: 'created' }])
@@ -1385,7 +1391,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const unsaved = affected().filter(dirty)
     const run = () => {
       void fs.remove(entry.path).then(() => {
-        setClip(previous => previous && (previous.entry.path === entry.path || previous.entry.path.startsWith(entry.path + '/')) ? null : previous)
+        forgetPath(entry.path)
         closeTabs(tabsRef.current.filter(tab => !tab.diff && (tab.path === entry.path || tab.path.startsWith(entry.path + '/'))))
         void refreshFiles()
         void refreshGit()
@@ -1400,6 +1406,13 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else run()
   }
 
+  /** A file or folder is gone: it can't be pasted, or searched in, any more. */
+  function forgetPath(path: string) {
+    const gone = (item: string) => item === path || item.startsWith(path + '/')
+    setClip(previous => previous && gone(previous.entry.path) ? null : previous)
+    setSearchSeed(previous => previous?.folder && gone(previous.folder) ? { ...previous, folder: '' } : previous)
+  }
+
   const closeMenu = useCallback(() => setMenu(null), [])
   function copyText(text: string) { void clipboard.write(text).then(() => notify('Copied ' + text)).catch(notify) }
   const absolute = (path: string) => {
@@ -1408,13 +1421,22 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   /** Copies a file or folder into `folder`, under a free name if its own is taken there. */
-  async function copyInto(entry: Entry, folder: string) {
+  function copyInto(entry: Entry, folder: string) {
     const id = generation.current
+    // One at a time: each has to see the names the ones before it took.
+    copies.current = copies.current.then(() => copyOne(entry, folder, id))
+  }
+  async function copyOne(entry: Entry, folder: string, id: number) {
+    if (generation.current !== id) return
+    const flush = flushPendingFor(tabsRef.current.map(tab => tab.path).filter(path => path === entry.path || path.startsWith(entry.path + '/')))
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return }
     try {
       if (entry.directory && (folder === entry.path || folder.startsWith(entry.path + '/'))) throw new Error('A folder can’t be copied into itself.')
       const name = copyName(entry.name, entry.directory, (await fs.list(folder)).map(item => item.name))
+      const unsaved = tabsRef.current.some(tab => !tab.diff && dirty(tab) && (tab.path === entry.path || tab.path.startsWith(entry.path + '/')))
       await fs.copy(entry.path, (folder ? folder + '/' : '') + name)
       if (generation.current !== id) return
+      if (unsaved) notify('Copied as last saved. Your unsaved changes aren’t in the copy.')
       if (folder) setExpanded(previous => new Set([...previous, folder]))
       void refreshFiles(new Set([...latest.current.expanded, folder].filter(Boolean)), id)
       void refreshGit(id)
@@ -1423,9 +1445,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function paste(folder: string) {
     if (!clip) return
     const { entry, cut } = clip
-    if (!cut) { void copyInto(entry, folder); return }
+    if (!cut) { copyInto(entry, folder); return }
     // Cut and pasted: moved, as dragging it there does. (Its imports are looked after too.)
-    setClip(null)
     void moveEntry(entry, (folder ? folder + '/' : '') + entry.name)
   }
 
@@ -1439,6 +1460,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         open ? open.contents : fs.read(change.path),
       ])
       if (generation.current !== id) return
+      setFullView(null)
       const key = 'commit:' + change.path
       const tab: Tab = { id: key, path: change.path, contents: '', saved: '', diff: { before: normalize(before ?? ''), after }, staged: false }
       commitTabs(previous => previous.some(item => item.id === key) ? previous.map(item => item.id === key ? tab : item) : [...previous, tab])
@@ -1463,19 +1485,20 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function explorerMenu(event: ReactMouseEvent, entry: Entry | null) {
     const folder = entry ? (entry.directory ? entry.path : parentPath(entry.path)) : ''
     const inFolder = !entry || entry.directory
-    const canCopy = Boolean(entry)
+    // A single file on its own is the only one shown, so a copy beside it would never be seen.
+    const canCopy = Boolean(entry) && !workspace.file
     const openAt = (zone: 'right' | 'bottom') => () => { setFullView(null); void openFileAt(entry!.path, focusedRef.current, zone) }
     const items = fileMenu({
       ...sharedActions(entry?.path ?? '', inFolder),
-      ...(!inFolder && { open: () => { setFullView(null); void openFile(entry.path) }, openSide: openAt('right'), openBelow: openAt('bottom') }),
+      ...(!inFolder && { open: () => { setFullView(null); void openFile(entry.path) }, ...(!isDatabase(entry.path) && { openSide: openAt('right'), openBelow: openAt('bottom') }) }),
       newFile: () => newFile(folder),
-      newFolder: (desktop || remote) && (() => newFolder(folder)),
+      newFolder: (desktop || remote) && !workspace.file && (() => newFolder(folder)),
       search: inFolder && (() => { setFullView(null); searchFor('', folder) }),
       // (The dev container's shell starts in the project's folder, wherever it is asked from.)
       terminal: inFolder && desktop && !containerOn && (() => { setFullView(null); if (remote) remoteSession(folder); else newSession(undefined, undefined, folder); showDrawer('terminal', true) }),
-      ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => { void copyInto(entry!, parentPath(entry!.path)) },
-        rename: () => renameEntry(entry!), trash: () => deleteEntry(entry!) }),
-      paste: () => paste(folder),
+      ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => copyInto(entry!, parentPath(entry!.path)) }),
+      ...(entry && { rename: () => renameEntry(entry), trash: () => deleteEntry(entry) }),
+      paste: !workspace.file && (() => paste(folder)),
       refresh: !entry && (() => { void refreshFiles() }),
     }, { canPaste: Boolean(clip), permanent: remote, root: !entry })
     setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: entry ? event.currentTarget as HTMLElement : undefined })
@@ -1485,7 +1508,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const key = event.key.toLowerCase()
     if (event.key === 'F2') { event.preventDefault(); renameEntry(entry) }
     else if (event.key === 'Delete' || (event.key === 'Backspace' && event.metaKey)) { event.preventDefault(); deleteEntry(entry) }
-    else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && ['x', 'c', 'v'].includes(key)) {
+    else if (!workspace.file && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && ['x', 'c', 'v'].includes(key)) {
       event.preventDefault()
       if (key === 'v') paste(entry.directory ? entry.path : parentPath(entry.path))
       else setClip({ entry, cut: key === 'x' })
@@ -1497,14 +1520,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const entry: Entry = { path: tab.path, name: fileName(tab.path), directory: false }
     const { history: past, changes, ...shared } = sharedActions(tab.path, false)
     const items = tabMenu({
-      ...shared, ...(!tab.diff && { history: past, changes, duplicate: () => { void copyInto(entry, parentPath(tab.path)) }, rename: () => renameEntry(entry) }),
+      ...shared, ...(!tab.diff && { history: past, changes, duplicate: !workspace.file && (() => copyInto(entry, parentPath(tab.path))), rename: () => renameEntry(entry) }),
       close: () => closeTab(tab),
       closeOthers: () => closeTabsSafely(() => tabsRef.current.filter(item => item.id !== tab.id), 'Close other tabs?'),
       closeSaved: closeSavedTabs,
       openSide: () => splitRight(tab), openBelow: () => splitRight(tab, 'bottom'),
       show: () => showInSidebar(tab.path),
     }, tab.id === selected)
-    setMenu({ x: event.clientX, y: event.clientY, items, width: 250 })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: event.currentTarget as HTMLElement })
   }
   function showInSidebar(path: string) {
     showSide('explorer')
@@ -1559,7 +1582,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       { label: 'New terminal', icon: Plus, shortcut: mod + '+Shift+`', action: () => { if (remote) remoteSession(); else newSession() } },
       { label: 'Close this terminal', icon: X, action: () => closeSession(session.id) },
     ])
-    setMenu({ x: event.clientX, y: event.clientY, items, width: 270 })
+    setMenu({ x: event.clientX, y: event.clientY, items, width: 270, onLeave: () => term.focus() })
   }
 
   function toggleFolder(path: string) {
@@ -1685,8 +1708,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   function searchFor(query: string, folder = '') {
-    setSearchSeed(previous => ({ query, folder, key: (previous?.key ?? 0) + 1 }))
     showSide('search')
+    setSearchSeed(previous => ({ query, folder, key: (previous?.key ?? 0) + 1 }))
   }
 
   /** F12 / Ctrl+click: jump to where the word under the caret is defined, in this file or elsewhere in the project. */
@@ -2043,7 +2066,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const hidden = Boolean(maximized) && maximized !== 'side'
     if (hidden) setMaximized(null)
     setSidebar(previous => toggle && previous === side && !hidden ? null : side)
-    if (side === 'search') setSearchFocus(value => value + 1)
+    // Only "Search in this folder" keeps to one folder; asked for any other way, it is the whole project again.
+    if (side === 'search') { setSearchFocus(value => value + 1); setSearchSeed(previous => previous?.folder ? { ...previous, folder: '' } : previous) }
   }
 
   /** `folder`: where a shell on this computer starts, relative to the project. */
@@ -2591,7 +2615,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         void api.discard(workspace.root, change).then(async () => {
           await refreshGit()
           void refreshFiles()
-          if (untracked) closeTabs(openTabs())
+          if (untracked) { forgetPath(change.path); closeTabs(openTabs()) }
           commitTabs(previous => previous.filter(tab => !(tab.diff && tab.path === change.path && !tab.staged)))
           await refreshCleanTabs()
         }).catch(notify).finally(() => setGitBusy(false))
@@ -2600,7 +2624,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   async function branchMenu(event: ReactMouseEvent) {
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const from = event.currentTarget as HTMLElement
+    const box = from.getBoundingClientRect()
     let branches: Branches = { current: status.branch, local: status.branch ? [status.branch] : [], remote: [] }
     let url = ''
     if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify(error); return }
@@ -2613,7 +2638,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     }
     const create = (name: string) => setDialog({ title: 'Create branch', description: 'Creates a branch from the current commit and switches to it.', input: name.replace(/\s+/g, '-'), placeholder: 'feature/new-idea', inputLabel: 'Branch name', label: 'Create and switch', action: name => checkout(name, true) })
     const at = { x: box.left, y: box.bottom + 4 }
-    setMenu({ ...at, items: [], panel: onClose => <BranchMenu {...at} branches={branches} remoteLabel={/github\.com[:/]/i.test(url) ? 'On GitHub' : 'On the remote'} onCheckout={checkout} onCreate={create} onClose={onClose} /> })
+    setMenu({ ...at, items: [], panel: onClose => <BranchMenu {...at} from={from} branches={branches} remoteLabel={/github\.com[:/]/i.test(url) ? 'On GitHub' : 'On the remote'} onCheckout={checkout} onCreate={create} onClose={onClose} /> })
   }
 
   function gitAction(action: 'commit' | 'pull' | 'push' | 'fetch') {
@@ -3662,7 +3687,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <div className="right-body">
           {(chatEverOpen || rightView === 'chat') && <div className="right-chat" hidden={rightView !== 'chat'}>
             <Chat settings={{ provider: settings.aiProvider, model: settings.aiModel, effort: settings.aiEffort, ollamaUrl: settings.ollamaUrl, ollamaModel: settings.ollamaModel, githubModel: settings.githubModel, autoApproveEdits: settings.aiAutoApprove, compatModels: settings.compatModels }}
-              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} quote={chatQuote} onQuoted={() => setChatQuote(null)} onNewFile={text => newFile('', text)} notify={notify} onMenu={(event, items) => setMenu({ x: event.clientX, y: event.clientY, items, width: 210 })} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
+              host={agentHost} clearOps={clearAgentOps} projectKey={(workspace.remote ?? '') + workspace.root} focusKey={chatFocus} quote={chatQuote} onQuoted={() => setChatQuote(null)} onNewFile={text => newFile('', text)} notify={notify} onMenu={(event, items, onLeave) => setMenu({ x: event.clientX, y: event.clientY, items, width: 210, onLeave })} onSettings={() => onSettings('ai')} onClose={() => setRightOpen(false)} />
           </div>}
         </div>
       </aside>}

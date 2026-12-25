@@ -973,6 +973,13 @@ fn copying_never_overwrites_and_stays_inside_the_project() {
         assert_eq!(file_op(&r, &root, "copy", "src", Some("src/deep/src")).unwrap_err(), message("INTOSELF"), "{}", v.name);
         assert_eq!(file_op(&r, &root, "copy", "gone.py", Some("new.py")).unwrap_err(), message("MISSING"), "{}", v.name);
         assert_eq!(fs::read_to_string(c.root.join("top.py")).unwrap(), "x = 3\n");
+        // A script stays one, and a link is copied as a link, never what it points to.
+        fs::set_permissions(c.root.join("top.py"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        file_op(&r, &root, "copy", "top.py", Some("run.py")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(c.root.join("run.py")).unwrap().permissions()) & 0o777, 0o755, "{}", v.name);
+        std::os::unix::fs::symlink("top.py", c.root.join("link.py")).unwrap();
+        file_op(&r, &root, "copy", "link.py", Some("link2.py")).unwrap();
+        assert_eq!(fs::read_link(c.root.join("link2.py")).unwrap().to_str(), Some("top.py"), "{}", v.name);
         std::os::unix::fs::symlink(&c.outside, c.root.join("out")).unwrap();
         assert_eq!(file_op(&r, &root, "copy", "top.py", Some("out/top.py")).unwrap_err(), message("OUTSIDE"), "{}", v.name);
         assert!(!c.outside.join("top.py").exists());

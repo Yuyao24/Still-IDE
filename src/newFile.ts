@@ -50,7 +50,7 @@ export function startFor(path: string): FileStart | undefined {
 export const newFileText = (path: string, start?: FileStart) => fileTemplate(path, start ?? startFor(path))
 
 /** The typed text as a path inside the project. The project's own name at the front is only a label. */
-export function projectPath(typed: string, project: string): { path: string } | { problem: string } {
+export function projectPath(typed: string, project: string, windows = false): { path: string } | { problem: string } {
   let path = typed.trim().replaceAll('\\', '/')
   if (path === project || path.startsWith(project + '/')) path = path.slice(project.length + 1)
   const parts = path.split('/')
@@ -58,6 +58,8 @@ export function projectPath(typed: string, project: string): { path: string } | 
   if (!name || fileTypes.some(type => type.ending && type.ending === name.toLowerCase())) return { problem: 'Type a name for the file.' }
   if (name === '.' || name === '..' || parts.some(part => part === '.' || part === '..')) return { problem: 'The file has to be inside ' + project + '.' }
   if (parts.some(part => !part.trim())) return { problem: 'A folder’s name is missing between two slashes.' }
+  const wrong = windows && parts.find(part => /[<>:"|?*]|[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))
+  if (wrong) return { problem: `Windows doesn’t allow the name ${wrong}.` }
   return { path }
 }
 
