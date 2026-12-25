@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import { Copy, FilePlus2, Quote, RotateCcw } from 'lucide-react'
-import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, explain, githubFallbackModels, isCompatible, keys, onKeyChange } from './ai'
+import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, currentModel, explain, githubFallbackModels, isCompatible, keys, onKeyChange } from './ai'
 import { LiveMarkdown } from './liveMarkdown'
 import { clipboard, mod } from './bridge'
 import { grouped } from './menus'
@@ -155,7 +155,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     return () => { latest++; stop() }
   }, [settings.provider, focusKey])
   // The model for an OpenAI-compatible provider: its saved choice, or its first suggestion.
-  const compatModel = isCompatible(settings.provider) ? (settings.provider === 'github' ? settings.githubModel : settings.compatModels?.[settings.provider] || compatible[settings.provider].models[0]) : ''
+  const compatModel = isCompatible(settings.provider) ? (settings.provider === 'github' ? settings.githubModel : currentModel(settings.provider, settings.compatModels?.[settings.provider]) || compatible[settings.provider].models[0]) : ''
   useEffect(() => { try { localStorage.setItem('still.chat.mode', mode) } catch { /* ignore */ } }, [mode])
   useEffect(() => { box.current?.focus() }, [focusKey])
   /** Starts over: no history, no remembered secrets, no pending approved operations. */

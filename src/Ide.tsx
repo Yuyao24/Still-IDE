@@ -1738,9 +1738,9 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const unsaved = affected().filter(dirty)
     const run = () => {
       void ownChange(() => fs.remove(entry.path).then(() => {
-        forgetPath(entry.path)
+        const open = forgetPath(entry.path)
         closeTabs(tabsRef.current.filter(tab => !tab.diff && (tab.path === entry.path || tab.path.startsWith(entry.path + '/'))))
-        void refreshFiles()
+        void refreshFiles(open)
         void refreshGit()
         if (!remote && desktop) notify.done(entry.name + ' was moved to the trash.')
       }).catch(notify.fail))
@@ -1753,11 +1753,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     else run()
   }
 
-  /** A file or folder is gone: it can't be pasted, or searched in, any more. */
+  /** A file or folder is gone: it can't be pasted, searched in or listed any more. Returns the folders still open. */
   function forgetPath(path: string) {
     const gone = (item: string) => item === path || item.startsWith(path + '/')
     setClip(previous => previous && gone(previous.entry.path) ? null : previous)
     setSearchSeed(previous => previous?.folder && gone(previous.folder) ? { ...previous, folder: '' } : previous)
+    const left = (folders: Set<string>) => new Set([...folders].filter(folder => !gone(folder)))
+    setExpanded(left)
+    return left(latest.current.expanded)
   }
 
   const closeMenu = useCallback(() => setMenu(null), [])
@@ -2029,6 +2032,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       if (editor.current !== handle || handle.text() !== before) return false
       if (result.text === null && !result.tool && handle.command('format')) return true
       if (result.text === null) { if (!quiet) notify(result.hint ?? (result.tool ? result.tool + " couldn't format this file. Check it for syntax errors." : 'No formatter for this file.')); return false }
+      // A formatter that ends well but prints nothing would empty the file, so this is said on saving too.
+      if (!result.text.trim() && before.trim()) {
+        notify((result.tool ?? 'The formatter') + ' returned nothing for ' + fileName(path) + ', so its text was left as it is.', { about: 'format:' + active.id })
+        return false
+      }
+      notices.settle('format:' + active.id)
       handle.replaceAll(result.text)
       return true
     } catch (error) { if (!quiet) notify.fail(error); return false }
@@ -3103,8 +3112,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         setGitBusy(true)
         void ownChange(() => api.discard(workspace.root, change).then(async () => {
           await refreshGit()
-          void refreshFiles()
-          if (untracked) { forgetPath(change.path); closeTabs(openTabs()) }
+          void refreshFiles(untracked ? forgetPath(change.path) : undefined)
+          if (untracked) closeTabs(openTabs())
           commitTabs(previous => previous.filter(tab => !(tab.diff && !tab.compare && tab.path === change.path && !tab.staged)))
           await refreshOpenTabs(false, undefined, true)
         })).catch(notify.fail).finally(() => setGitBusy(false))
@@ -3964,7 +3973,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       wide: tab.id === selected, current: tab.id === selected, code: cardCode.get(tab.id) ?? '', body: null,
     })),
     ...(!tabs.length ? [{ key: 'editor', title: 'Editor', note: 'no file open', full: false, wide: true, current: true, body: <span className="ov-list"><span>Open a file with {mod}+P</span></span> }] : []),
-    { key: 'explorer', kind: 'tool', title: 'Files', note: 'fullscreen', fullLabel: 'Open files', full: false, body: <span className="ov-list">{(directories[''] ?? []).slice(0, 7).map(entry => <span key={entry.path}>{entry.name}{entry.directory ? '/' : ''}</span>)}</span> },
+    { key: 'explorer', kind: 'tool', title: 'Files', note: maximized === 'side' && sidebar === 'explorer' ? 'fullscreen' : undefined, full: false, body: <span className="ov-list">{(directories[''] ?? []).slice(0, 7).map(entry => <span key={entry.path}>{entry.name}{entry.directory ? '/' : ''}</span>)}</span> },
     remote
       ? { key: 'remote', kind: 'tool', title: 'Servers', full: false, body: <span className="ov-list"><span>{workspace.hostName}</span><span>{workspace.root}</span></span> }
       : { key: 'git', kind: 'tool', title: 'Git', note: status.branch ?? undefined, full: false, body: <span className="ov-list"><span>{status.changes.length} {status.changes.length === 1 ? 'change' : 'changes'}</span>{status.changes.slice(0, 5).map(change => <span key={change.path}>{change.worktree === '?' ? 'new' : 'changed'} · {fileName(change.path)}</span>)}</span> },

@@ -251,7 +251,9 @@ button.crumb-symbol:hover { color: var(--ink); }
 .cm-fold-marker { display: inline-block; width: 5px; height: 5px; margin: 0 2px 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); opacity: .7; transition: opacity var(--fast) var(--ease), transform var(--fast) var(--ease); }
 .cm-fold-marker.open { transform: rotate(45deg); opacity: 0; }
 .cm-gutters:hover .cm-fold-marker.open { opacity: .55; }
-.reduce-motion *:not(.cm-cursorLayer), .reduce-motion *::before, .reduce-motion *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; }
+/* 0s, not 1ms: any duration here would make every property of every element transition ("all" is the default), so
+   text sizes would arrive one frame later at each level, after the editor has measured its lines. */
+.reduce-motion *:not(.cm-cursorLayer), .reduce-motion *::before, .reduce-motion *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 0s !important; }
 /* Reduced motion still has a caret that blinks normally, and a still idle screen (no drifting code; the excerpt just shows). */
 .reduce-motion .idle-drift { display: none; }
 .reduce-motion .idle-excerpt { animation: none !important; opacity: 1; transform: none; }
@@ -507,7 +509,7 @@ button.status-item:hover { color: var(--ink); }
 .idle-stats small { color: var(--muted); font-size: 12px; }
 
 @media (prefers-reduced-motion: reduce) {
-  *:not(.cm-cursorLayer), *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+  *:not(.cm-cursorLayer), *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; }
   .idle-drift { display: none; }
   .idle-excerpt { animation: none !important; }
 }

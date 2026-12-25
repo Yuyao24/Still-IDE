@@ -92,3 +92,17 @@ test('the editor shows its code after the drawer closes', async ({ page }) => {
   expect(shown).toEqual([true, true, true])
   expect(await drift(page)).toBeLessThan(1)
 })
+
+for (const by of ['Windows', 'Settings']) test('line numbers match a short file with motion turned off in ' + by, async ({ page }) => {
+  if (by === 'Windows') await page.emulateMedia({ reducedMotion: 'reduce' })
+  // The text is one size in the page and another in the editor. Nothing may arrive there in steps.
+  await start(page, { ...settings, wordWrap: true, reduceMotion: by === 'Settings' }, { 'a.py': lines(5) }, null)
+  for (let time = 0; time < 3; time++) {
+    await page.waitForTimeout(500)
+    expect(await drift(page)).toBeLessThan(1)
+    await page.evaluate(size => document.documentElement.style.setProperty('--editor-font-size', size), 15 + time + 'px')
+    expect(await page.evaluate(() => document.querySelector('.cm-editor')!.getAnimations({ subtree: true }).filter(item => item instanceof CSSTransition).length)).toBe(0)
+    await page.reload()
+    await expect(page.locator('.pane.is-current .cm-line').first()).toBeVisible()
+  }
+})
