@@ -21,6 +21,10 @@ const SKIP: &[&str] = &[
 pub(crate) const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 static SAVE_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Why a save was refused. The interface looks for these words (Ide.tsx, `changedOutside`).
+pub(crate) const DISK_CHANGED: &str = "The file changed on disk since you opened it, so it wasn't saved.";
+pub(crate) const DISK_DELETED: &str = "The file was deleted on disk, so it wasn't saved.";
+
 pub fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -163,6 +167,54 @@ pub fn read_file(root_path: String, path: String) -> Result<String> {
     Ok(contents)
 }
 
+/// A quick look at a file on disk, to notice outside changes without reading it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Stamp {
+    /// "file", "missing" (certainly not there), or "unknown" (couldn't tell, or not a regular file).
+    pub(crate) state: &'static str,
+    /// When it was last changed, in milliseconds since 1970.
+    pub(crate) modified: Option<u64>,
+    pub(crate) size: u64,
+}
+
+impl Stamp {
+    pub(crate) fn no_file(state: &'static str) -> Self {
+        Stamp { state, modified: None, size: 0 }
+    }
+}
+
+fn stamp(base: &Path, path: &str) -> Stamp {
+    use std::io::ErrorKind;
+    let Ok(path) = relative(path) else { return Stamp::no_file("unknown") };
+    let full = base.join(path);
+    // The link itself, not where it leads: a link to nowhere is still there.
+    match fs::symlink_metadata(&full) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Stamp::no_file("missing"),
+        Err(_) => return Stamp::no_file("unknown"),
+        Ok(_) => {}
+    }
+    match full.metadata() {
+        Ok(meta) if meta.is_file() => Stamp {
+            state: "file",
+            modified: meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|time| time.as_millis() as u64),
+            size: meta.len(),
+        },
+        _ => Stamp::no_file("unknown"),
+    }
+}
+
+/// Looks at several files at once. Fails as a whole when the project folder itself can't be reached
+/// (an unplugged drive), so its files don't count as deleted.
+#[tauri::command]
+pub async fn file_stamps(root_path: String, paths: Vec<String>) -> Result<Vec<Stamp>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = root(&root_path)?;
+        Ok(paths.iter().map(|path| stamp(&base, path)).collect())
+    })
+    .await
+    .map_err(err)?
+}
+
 /// Saves an open file, but only if the disk still holds `previous`. The check and the write happen
 /// under the project-write lock, so a racing save or assistant write can't slip in between them.
 #[tauri::command]
@@ -176,10 +228,18 @@ pub fn save_file(
 }
 
 fn save_locked(_held: &crate::write_lock::Held, root_path: &str, path: &str, contents: String, previous: &str) -> Result<()> {
-    let full = resolve(&root(root_path)?, path)?;
-    let on_disk = fs::read_to_string(&full).map_err(err)?;
+    let base = root(root_path)?;
+    if stamp(&base, path).state == "missing" {
+        return Err(DISK_DELETED.into());
+    }
+    let full = resolve(&base, path)?;
+    // The file was text when it was opened, so if it isn't now, it changed.
+    let on_disk = fs::read_to_string(&full).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => DISK_CHANGED.to_string(),
+        _ => err(error),
+    })?;
     if on_disk.replace("\r\n", "\n").replace('\r', "\n") != previous {
-        return Err("The file changed on disk. Reopen it before saving.".into());
+        return Err(DISK_CHANGED.into());
     }
     let metadata = full.metadata().map_err(err)?;
     let contents = if on_disk.contains("\r\n") {
@@ -539,6 +599,73 @@ pub(crate) fn search_in(
         }
     }
     Ok(SearchResult { matches, files, truncated: false })
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or_default();
+            let path = std::env::temp_dir().join(format!("still-save-{name}-{}-{nanos:x}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+        fn root(&self) -> String { self.0.display().to_string() }
+        fn save(&self, path: &str, contents: &str, previous: &str) -> Result<()> { save_file(self.root(), path.into(), contents.into(), previous.into()) }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn a_save_never_replaces_an_outside_change() {
+        let folder = Folder::new("changed");
+        let file = folder.0.join("a.txt");
+        fs::write(&file, "one\r\n").unwrap();
+        folder.save("a.txt", "two\n", "one\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\r\n", "line endings are kept");
+        fs::write(&file, "outside\n").unwrap();
+        assert_eq!(folder.save("a.txt", "mine\n", "two\n").unwrap_err(), DISK_CHANGED);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "outside\n");
+        fs::write(&file, b"\xff\xfe").unwrap();
+        assert_eq!(folder.save("a.txt", "mine\n", "two\n").unwrap_err(), DISK_CHANGED, "no longer text");
+        assert_eq!(fs::read(&file).unwrap(), b"\xff\xfe");
+    }
+
+    #[test]
+    fn a_save_says_the_file_was_deleted_and_does_not_bring_it_back() {
+        let folder = Folder::new("deleted");
+        assert_eq!(folder.save("a.txt", "mine\n", "one\n").unwrap_err(), DISK_DELETED);
+        assert_eq!(folder.save("gone/a.txt", "mine\n", "one\n").unwrap_err(), DISK_DELETED);
+        assert!(!folder.0.join("a.txt").exists());
+    }
+
+    #[test]
+    fn stamps_tell_files_missing_files_and_the_rest_apart() {
+        let folder = Folder::new("stamps");
+        fs::create_dir(folder.0.join("sub")).unwrap();
+        fs::write(folder.0.join("a.txt"), "four").unwrap();
+        let states = |paths: &[&str]| -> Vec<Stamp> { paths.iter().map(|path| stamp(&folder.0, path)).collect() };
+        let found = states(&["a.txt", "b.txt", "gone/b.txt", "a.txt/b", "sub", "../a.txt"]);
+        assert_eq!(found.iter().map(|item| item.state).collect::<Vec<_>>(), ["file", "missing", "missing", "missing", "unknown", "unknown"]);
+        assert_eq!(found[0].size, 4);
+        assert!(found[0].modified.is_some());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", folder.0.join("link")).unwrap();
+            assert_eq!(stamp(&folder.0, "link").state, "unknown");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_project_folder_is_an_error_not_missing_files() {
+        let folder = Folder::new("unplugged");
+        let root = folder.0.join("drive").display().to_string();
+        assert!(tauri::async_runtime::block_on(file_stamps(root, vec!["a.txt".into()])).is_err());
+    }
 }
 
 /// Windows junctions are folder links any user can make. Listing (and so search, which walks the same

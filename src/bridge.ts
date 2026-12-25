@@ -284,6 +284,9 @@ export const ssh = {
 export const hostLabel = (host: SshHost) => (host.user ? host.user + '@' : '') + (host.address || host.host) + (host.port && host.port !== 22 ? ':' + host.port : '')
 
 /** File operations for a workspace, whether local, remote over SSH, or the browser preview. */
+/** A quick look at a file on disk. `unknown`: couldn't tell, so nothing may be concluded. */
+export interface FileStamp { state: 'file' | 'missing' | 'unknown'; modified: number | null; size: number }
+
 export interface FileSystem {
   list: (path?: string) => Promise<Entry[]>
   files: () => Promise<Entry[]>
@@ -293,7 +296,10 @@ export interface FileSystem {
   readChecked: (path: string) => Promise<{ contents: string; sensitive: boolean }>
   /** A binary file (PDF, image) as base64. */
   readBinary: (path: string) => Promise<string>
+  /** Refused if the file no longer holds `previous`, or is gone. */
   save: (path: string, contents: string, previous: string) => Promise<void>
+  /** Looks at files without reading them. Never asks for a server's password. */
+  stamps: (paths: string[]) => Promise<FileStamp[]>
   create: (path: string) => Promise<void>
   createFolder: (path: string) => Promise<void>
   rename: (from: string, to: string) => Promise<void>
@@ -334,7 +340,8 @@ export function fileSystem(workspace: Workspace): FileSystem {
       read: async path => normalize(await call<string>('ssh_read', { path })),
       readChecked: async path => { const result = await call<{ contents: string; sensitive: boolean }>('ssh_read_checked', { path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
       readBinary: path => call<string>('ssh_read_binary', { path }),
-      save: (path, contents) => call('ssh_write', { path, contents }),
+      save: (path, contents, previous) => call('ssh_write', { path, contents, previous }),
+      stamps: paths => invoke('ssh_stamps', { id, root, paths }),
       create: path => call('ssh_fs', { op: 'touch', path, target: null }),
       createFolder: path => call('ssh_fs', { op: 'mkdir', path, target: null }),
       rename: (from, to) => call('ssh_fs', { op: 'rename', path: from, target: to }),
@@ -350,6 +357,7 @@ export function fileSystem(workspace: Workspace): FileSystem {
     readChecked: async path => { const result = await invoke<{ contents: string; sensitive: boolean }>('read_file_checked', { rootPath, path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
     readBinary: path => invoke<string>('read_binary', { rootPath, path }),
     save: (path, contents, previous) => invoke('save_file', { rootPath, path, contents, previous }),
+    stamps: paths => invoke('file_stamps', { rootPath, paths }),
     create: path => invoke('create_file', { rootPath, path }),
     createFolder: path => invoke('create_folder', { rootPath, path }),
     rename: (from, to) => invoke('rename_path', { rootPath, from, to }),
@@ -365,7 +373,13 @@ export function fileSystem(workspace: Workspace): FileSystem {
     // The browser preview has no Rust and no real files: the display hint stands in.
     readChecked: async path => ({ contents: normalize(disk()[path] ?? ''), sensitive: sensitiveHint(path) }),
     readBinary: async () => { throw new Error('PDFs and images open in the Still desktop app.') },
-    save: async (path, contents) => write({ ...disk(), [path]: contents }),
+    save: async (path, contents, previous) => {
+      const files = disk()
+      if (!(path in files) && previous) throw new Error('The file was deleted on disk, so it wasn’t saved.')
+      if (normalize(files[path] ?? '') !== normalize(previous)) throw new Error('The file changed on disk since you opened it, so it wasn’t saved.')
+      write({ ...files, [path]: contents })
+    },
+    stamps: async paths => { const files = disk(); return paths.map(path => path in files ? { state: 'file', modified: null, size: files[path].length } : { state: 'missing', modified: null, size: 0 }) },
     create: async path => api.create(rootPath, path),
     createFolder: async () => { throw new Error('Folders are available in the Still desktop app.') },
     rename: async (from, to) => {
