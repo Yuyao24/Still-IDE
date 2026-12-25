@@ -28,7 +28,7 @@ const stubs = {
   },
 }
 const bundled = await build({ entryPoints: [root + 'src/ai.ts'], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent', plugins: [stubs] })
-globalThis.__invoke = transport({ root, keys: { anthropic: 'test-key', openai: 'test-key' }, provider: (url, init) => globalThis.__mockFetch(url, init) }).invoke
+globalThis.__invoke = transport({ root, keys: { anthropic: 'test-key', openai: 'test-key', kimi: 'test-key' }, provider: (url, init) => globalThis.__mockFetch(url, init) }).invoke
 const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'))
 
 // ---- Test values (never printed) ---------------------------------------------------------------
@@ -50,8 +50,8 @@ globalThis.__mockFetch = async (input, init = {}) => {
   if (turn.unreachable) throw new TypeError('Failed to fetch')
   if (turn.hang) return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))))
   if (turn.status) return new Response(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'busy' } }), { status: turn.status, headers: { 'content-type': 'application/json' } })
-  const kind = url.includes('/v1/messages') ? 'anthropic' : url.includes('/api/chat') ? 'ollama' : 'compat'
-  const chunks = kind === 'anthropic' ? anthropicEvents(turn) : kind === 'ollama' ? ollamaLines(turn) : compatEvents(turn)
+  const kind = url.includes('/v1/messages') ? 'anthropic' : url.includes('/api/chat') ? 'ollama' : url.includes('/v1/responses') ? 'openai' : 'compat'
+  const chunks = kind === 'anthropic' ? anthropicEvents(turn) : kind === 'ollama' ? ollamaLines(turn) : kind === 'openai' ? responsesEvents(turn) : compatEvents(turn)
   // A reply that is cut off loses its end: the connection closes, or fails.
   if (turn.cut) chunks.splice(kind === 'anthropic' ? -2 : -1)
   return stream(chunks, kind === 'ollama' ? 'application/x-ndjson' : 'text/event-stream', turn.cut === 'fails')
@@ -95,6 +95,17 @@ function compatEvents(turn) {
   if (turn.text) out.push(data({ choices: [{ delta: { content: turn.text }, ...(turn.tooLong ? { finish_reason: 'length' } : {}) }] }))
   ;(turn.tools ?? []).forEach((tool, index) => out.push(data({ choices: [{ delta: { tool_calls: [{ index, id: 'call_' + (++toolIds), function: { name: tool.name, arguments: JSON.stringify(tool.input) } }] } }] })))
   out.push('data: [DONE]\n\n')
+  return out
+}
+
+function responsesEvents(turn) {
+  const out = []
+  const send = value => out.push(`data: ${JSON.stringify(value)}\n\n`)
+  const item = value => send({ type: 'response.output_item.done', item: value })
+  if (turn.thinking) item({ type: 'reasoning', id: 'rs_' + (++toolIds), summary: [], encrypted_content: 'SEALED' + Buffer.from(turn.thinking).toString('base64') })
+  if (turn.text) { send({ type: 'response.output_text.delta', delta: turn.text }); item({ type: 'message', id: 'msg_' + (++toolIds), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: turn.text, annotations: [] }] }) }
+  for (const tool of turn.tools ?? []) item({ type: 'function_call', id: 'fc_' + (++toolIds), call_id: 'call_' + toolIds, name: tool.name, arguments: JSON.stringify(tool.input), status: 'completed' })
+  send(turn.tooLong ? { type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } } : { type: 'response.completed', response: {} })
   return out
 }
 
@@ -160,12 +171,12 @@ function recorder() {
   return { shown, events: { text: delta => { shown.text += delta }, thinking: delta => { shown.thinking += delta }, tool: call => { shown.tools.push(call) }, note: text => { shown.notes.push(text) } } }
 }
 
-const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'mock-model', githubModel: 'openai/gpt-4.1', autoApproveEdits: true }
+const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'mock-model', autoApproveEdits: true }
 
 /** Runs one reply with the given provider; returns the new history. */
 async function ask(provider, { host, history = [], prompt = 'Help me', redactor, signal = new AbortController().signal, events = recorder().events }) {
   if (provider === 'claude') return ai.askClaude({ settings, mode: 'agent', history, prompt, host, events, signal, redactor })
-  if (provider === 'compat') return ai.askCompatible({ provider: 'openai', model: 'gpt-4.1', settings, mode: 'agent', history, prompt, host, events, signal, tools: true, redactor })
+  if (provider === 'compat' || provider === 'openai') return ai.askCompatible({ provider: provider === 'openai' ? 'openai' : 'kimi', model: 'm', settings, mode: 'agent', history, prompt, host, events, signal, tools: true, redactor })
   return ai.askOllama({ settings, mode: 'agent', history, prompt, host, events, signal, redactor })
 }
 
@@ -200,7 +211,7 @@ async function test(name, run) {
 }
 function expect(condition, message) { if (!condition) throw new Error(message) }
 
-const providers = ['claude', 'compat', 'ollama']
+const providers = ['claude', 'compat', 'openai', 'ollama']
 const readEnv = { name: 'read_file', input: { path: '.env' } }
 
 // ---- The checks ---------------------------------------------------------------------------------
@@ -238,6 +249,8 @@ for (const provider of providers) {
     } else {
       expect(!carries(requests[2].raw, SECRET), 'the third request carried the secret')
     }
+    // OpenAI's encrypted thinking can't be scrubbed, so it goes back only while the reply is being made.
+    if (provider === 'openai') expect(requests[2].raw.includes('SEALED') && !JSON.stringify(history).includes('SEALED'), 'the encrypted thinking was not sent back, or was kept')
     expect(!carries(JSON.stringify(history), SECRET), 'the stored history kept the secret')
     expect(carries(shown.text, SECRET), 'the reply shown to the person was changed')
     // The next message: nothing at all, thinking included.
@@ -372,7 +385,7 @@ for (const provider of providers) {
 }
 
 for (const provider of providers) {
-  const label = { claude: 'Anthropic', compat: 'OpenAI', ollama: 'Ollama' }[provider]
+  const label = { claude: 'Anthropic', compat: 'Kimi', openai: 'OpenAI', ollama: 'Ollama' }[provider]
   for (const cut of ['closes', 'fails']) {
     await test(`${provider}: a reply whose connection ${cut} part-way is marked, and the chat goes on`, async () => {
       const redactor = new ai.Redactor()

@@ -16,25 +16,25 @@ async function start(page: Page, key = true) {
     new PerformanceObserver(list => { for (const entry of list.getEntries()) window.longTasks.push(entry.duration) }).observe({ entryTypes: ['longtask'] })
     window.chatRequests = 0
     const answers: { data: object[]; every: number; end: string }[] = []
-    window.reply = (pieces, { every = 0, end = 'done' } = {}) => { answers.push({ data: pieces.map(content => ({ content })), every, end }) }
-    window.tool = (name, args) => { answers.push({ data: [{ tool_calls: [{ index: 0, id: 'c' + Math.random(), function: { name, arguments: JSON.stringify(args) } }] }], every: 0, end: 'done' }) }
+    window.reply = (pieces, { every = 0, end = 'done' } = {}) => { answers.push({ data: pieces.map(delta => ({ type: 'response.output_text.delta', delta })), every, end }) }
+    window.tool = (name, args) => { answers.push({ data: [{ type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c' + Math.random(), name, arguments: JSON.stringify(args) } }], every: 0, end: 'done' }) }
     const real = window.fetch.bind(window)
     window.fetch = async (input, init) => {
       if (!String(input).startsWith('https://api.openai.com/')) return real(input, init)
       if (String(input).endsWith('/models')) return Response.json({ data: [] })
       window.chatRequests++
-      const answer = answers.shift() ?? { data: [{ content: 'Done.' }], every: 0, end: 'done' }
+      const answer = answers.shift() ?? { data: [{ type: 'response.output_text.delta', delta: 'Done.' }], every: 0, end: 'done' }
       const encoder = new TextEncoder()
       const body = new ReadableStream({
         async start(controller) {
           init?.signal?.addEventListener('abort', () => { try { controller.error(new DOMException('Aborted', 'AbortError')) } catch { /* ended */ } })
           try {
-            for (const delta of answer.data) {
-              controller.enqueue(encoder.encode('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n'))
+            for (const event of answer.data) {
+              controller.enqueue(encoder.encode('data: ' + JSON.stringify(event) + '\n\n'))
               if (answer.every) await new Promise(resolve => setTimeout(resolve, answer.every))
             }
             if (answer.end === 'waits') return
-            if (answer.end === 'done') controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+            if (answer.end === 'done') controller.enqueue(encoder.encode('data: {"type":"response.completed"}\n\n'))
             controller.close()
           } catch { /* aborted */ }
         },

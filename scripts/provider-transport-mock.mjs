@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 
 export const CANCELLED = 'STILL_REQUEST_CANCELLED'
 
-/** `keys`: saved keys by credential entry (anthropic, github, openai, …), plus "github-account" for
+/** `keys`: saved keys by credential entry (anthropic, openai, …), plus "github-account" for
  *  the GitHub account git is signed in to (pull requests only; Rust reads it from git). Each provider
  *  reads only its own entry, after the request has passed every check, and never falls back to
  *  another. `provider(url, init)`: the simulated provider, returning a Response. Returns `invoke` for
