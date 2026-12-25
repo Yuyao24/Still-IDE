@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ChevronDown, ChevronRight, Database as DatabaseGlyph, Download, KeyRound, Play, Plus, RefreshCw, Square, Table2, Trash2, Eye } from 'lucide-react'
 import { save } from '@tauri-apps/plugin-dialog'
 import { Icon, IconButton, SecretInput } from './ui'
-import { desktop, launcher } from './bridge'
+import { count, desktop, launcher } from './bridge'
 
 export interface DbConnection { id: string; label: string; kind: 'sqlite' | 'postgres'; path?: string; url?: string; key?: string; source: 'file' | 'env' | 'saved' }
 interface DbColumn { name: string; type: string; key: boolean }
@@ -278,7 +278,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
           {running ? <button className="text-btn is-stop" onClick={() => { if (query.current) void invoke('db_stop', { id: query.current.id }).catch(problem => notify(String(problem))) }}><Icon glyph={Square} size={11} />Stop</button>
             : <button className="text-btn primary" disabled={!current || !sql.trim()} onClick={() => { void run() }}><Icon glyph={Play} size={12} />Run</button>}
           <span className={'dbg-status' + (error ? ' is-error' : '')}>
-            {running ? 'Running' + (seconds ? ` · ${seconds} s` : '…') : stopped ? `Stopped after ${stopped.seconds} s` : error ? 'The query failed.' : result ? (result.columns.length ? `${result.truncated ? 'First ' : ''}${result.rows.length.toLocaleString('en')} row${result.rows.length === 1 ? '' : 's'}` : `${result.changed ?? 0} row${result.changed === 1 ? '' : 's'} changed`) + ` · ${result.millis} ms${result.statements > 1 ? ' · ' + result.statements + ' statements' : ''}` : current ? current.label : ''}
+            {running ? 'Running' + (seconds ? ` · ${seconds} s` : '…') : stopped ? `Stopped after ${stopped.seconds} s` : error ? 'The query failed.' : result ? (result.columns.length ? `${result.truncated ? 'First ' : ''}${count(result.rows.length)} row${result.rows.length === 1 ? '' : 's'}` : `${result.changed ?? 0} row${result.changed === 1 ? '' : 's'} changed`) + ` · ${result.millis} ms${result.statements > 1 ? ' · ' + result.statements + ' statements' : ''}` : current ? current.label : ''}
           </span>
           <span className="flex-1" />
           {canEdit && <span className="help db-hint">Double-click a cell to edit it</span>}
@@ -301,7 +301,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
           : result?.unsaved ? null
           : result ? <p className="dbg-empty tests-empty">Done. {result.changed ?? 0} row{result.changed === 1 ? '' : 's'} changed.</p>
           : <p className="dbg-empty tests-empty"><Icon glyph={DatabaseGlyph} size={13} /> Pick a table to see its rows, or write SQL above.</p>}
-        {result?.truncated && <div className="db-rest"><span>There are more rows.</span>{result.more && <button className="text-link" disabled={running} onClick={() => { void loadMore() }}>Load 2,000 more</button>}</div>}
+        {result?.truncated && <div className="db-rest"><span>There are more rows.</span>{result.more && <button className="more-link" aria-disabled={running} onClick={() => { void loadMore() }}>Load 2,000 more</button>}</div>}
         {result?.unsaved && <p className="dbg-empty tests-empty" role="alert">Nothing was saved: the transaction was still open at the end. Add COMMIT and run it all together.</p>}
       </div>
     </section>

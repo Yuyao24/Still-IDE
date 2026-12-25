@@ -2143,9 +2143,6 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .side-body .panel-error, .right-body .panel-error { padding: 18px 16px; }
 
 /* ---- Long notebook outputs, waiting database rows, the profiler's warning ---- */
-.text-link { padding: 0; border: 0; background: none; font-size: 12px; line-height: 1.5; color: var(--ink); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; text-decoration-color: var(--muted); }
-.text-link:hover:not(:disabled) { text-decoration-color: var(--ink); }
-.text-link:disabled { color: var(--muted); }
 .nb-cut { display: flex; align-items: center; gap: 16px; margin: 6px 0; padding: 6px 0; border-top: 1px dashed var(--dash); border-bottom: 1px dashed var(--dash); font: 12px var(--font-sans); color: var(--muted); }
 .nb-cut > span { flex: 1; }
 .nb-long > .nb-cut:first-child { margin-top: 0; }

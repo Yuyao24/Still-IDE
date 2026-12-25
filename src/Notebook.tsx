@@ -10,7 +10,7 @@ import DOMPurify from 'dompurify'
 import { ChevronDown, ChevronUp, CirclePlay, Code2, Eraser, Play, Plus, RotateCcw, Square, Trash2, Type } from 'lucide-react'
 import { cellExtensions } from './Editor'
 import { renderMarkdown } from './Preview'
-import { desktop } from './bridge'
+import { count, desktop } from './bridge'
 import type { Theirs } from './conflicts'
 import { Icon, IconButton } from './ui'
 
@@ -95,18 +95,18 @@ function TextOutput({ text: whole, className, lead, onOpen }: { text: string; cl
   const [all, setAll] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const text = whole.endsWith('\n') ? whole.slice(0, -1) : whole
-  const lines = useMemo(() => { let count = 1; for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) count++; return count }, [text])
+  const lines = useMemo(() => { let found = 1; for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) found++; return found }, [text])
   const bold = lead && <b>{lead}</b>
   if (lines <= longOutput) return <pre className={className}>{bold}{whole}</pre>
   // The button that was pressed goes away: focus moves to the one that takes its place.
   const show = (next: boolean) => { setAll(next); requestAnimationFrame(() => box.current?.querySelector('button')?.focus()) }
-  const actions = <><button className="text-link" onClick={() => show(!all)}>{all ? 'Show less' : 'Show all'}</button>
-    {onOpen && <button className="text-link" onClick={() => onOpen((lead ?? '') + whole)}>Open in a tab</button>}</>
+  const actions = <><button className="more-link" onClick={() => show(!all)}>{all ? 'Show less' : 'Show all'}</button>
+    {onOpen && <button className="more-link" onClick={() => onOpen((lead ?? '') + whole)}>Open in a tab</button>}</>
   return <div className="nb-long" ref={box}>
-    {all ? <><div className="nb-cut"><span>{lines.toLocaleString('en')} lines</span>{actions}</div>
+    {all ? <><div className="nb-cut"><span>{count(lines)} lines</span>{actions}</div>
         <pre className={className} tabIndex={0} role="region" aria-label="The whole output">{bold}{whole}</pre></>
       : <><pre className={className + ' is-part'}>{bold}{text.slice(0, cut(text, firstLines))}</pre>
-        <div className="nb-cut"><span>{(lines - firstLines - lastLines).toLocaleString('en')} lines hidden</span>{actions}</div>
+        <div className="nb-cut"><span>{count(lines - firstLines - lastLines)} lines hidden</span>{actions}</div>
         <pre className={className + ' is-part'}>{text.slice(cut(text, lastLines, true) + 1)}</pre></>}
   </div>
 }
