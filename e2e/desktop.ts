@@ -57,6 +57,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
     const commands: Record<string, (args: Args) => unknown> = {
       'plugin:event|listen': ({ event, handler }) => { listeners.push({ event, handler: Number(handler) }); return Number(handler) },
       'plugin:event|unlisten': ({ eventId }) => { const at = listeners.findIndex(item => item.handler === Number(eventId)); if (at >= 0) listeners.splice(at, 1) },
+      'plugin:window|close': () => { window.emit('tauri://close-requested', null) },
       ssh_prompt_answer: args => { window.answers.push(args) },
       home_state: () => ({ projectsRoot: '/', suggestedRoot: '/', projects: [] }),
       launch_target: () => ({ path: '/test', directory: true }),

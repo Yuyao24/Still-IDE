@@ -692,6 +692,8 @@ select.field { padding-block: 5px; }
 
 /* ---- Settings -------------------------------------------------------------- */
 .settings-backdrop { align-items: center; padding: 24px; }
+/* A question asked while the settings are open, such as before closing Still. */
+.modal-backdrop.is-question { z-index: 46; }
 .settings { width: min(940px, 100%); height: min(680px, calc(100vh - 48px)); display: grid; grid-template-columns: 200px minmax(0, 1fr); background: var(--editor); border: 1px solid var(--float-line); box-shadow: var(--lift); overflow: hidden; animation: rise var(--base) var(--ease); }
 .settings-nav { background: var(--editor); border-right: 1px solid var(--line); padding: 14px 8px; display: flex; flex-direction: column; gap: 1px; }
 .settings-nav button { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px; border-radius: 4px; color: var(--secondary); text-align: left; }
