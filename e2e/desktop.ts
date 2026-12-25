@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test'
 // memory, and a command can be held (window.hold) and let go (window.release), so a test can act while
 // it runs. What the real commands do is tested in src-tauri.
 
-declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
+declare global { interface Window { disk: Record<string, string>; hold: (command: string) => void; release: (command: string) => void; fail: (command: string, error: string | null) => void; branch: string | null; diverged: boolean; notText: string; blocked: number; held: (command: string) => boolean; calls: Record<string, number>; protect: boolean; modified: number; kept: string[]; backup: string } }
 
 export async function start(page: Page, settings: object = {}, files: Record<string, string> = { 'b.py': 'bravo = 1\n', 'a.py': 'alpha = 1\n' }, shown?: string | null, restored?: string) {
   const selected = Object.keys(files).at(-1)!
@@ -54,7 +54,13 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       rename_path: ({ from, to }) => { window.disk[to] = window.disk[from]; delete window.disk[from] },
       // Switching to another branch: only a.py is different there, by not being there at all.
       git_checkout: ({ branch }) => { window.branch = branch; delete window.disk['a.py'] },
-      git_checkout_pr: () => { window.branch = 'pr-7'; delete window.disk['a.py']; return 'pr-7' },
+      // The pull request doesn't have a.py. `window.diverged`: its branch here and the pull request both moved on.
+      git_checkout_pr: ({ keep }) => {
+        if (window.diverged && !keep) return { branch: 'pr-7', switched: false, own: 2, kept: null }
+        window.branch = 'pr-7'
+        delete window.disk['a.py']
+        return { branch: 'pr-7', switched: true, own: window.diverged ? 2 : 0, kept: keep === 'latest' ? 'pr-7-mine' : null }
+      },
       git_branches: () => ({ current: window.branch, local: ['main', 'other'], remote: [] }),
       agent_write: write,
       create_file: ({ path }) => { if (path in window.disk) throw new Error('File exists'); window.disk[path] = '' },

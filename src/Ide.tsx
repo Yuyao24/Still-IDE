@@ -2033,14 +2033,50 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 
   // ---- Git: stashes, and staging or reverting one change from the gutter ----
   async function runStash(action: 'push' | 'pop' | 'apply' | 'drop', index?: number, message?: string) {
-    try {
-      await ownChange(async () => {
+    if ((action === 'pop' || action === 'apply') && !tabsSaved('bringing back a stash')) return
+    await ownChange(async () => {
+      try {
         await api.stash(workspace.root, action, index, message)
         notify(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
-        await refreshGit()
-        await refreshOpenTabs(false, undefined, true)
+      } catch (error) { notify(error) }
+      // After a failure too: a stash that conflicts has changed files.
+      await refreshGit()
+      void refreshFiles()
+      await refreshOpenTabs(false, undefined, true)
+    })
+  }
+  /** Before Git replaces files in the project: false, after saying so, if an open file has unsaved changes. */
+  function tabsSaved(before: string) {
+    const flush = flushPendingFor(null)
+    if (!flush.ok) { notify(new FlushError(flush.failed).message); return false }
+    if (!tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) return true
+    notify('Save or close modified files before ' + before + '.')
+    return false
+  }
+  /** Switches to a pull request's branch. If that has commits of its own and the pull request has new
+   *  ones too, asks which to show (`keep`); neither is lost. */
+  async function checkoutPr(number: number, keep?: 'mine' | 'latest') {
+    if (activeJob.current || gitBusy) { notify('Wait for the current operation to finish.'); return }
+    if (!tabsSaved('switching branches')) return
+    setGitBusy(true)
+    try {
+      await ownChange(async () => {
+        const done = await api.checkoutPr(workspace.root, number, keep)
+        const commits = done.own === 1 ? '1 commit' : done.own + ' commits'
+        if (!done.switched) {
+          setDialog({
+            title: 'Update ' + done.branch + '?',
+            description: 'Pull request #' + number + ' has new commits, and your branch ' + done.branch + ' has ' + commits + ' that ' + (done.own === 1 ? 'isn\u2019t' : 'aren\u2019t') + ' in it. Updating moves yours to a separate branch, so nothing is lost.',
+            label: 'Update and keep mine', action: () => { void checkoutPr(number, 'latest') },
+            secondary: { label: 'Switch without updating', action: () => { void checkoutPr(number, 'mine') } },
+          })
+          return
+        }
+        notify('Switched to ' + done.branch + ' (pull request #' + number + ').'
+          + (done.kept ? ' Your ' + commits + ' ' + (done.own === 1 ? 'is' : 'are') + ' in the branch ' + done.kept + '.' : done.own ? ' It has ' + commits + ' that ' + (done.own === 1 ? 'isn\u2019t' : 'aren\u2019t') + ' in the pull request.' : ''))
+        await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
       })
-    } catch (error) { notify(error) }
+    } catch (error) { notify(error) } finally { setGitBusy(false) }
   }
   // Files changed on disk under the open tabs (another program, a script, Git).
   const looking = useRef(false)
@@ -2805,7 +2841,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     let url = ''
     if (desktop) try { [branches, url] = await Promise.all([api.branches(workspace.root), api.remoteUrl(workspace.root).catch(() => '')]) } catch (error) { notify(error); return }
     const checkout = (branch: string, create = false) => {
-      if (tabsRef.current.some(tab => dirty(tab) && !onlyGone(tab))) { notify('Save or close modified files before switching branches.'); return }
+      if (!tabsSaved('switching branches')) return
       setGitBusy(true)
       void ownChange(() => api.checkout(workspace.root, branch, create).then(async () => {
         await refreshGit(); void refreshLog(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
@@ -4116,10 +4152,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         onRestored={(path, from) => { void restoredFile(path, from) }} />
     </FullView>}
     {fullView === 'pulls' && <FullView title="Pull requests" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
-      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkout => ownChange(async () => {
-        await checkout()
-        await refreshGit(); void refreshFiles(); await refreshOpenTabs(false, undefined, true)
-      })} />
+      <PullRequests rootPath={workspace.root} notify={notify} onLink={openLink} onCheckout={checkoutPr} />
     </FullView>}
     {fullView === 'files' && <FullView title="Files" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
