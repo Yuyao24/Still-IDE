@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from 'react'
 import type { LucideIcon } from 'lucide-react'
 
-export type NoticeKind = 'info' | 'done' | 'warn' | 'error'
+export type NoticeKind = 'info' | 'done' | 'warn' | 'error' | 'busy'
 export interface NoticeAction { label: string; run: () => void }
 export interface NoticeOptions {
   kind?: NoticeKind
@@ -16,6 +16,8 @@ export interface NoticeOptions {
 }
 export interface Notice extends Required<Pick<NoticeOptions, 'kind' | 'detail' | 'actions'>> {
   id: number
+  /** Stays the same when a newer one takes its place on screen, so that the card changes and doesn’t come in again. */
+  key: number
   title: string
   icon?: LucideIcon
   about?: string
@@ -63,8 +65,9 @@ export const notices = {
     const same = state.list.find(item => item.kind === kind && item.title === title && item.detail === detail)
     // About the same thing but no longer the same: the older one is out of date.
     const old = same ?? state.list.find(item => options.about !== undefined && item.about === options.about)
+    const id = ++lastId
     const notice: Notice = {
-      id: ++lastId, kind, title, detail, icon: options.icon, about: options.about, actions: options.actions ?? [],
+      id, key: old && state.shown.includes(old.id) ? old.key : id, kind, title, detail, icon: options.icon, about: options.about, actions: options.actions ?? [],
       time: Date.now(), times: same ? same.times + 1 : 1, seen: state.open,
     }
     let shown = state.open ? [] : [...state.shown.filter(id => id !== old?.id), notice.id]
@@ -73,7 +76,7 @@ export const notices = {
       const out = shown.slice(0, -1).find(id => state.list.find(item => item.id === id)?.kind !== 'error') ?? shown[0]
       shown = shown.filter(id => id !== out)
     }
-    set({ list: [notice, ...state.list.filter(item => item !== old)].slice(0, MOST_KEPT), shown, arrived: state.arrived + 1 })
+    set({ list: [notice, ...state.list.filter(item => item !== old)].slice(0, MOST_KEPT), shown, arrived: state.arrived + (kind === 'busy' ? 0 : 1) })
   },
 
   /** Off the screen, still in the list. `seen`: the person closed or used it, so the bell doesn't count it. */
@@ -87,6 +90,11 @@ export const notices = {
     if (!over.length) return
     const ids = new Set(over.map(item => item.id))
     set({ shown: state.shown.filter(id => !ids.has(id)), list: state.list.map(item => ids.has(item.id) ? { ...item, actions: [], about: undefined, seen: true } : item) })
+  },
+  /** Something under way is over, or can be seen elsewhere: nothing is left of it. */
+  drop(about: string) {
+    const over = state.list.find(item => item.kind === 'busy' && item.about === about)
+    if (over) set({ shown: state.shown.filter(id => id !== over.id), list: state.list.filter(item => item !== over) })
   },
   /** The person went elsewhere: it isn't in the way there, and stays in the list. */
   leave(about: string) {

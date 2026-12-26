@@ -31,6 +31,17 @@ test('one that fades still counts; opening the list sees them all', () => {
   notices.close()
   expect(notices.unseen()).toBe(0)
 })
+test('what is under way becomes how it ended in the same card, and leaves nothing if it is seen elsewhere', () => {
+  notify('Pushing main…', { kind: 'busy', about: 'push' })
+  const [first] = notices.get().list
+  notify.done('Pushed main.', { about: 'push' })
+  expect(notices.get().list.map(item => [item.title, item.key])).toEqual([['Pushed main.', first.key]])
+  notices.drop('push')
+  expect(titles()).toEqual(['Pushed main.'])
+  notify('Pushing main…', { kind: 'busy', about: 'push' })
+  notices.drop('push')
+  expect(notices.get().list).toEqual([])
+})
 test('a failed save is over once it works', async () => {
   const run = vi.fn()
   notify.fail('app.py couldn’t be saved', { about: 'save:app.py', actions: [{ label: 'Try again', run }] })
