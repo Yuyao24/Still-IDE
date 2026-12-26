@@ -14,6 +14,7 @@ import { renderMarkdown } from './Preview'
 import { count, desktop } from './bridge'
 import type { Theirs } from './conflicts'
 import { Icon, IconButton } from './ui'
+import { Roll, TurnButton } from './motion'
 
 type Output =
   | { output_type: 'stream'; name: string; text: string | string[] }
@@ -337,8 +338,9 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     return () => { void stop.then(unlisten => unlisten()); void invoke('notebook_stop', { id }).catch(() => {}) }
   }, [])
 
-  async function ensureKernel() {
-    if (kernel === 'idle' || kernel === 'busy') return true
+  /** `again`: it was just stopped, whatever this render still says. */
+  async function ensureKernel(again = false) {
+    if (!again && (kernel === 'idle' || kernel === 'busy')) return true
     if (allow && !await allow()) return false
     setKernel('starting')
     try { setVersion(await invoke<string>('notebook_start', { rootPath, path, id })); setKernel('idle'); return true }
@@ -361,11 +363,20 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
     setQueueNow([...queueRef.current, ...code.filter(item => !queueRef.current.includes(item))])
     if (!busy) send(code[0])
   }
+  /** A restart shows that it goes on, and for a moment that it is over. */
+  const [restarting, setRestarting] = useState<'now' | 'done' | null>(null)
+  useEffect(() => {
+    if (restarting !== 'done') return
+    const timer = setTimeout(() => setRestarting(null), 2400)
+    return () => clearTimeout(timer)
+  }, [restarting])
   async function restart() {
+    if (restarting === 'now') return
+    setRestarting('now')
     await invoke('notebook_stop', { id }).catch(() => {})
     clearTimeout(stuckTimer.current); setStuck(null)
     setQueueNow([]); setKernel('off'); counter.current = 0
-    await ensureKernel()
+    setRestarting(await ensureKernel(true) ? 'done' : null)
   }
   async function interrupt() {
     const count = counter.current
@@ -474,14 +485,17 @@ export function Notebook({ text, path, rootPath, canRun, allow, why, onChange, t
   </div>
   if (!book) { const problem = parse(text); return <div className="nb">{banner}<p className="doc-message">{typeof problem === 'string' ? problem : ''} Use the Edit view to see the raw file.</p></div> }
   const status = !canRun ? why : kernel === 'off' ? 'Kernel starts when you run a cell' : kernel === 'starting' ? 'Starting Python…' : kernel === 'dead' ? (version.includes('not found') ? version : 'Kernel stopped. Run a cell to start it again.') : kernel === 'busy' && stuck === counter.current ? 'Still running. Restart the kernel to stop it (clears variables).' : (kernel === 'busy' ? 'Running… · ' : 'Idle · ') + version
+  // Running a cell straight after is newer news than the restart.
+  const phase = restarting === 'done' && kernel !== 'idle' ? null : restarting
 
   return <div className="nb" ref={root} tabIndex={-1} onKeyDownCapture={undoDelete}>
     <div className="nb-bar">
       <button className="text-btn primary" disabled={!canRun || kernel === 'starting'} onClick={() => { void run(book.cells.map(cell => cell.id)) }}><Icon glyph={CirclePlay} size={13} />Run all</button>
       <IconButton glyph={Square} label="Interrupt" disabled={kernel !== 'busy'} onClick={() => { void interrupt() }} />
-      <IconButton glyph={RotateCcw} label="Restart the kernel (clears variables)" disabled={!canRun} onClick={() => { void restart() }} />
+      <TurnButton glyph={RotateCcw} back label="Restart the kernel (clears variables)" busy={restarting === 'now'} failed={kernel === 'dead' || kernel === 'off'} disabled={!canRun || restarting === 'now'} onClick={() => { void restart() }} />
       <IconButton glyph={Eraser} label="Clear all outputs" onClick={() => update(value => ({ ...value, cells: value.cells.map(cell => ({ ...cell, outputs: [], execution_count: null })) }))} />
-      <span className={'nb-status is-' + kernel}><i />{status}</span>
+      <span className={'nb-status is-' + (restarting === 'now' ? 'busy' : kernel) + (restarting === 'done' ? ' is-back' : '')}><i /><Roll id={phase ?? ''} text={phase === 'now' ? 'Restarting…' : phase === 'done' ? 'Restarted, variables cleared' : status ?? ''} /></span>
+      {restarting && <span className={'nb-track is-' + restarting} aria-hidden="true" />}
     </div>
     {banner}
     <div className="nb-cells" ref={cellList}>
