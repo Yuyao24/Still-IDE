@@ -932,8 +932,8 @@ function GitSettings() {
 }
 
 /** Signs git in to a GitHub account: commits carry that name and email, and pushes use the token. */
-/** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
-const builtInGithubClientId = ''
+/** The Client ID of Still's own GitHub OAuth app (with device flow on), for signing in through the browser. Public, not a secret. */
+const githubClientId = 'Ov23liK3HTPOi8uxJi94'
 
 type Account = { login: string; name: string; email: string }
 /** Where Still keeps the sign-in when git has no password store: until it closes, or in a plain text file. */
@@ -963,7 +963,6 @@ export function GithubAccount() {
   const [account, setAccount] = useState(savedAccount)
   const refresh = () => { if (desktop) void invoke<{ name: string; email: string; everywhere: boolean }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
-  const { settings, update } = useSettings()
   const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
   const cancelled = useRef(false)
   useEffect(() => () => { cancelled.current = true }, [])
@@ -982,14 +981,12 @@ export function GithubAccount() {
   /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device.
    *  On desktop the exchange happens in Rust: the device code and the access token never reach this page. */
   async function browserSignIn() {
-    const clientId = (settings.githubClientId || builtInGithubClientId).trim()
-    if (!clientId) return
     setBusy(true); setMessage(''); cancelled.current = false
     let flow = ''
     try {
       const keep = await whereToKeep()
       if (keep === false || cancelled.current) return
-      const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId })
+      const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId: githubClientId })
       flow = start.id
       setDevice({ code: start.userCode, url: start.verificationUri })
       void navigator.clipboard.writeText(start.userCode).catch(() => {})
@@ -1049,9 +1046,9 @@ export function GithubAccount() {
       <div className="setting-row">
         <span className="setting-text"><span>Sign in through the browser</span>
           <small>{device ? 'Waiting for GitHub… approve the code below in your browser.'
-            : (settings.githubClientId || builtInGithubClientId) ? 'Opens github.com with a short code to approve; nothing to paste.' : 'Needs a GitHub OAuth app’s Client ID below (a one-time setup).'}</small></span>
+            : 'Opens github.com with a short code to approve; nothing to paste.'}</small></span>
         {device ? <button className="text-btn" onClick={() => { cancelled.current = true; setDevice(null); setBusy(false); setMessage('Sign-in cancelled. Nothing was changed.', 'error') }}>Cancel</button>
-          : <button className="text-btn primary" disabled={busy || !desktop || !(settings.githubClientId || builtInGithubClientId)} onClick={() => { void browserSignIn() }}>Sign in with GitHub</button>}
+          : <button className="text-btn primary" disabled={busy || !desktop} onClick={() => { void browserSignIn() }}>Sign in with GitHub</button>}
       </div>
       {device && <div className="device-panel" role="status">
         <span className="device-label">Your code</span>
@@ -1060,15 +1057,6 @@ export function GithubAccount() {
         <CopyButton text={device.code} />
       </div>}
       {message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
-      {!builtInGithubClientId && <details className="github-app-setup">
-        <summary>OAuth app for browser sign-in</summary>
-        <ol className="help">
-          <li>github.com → Settings → Developer settings → OAuth Apps → New OAuth App.</li>
-          <li>Any name (for example “Still”), homepage <code>https://github.com/Yuyao24/still-ide</code>, callback <code>http://127.0.0.1</code>.</li>
-          <li>After creating it, tick <b>Enable Device Flow</b> and save, then copy its Client ID here. No secret is needed.</li>
-        </ol>
-        <label className="form-grid">Client ID<input className="field" value={settings.githubClientId} onChange={event => update({ githubClientId: event.target.value.trim() })} placeholder="Ov23li…" spellCheck={false} autoComplete="off" /></label>
-      </details>}
       <form className="form-grid mt-3" onSubmit={event => { event.preventDefault(); void signIn().catch(() => {}) }}>
         <label>Or paste a personal access token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder="github_pat_… or ghp_…" autoComplete="off" spellCheck={false} disabled={!desktop} /></label>
         <div className="flex items-center gap-2">
