@@ -9,7 +9,7 @@ const warnOnly = config => ({
 })
 
 export default [
-  { ignores: ['dist/', 'src-tauri/', '.lt/', 'node_modules/', 'test-results/', 'playwright-report/', 'coverage/'] },
+  { ignores: ['dist/', 'src-tauri/', 'node_modules/', 'test-results/', 'playwright-report/', 'coverage/'] },
   ...tseslint.configs.recommended.map(warnOnly),
   warnOnly(reactHooks.configs.flat.recommended),
 ]
