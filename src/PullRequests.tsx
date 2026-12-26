@@ -8,7 +8,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { api, desktop } from './bridge'
 import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
-import { Icon, IconButton, relativeTime } from './ui'
+import { Arriving, Hairline } from './Skeleton'
+import { Icon, relativeTime, SpinButton } from './ui'
 import type { Notify } from './notices'
 
 interface Pull { number: number; title: string; user: { login: string }; head: { ref: string }; base: { ref: string }; created_at: string; updated_at: string; draft: boolean; body: string | null; html_url: string; comments?: number }
@@ -65,6 +66,15 @@ function PatchView({ patch }: { patch: string }) {
   return <pre className="pr-patch">{patch.split('\n').map((line, index) => <span key={index} className={line.startsWith('@@') ? 'is-hunk' : line.startsWith('+') ? 'is-add' : line.startsWith('-') ? 'is-del' : ''}>{line + '\n'}</span>)}</pre>
 }
 
+// The hairlines where rows and files will be. How many are coming isn't known yet, so these are a guess.
+const ROWS = [[82, 58], [68, 72], [88, 50], [60, 66], [76, 54], [70, 62]]
+const listSkeleton = ROWS.map(([title, detail], index) => <div key={index} className="history-row"><b><Hairline width={title + '%'} turn={index * 2} /></b><span><Hairline width={detail + '%'} turn={index * 2 + 1} /></span></div>)
+const FILES = [{ name: 24, lines: [44, 70, 52, 62, 36] }, { name: 30, lines: [50, 66, 40] }, { name: 22, lines: [58, 48] }]
+const filesSkeleton = FILES.map(({ name, lines }, index) => <div key={index} className="pr-file">
+  <div className="pr-file-head"><Hairline width={name + '%'} turn={index * 4} /><Hairline width="84px" turn={index * 4 + 1} /></div>
+  <div className="pr-patch">{lines.map((width, line) => <Hairline key={line} width={width + '%'} turn={index * 4 + line + 2} />)}</div>
+</div>)
+
 export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: Notify; onCheckout: (number: number) => Promise<void>; onLink: (url: string) => void }) {
   const [repo, setRepo] = useState<{ owner: string; repo: string } | null | undefined>(undefined)
   const [pulls, setPulls] = useState<Pull[] | null>(null)
@@ -83,9 +93,9 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
     try {
       const found = repoFrom(await api.remoteUrl(rootPath))
       setRepo(found)
-      if (!found) return
-      setPulls(await github<Pull[]>(prPaths.list(found)))
-    } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls([]) }
+      if (found) setPulls(await github<Pull[]>(prPaths.list(found)))
+      return true
+    } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls(null); return false }
   }
   useEffect(() => { void load() }, [])
   const shown = useRef<number | null>(null)
@@ -119,16 +129,17 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
 
   return <>
     <div className="full-side island side pr-side">
-      <div className="pr-side-head"><span>{repo ? repo.owner + '/' + repo.repo : 'Pull requests'}</span><IconButton glyph={RefreshCw} label="Refresh" onClick={() => { void load() }} /></div>
+      <div className="pr-side-head"><span>{repo ? repo.owner + '/' + repo.repo : 'Pull requests'}</span><SpinButton glyph={RefreshCw} label="Refresh" onClick={load} /></div>
       <div className="history-list">
-        {repo === null && <p className="full-empty">This project's origin isn't on GitHub.</p>}
-        {error && <p className="full-empty">{error}</p>}
-        {pulls?.length === 0 && !error && repo && <p className="full-empty">No open pull requests.</p>}
-        {!pulls && repo !== null && !error && <p className="full-empty">Loading…</p>}
-        {pulls?.map(pull => <button key={pull.number} className={'history-row' + (picked?.number === pull.number ? ' is-active' : '')} onClick={() => setPicked(pull)}>
-          <b><span className="pr-number">#{pull.number}</span> {pull.title}{pull.draft ? ' · draft' : ''}</b>
-          <span>{pull.user.login} · {pull.head.ref} → {pull.base.ref} · {relativeTime(Date.parse(pull.updated_at))}</span>
-        </button>)}
+        <Arriving waiting={!pulls && repo !== null && !error} skeleton={listSkeleton}>
+          {repo === null && <p className="full-empty">This project's origin isn't on GitHub.</p>}
+          {error && <p className="full-empty">{error}</p>}
+          {pulls?.length === 0 && !error && repo && <p className="full-empty">No open pull requests.</p>}
+          {pulls?.map(pull => <button key={pull.number} className={'history-row' + (picked?.number === pull.number ? ' is-active' : '')} onClick={() => setPicked(pull)}>
+            <b><span className="pr-number">#{pull.number}</span> {pull.title}{pull.draft ? ' · draft' : ''}</b>
+            <span>{pull.user.login} · {pull.head.ref} → {pull.base.ref} · {relativeTime(Date.parse(pull.updated_at))}</span>
+          </button>)}
+        </Arriving>
       </div>
     </div>
     <div className="full-main pr-main">
@@ -143,10 +154,10 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
         </div>
         {body ? <article className="doc-markdown pr-body" dangerouslySetInnerHTML={{ __html: body }} /> : <p className="muted pr-body">No description.</p>}
         <h3 className="pr-section">Files changed {files ? `· ${files.length}` : ''}</h3>
-        {!files ? <p className="muted">Loading…</p> : files.map(file => <details key={file.filename} className="pr-file" open={files.length <= 6}>
+        <Arriving key={picked.number} waiting={!files} skeleton={filesSkeleton}>{files?.map(file => <details key={file.filename} className="pr-file" open={files.length <= 6}>
           <summary><span className="pr-file-name">{file.filename}</span><span className="pr-stat"><b className="is-add">+{file.additions}</b> <b className="is-del">−{file.deletions}</b> · {file.status}</span></summary>
           {file.patch ? <PatchView patch={file.patch} /> : <p className="muted">No text diff (binary or too large).</p>}
-        </details>)}
+        </details>)}</Arriving>
         <h3 className="pr-section">Conversation {comments ? `· ${comments.length}` : ''}</h3>
         {comments?.map(comment => <div key={comment.id} className="pr-comment"><p className="muted">{comment.user.login} · {relativeTime(Date.parse(comment.created_at))}</p><div className="doc-markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(comment.body) }} /></div>)}
         <div className="pr-reply">
