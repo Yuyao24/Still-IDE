@@ -1,5 +1,6 @@
 // Checks scripts/publish-latest.mjs against a made-up release: wherever publishing stops, latest.json
 // must name files that are all there, with the signature of exactly that file. Run: npm run test:publish
+import { readFileSync } from 'node:fs'
 import { newer, outdated, publish, publishedName } from './publish-latest.mjs'
 
 const results = []
@@ -47,6 +48,20 @@ const run = (release, files, version, signed = true) => publish({ release, files
 const failure = promise => promise.then(() => null, error => error.message)
 
 const first = built('0.9.39')
+{
+  // Run #127 published its files as 0.9.127-test while latest.json said 0.9.127.
+  const test = Object.fromEntries(Object.entries(built('0.9.47-test')).map(([name, file]) => {
+    const path = name.replace('Still_0.9.47-test_aarch64.app', 'Still_0.9.47_aarch64.app')
+    return [path, { ...file, path }]
+  }))
+  const release = made(first); await run(release, first, '0.9.39')
+  const before = JSON.stringify([...release.held])
+  release.use(test, Infinity)
+  const said = await failure(run(release, test, '0.9.47'))
+  check('files of a test build are never published', /isn't version/.test(said) && JSON.stringify([...release.held]) === before, said)
+  const workflow = readFileSync(new URL('../.github/workflows/build.yml', import.meta.url), 'utf8')
+  check('a build of main gets a version without -test', /VERSION: 0\.9\.\$\{\{ github\.run_number \}\}\$\{\{ github\.ref != 'refs\/heads\/main' && github\.ref_type != 'tag' && '-test' \|\| '' \}\}/.test(workflow))
+}
 {
   const release = made(first)
   check('the first build is published', await run(release, first, '0.9.39') && !broken(release), broken(release))

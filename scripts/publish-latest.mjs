@@ -35,7 +35,8 @@ export function updateFiles(names, version, signed) {
   const only = ending => {
     const found = names.filter(name => name.endsWith(ending))
     if (found.length !== 1) throw new Error(`Expected one ${ending} file, found ${found.length}. Nothing was published.`)
-    if (versionOf(found[0]) !== version) throw new Error(`${found[0]} isn't version ${version}. Nothing was published.`)
+    // A test build (0.9.127-test) counts as older than 0.9.127, so Still would offer it as an update for ever.
+    if (versionOf(found[0]) !== version || found[0].includes(`_${version}-`)) throw new Error(`${found[0]} isn't version ${version}. Nothing was published.`)
     return found[0]
   }
   INSTALLERS.forEach(only)

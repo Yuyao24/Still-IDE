@@ -103,10 +103,11 @@ jobs:
       # Every build gets a higher version (0.9.<run number>), so installed copies see it as an update.
       # A build of another branch is 0.9.<run number>-test: that shows what it is, and it counts as
       # lower than the public build of the same number, so the next build of main always replaces it.
+      # ('-test' has to come first: an empty text counts as false here, so "&& '' ||" never gives ''.)
       - name: Stamp the version
         shell: bash
         env:
-          VERSION: 0.9.${{ github.run_number }}${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && '' || '-test' }}
+          VERSION: 0.9.${{ github.run_number }}${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' && '-test' || '' }}
         run: node -e "const f='src-tauri/tauri.conf.json';const c=JSON.parse(require('fs').readFileSync(f));c.version=process.env.VERSION;require('fs').writeFileSync(f,JSON.stringify(c,null,2))"
 
       # Updates are signed with the key in the TAURI_SIGNING_PRIVATE_KEY secret. Without it, the build still works, just without update files.
