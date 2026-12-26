@@ -193,6 +193,9 @@ export async function pickFolder(title: string): Promise<string | null> {
   return !path || Array.isArray(path) ? null : path
 }
 
+/** Sent when another projects folder was chosen. */
+export const rootChanged = 'still:projects-folder'
+
 const demoHome = (): HomeState => ({
   projectsRoot: '~/Projects', suggestedRoot: '~/Projects',
   projects: [{
@@ -203,7 +206,14 @@ const demoHome = (): HomeState => ({
 
 export const home = {
   state: async (): Promise<HomeState> => desktop ? invoke('home_state') : demoHome(),
-  setRoot: (path: string) => invoke<string>('set_projects_root', { path }),
+  /** Chooses the projects folder, and makes it if it isn't there. Home shows the change at once, also when it was made elsewhere. */
+  setRoot: async (path: string) => {
+    const root = await invoke<string>('set_projects_root', { path })
+    dispatchEvent(new Event(rootChanged))
+    return root
+  },
+  /** How many folders in it would show on Home as projects; null when it doesn't exist yet. */
+  countFolders: (path: string) => invoke<number | null>('count_project_folders', { path }),
   open: async (path: string): Promise<Workspace> => desktop ? invoke('open_project', { path }) : demo,
   /** A single file on its own, without making its folder a project. */
   openFile: async (path: string): Promise<Workspace> => {

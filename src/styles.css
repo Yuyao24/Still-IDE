@@ -822,10 +822,6 @@ button.journal-line:hover > span { text-decoration: underline; text-underline-of
 .paper-search input:focus { width: 200px; }
 .paper-search input::placeholder { color: var(--muted); }
 .paper-search:hover input::placeholder { color: var(--ink); }
-.setup-card { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 20px 22px; border: 1px solid var(--line); }
-.setup-card h2 { font-size: 14px; font-weight: 600; }
-.setup-card p { color: var(--secondary); font-size: 12.5px; max-width: 520px; margin-top: 4px; }
-.setup-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
 /* Journal sheet */
 .journal-sheet section + section { margin-top: 22px; }
@@ -2102,7 +2098,7 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-steps button { position: relative; z-index: 1; }
 .intro-steps button i { width: 10px; height: 10px; border: 1.5px solid currentColor; background: var(--editor); transition: background-color 300ms var(--ease); }
 /* A line joins the five step markers and fills down to the current one. */
-.intro-steps::before, .intro-steps::after { content: ''; position: absolute; left: 44.5px; top: calc(96px + 21px); width: 1px; height: calc(42px * 4 + 2px * 4); background: var(--line); }
+.intro-steps::before, .intro-steps::after { content: ''; position: absolute; left: 44.5px; top: calc(96px + 21px); width: 1px; height: calc(44px * (var(--steps) - 1)); background: var(--line); }
 .intro-steps::after { background: var(--ink); transform-origin: top; transform: scaleY(var(--progress, 0)); transition: transform 600ms cubic-bezier(.65, 0, .25, 1); }
 .intro-steps button.is-reached { color: var(--secondary); }
 .intro-steps button.is-reached:not(.is-current) i { background: currentColor; }
@@ -2137,6 +2133,11 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .intro-git .settings-group > h3, .intro-git .settings-group > .help:first-of-type { display: none; }
 .intro-foot { display: flex; justify-content: space-between; align-items: center; padding: 18px 64px 36px 32px; }
 .intro-foot .paper-btn { min-width: 120px; }
+.intro-next { display: flex; align-items: center; gap: 22px; }
+.intro-folder { max-width: 460px; min-height: 44px; padding: 6px 8px 6px 14px; border-radius: 0; background: var(--editor); }
+.intro-folder .truncate { font: 12.5px var(--font-mono); color: var(--ink); }
+.intro-body > .intro-note { max-width: 460px; min-height: 20px; margin: 10px 0 0; font-size: 12.5px; }
+.intro-body > .form-error { color: var(--red); }
 @media (max-width: 900px) { .intro-main { left: 0; } }
 .reduce-motion :is(.intro-mark, .intro-mark rect, .intro-title, .intro-left, .intro-large, .intro-start, .intro-main), .reduce-motion .intro-steps::after { transition: none; }
 .reduce-motion .intro-side * { animation: none !important; }

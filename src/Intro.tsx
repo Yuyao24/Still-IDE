@@ -1,18 +1,20 @@
 // The first-run introduction. It opens with a small [still] and then the welcome page (the whole window: Still's
 // icon, the greeting and Get started). From there the setup slides in from the right while the icon and the
-// greeting move to their places on the left: five short steps joined by a line that fills as you go (profile,
-// import, appearance, editor and Git), with the icon's squares moving on at each one (IntroMark.tsx).
+// greeting move to their places on the left: six short steps joined by a line that fills as you go (profile,
+// import, projects folder, appearance, editor and Git), with the icon's squares moving on at each one (IntroMark.tsx).
 // Everything is optional and can be changed in Settings.
 import { useEffect, useRef, useState } from 'react'
+import { FolderOpen } from 'lucide-react'
 import { useSettings } from './settings'
 import { fadeTheme, presets, resolve } from './themes'
-import { desktop } from './bridge'
+import { desktop, home, pickFolder } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
 import IntroMark from './IntroMark'
+import { Icon } from './ui'
 import type { Notify } from './notices'
 
-const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
+const STEPS = ['Profile', 'Import', 'Projects', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
 export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: Notify }) {
@@ -26,6 +28,30 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   const [reached, setReached] = useState(0)
   const [leaving, setLeaving] = useState(false)
   const [imported, setImported] = useState<string>('')
+  // The projects folder: the one in use, or a suggestion. It is only made and saved by Continue on its step.
+  const [folder, setFolder] = useState('')
+  const [folders, setFolders] = useState<number | null | undefined>() // in it; null: it doesn't exist yet
+  const [folderError, setFolderError] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { void home.state().then(state => setFolder(value => value || (state.projectsRoot ?? state.suggestedRoot))).catch(() => {}) }, [])
+  useEffect(() => {
+    setFolders(undefined)
+    if (!folder || !desktop) return
+    let live = true
+    void home.countFolders(folder).then(count => { if (live) setFolders(count) }).catch(() => {})
+    return () => { live = false }
+  }, [folder])
+  async function changeFolder() {
+    try { const path = await pickFolder('Choose your projects folder'); if (path) { setFolder(path); setFolderError('') } }
+    catch (error) { setFolderError(String(error)) }
+  }
+  async function saveFolder() {
+    if (!desktop || !folder) { go(step + 1); return }
+    setSaving(true); setFolderError('')
+    try { setFolder(await home.setRoot(folder)); go(step + 1) }
+    catch (error) { setFolderError(String(error)) }
+    finally { setSaving(false) }
+  }
   const go = (next: number) => { const to = Math.max(0, Math.min(STEPS.length - 1, next)); setStep(to); setReached(value => Math.max(value, to)) }
   const finish = () => {
     setLeaving(true)
@@ -72,7 +98,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
     </aside>
 
     <div className="intro-main" ref={main} inert={welcome}>
-      <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1) } as React.CSSProperties}>
+      <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1), '--steps': STEPS.length } as React.CSSProperties}>
         {STEPS.map((label, index) => <button key={label} className={(index === step ? 'is-current' : '') + (index <= reached ? ' is-reached' : '')} aria-current={index === step ? 'step' : undefined} onClick={() => go(index)}>
           <i />{label}
         </button>)}
@@ -107,6 +133,21 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
         </>}
 
         {step === 2 && <>
+          <h1>Projects folder</h1>
+          <p>Still puts new and cloned projects in one folder, and shows every folder inside it on Home. You can still keep single projects anywhere else.</p>
+          <span className="intro-label intro-label-first">Where do you keep your projects?</span>
+          <div className="path-box intro-folder">
+            <Icon glyph={FolderOpen} size={14} /><span className="truncate flex-1" title={folder}>{folder}</span>
+            <button className="text-btn" disabled={!desktop || saving} onClick={() => { void changeFolder() }}>Change…</button>
+          </div>
+          {folderError ? <p className="form-error intro-note" role="alert">{folderError}</p> : <p className="intro-note" role="status">
+            {!desktop ? 'Choosing a folder is available in the Still desktop app.'
+              : folders === null ? 'This folder doesn’t exist yet. Still makes it when you continue.'
+                : folders ? (folders === 1 ? '1 folder is already in it. It' : folders + ' folders are already in it. They') + ' will show on Home as ' + (folders === 1 ? 'a project.' : 'projects.') : ''}
+          </p>}
+        </>}
+
+        {step === 3 && <>
           <h1>Appearance</h1>
           <p>Light or dark, a theme and how roomy the interface is. Settings → Appearance has more themes and lets you make your own.</p>
           <span className="intro-label intro-label-first">Mode</span>
@@ -123,7 +164,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <Choice value={settings.density} onChange={value => update({ density: value })} options={[['compact', 'Compact'], ['comfortable', 'Comfortable'], ['roomy', 'Roomy']]} />
         </>}
 
-        {step === 3 && <>
+        {step === 4 && <>
           <h1>Editor</h1>
           <p>Key bindings and the size of code.</p>
           <span className="intro-label">Key bindings</span>
@@ -133,7 +174,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <pre className="intro-sample" style={{ fontSize: settings.editorFontSize }}><span style={{ color: 'var(--keyword)' }}>def</span> <span style={{ color: 'var(--function)' }}>orbit</span>(still):{'\n'}    <span style={{ color: 'var(--keyword)' }}>return</span> <span style={{ color: 'var(--string)' }}>'calm'</span></pre>
         </>}
 
-        {step === 4 && <>
+        {step === 5 && <>
           <h1>Git</h1>
           <p>Sign in so commits show up as yours on GitHub and pushes don’t ask for a password. You can skip this and do it later in Settings → Git and GitHub.</p>
           <div className="intro-git">{desktop ? <GithubAccount /> : <p className="help">Signing in is available in the Still desktop app.</p>}</div>
@@ -142,7 +183,10 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
 
       <footer className="intro-foot">
         {step > 0 ? <button className="quiet-link" onClick={() => go(step - 1)}>Back</button> : <button className="quiet-link" onClick={finish}>Skip setup</button>}
-        <button className="paper-btn primary" onClick={() => step === STEPS.length - 1 ? finish() : go(step + 1)}>{step === STEPS.length - 1 ? 'Open Still' : 'Continue'}</button>
+        <span className="intro-next">
+          {STEPS[step] === 'Projects' && <button className="quiet-link" disabled={saving} onClick={() => go(step + 1)}>Skip this step</button>}
+          <button className="paper-btn primary" disabled={saving} onClick={() => step === STEPS.length - 1 ? finish() : STEPS[step] === 'Projects' ? void saveFolder() : go(step + 1)}>{step === STEPS.length - 1 ? 'Open Still' : 'Continue'}</button>
+        </span>
       </footer>
     </div>
   </div>

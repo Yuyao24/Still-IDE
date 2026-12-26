@@ -135,6 +135,7 @@ fn main() {
             config::settings_open_file,
             projects::home_state,
             projects::set_projects_root,
+            projects::count_project_folders,
             projects::open_project,
             projects::forget_project,
             projects::delete_project,

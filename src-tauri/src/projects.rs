@@ -174,6 +174,29 @@ fn suggested_root(app: &AppHandle) -> String {
         .unwrap_or_default()
 }
 
+/// The folders in the projects folder that Home shows as projects.
+fn library_folders(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(fs::read_dir(root)?
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.') && entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect())
+}
+
+/// How many projects Home would show from this folder, before it is chosen. None: it doesn't exist yet.
+#[tauri::command]
+pub async fn count_project_folders(path: String) -> Result<Option<usize>> {
+    tauri::async_runtime::spawn_blocking(move || folder_count(Path::new(path.trim()))).await.map_err(err)?
+}
+
+fn folder_count(path: &Path) -> Result<Option<usize>> {
+    match library_folders(path) {
+        Ok(folders) => Ok(Some(folders.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(err(error)),
+    }
+}
+
 #[tauri::command]
 pub async fn home_state(app: AppHandle, store: State<'_, Store>) -> Result<HomeState> {
     let store = store.inner().clone();
@@ -184,16 +207,10 @@ pub async fn home_state(app: AppHandle, store: State<'_, Store>) -> Result<HomeS
         let mut seen = std::collections::HashSet::new();
         let root_path = root.as_deref().map(PathBuf::from).filter(|path| path.is_dir());
         if let Some(root) = &root_path {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        continue;
-                    }
-                    let path = canonical(&entry.path());
-                    seen.insert(key(&path));
-                    projects.push(summary(&entry.path(), "library", by_path.get(&key(&path)).copied()));
-                }
+            for folder in library_folders(root).unwrap_or_default() {
+                let path = canonical(&folder);
+                seen.insert(key(&path));
+                projects.push(summary(&folder, "library", by_path.get(&key(&path)).copied()));
             }
         }
         for record in &records {
@@ -599,5 +616,27 @@ mod reveal_tests {
         // On macOS the file manager is asked to select it (open -R), which never opens it.
         assert_eq!(shown[1].as_ref().unwrap(), if cfg!(target_os = "macos") { &file } else { &folder });
         assert!(gone.is_err() && address.is_err());
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn only_folders_that_home_shows_are_counted() {
+        let root = std::env::temp_dir().join(format!("still-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let missing = folder_count(&root);
+        for name in ["one", "two", ".hidden"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        let found = folder_count(&root);
+        let file = folder_count(&root.join("notes.txt"));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(missing, Ok(None));
+        assert_eq!(found, Ok(Some(2)));
+        assert!(file.is_err());
     }
 }
