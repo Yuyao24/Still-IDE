@@ -844,6 +844,27 @@ pub async fn git_stash(root_path: String, action: String, index: Option<u32>, me
     .map_err(err)?
 }
 
+/// Which of these files Git leaves alone (`.gitignore`), so a stash doesn't take them. A file that is
+/// tracked anyway isn't one of them.
+#[tauri::command]
+pub async fn git_ignored(root_path: String, paths: Vec<String>) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        let cwd = root(&root_path)?;
+        let mut child = background_git(&cwd).args(["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(err)?;
+        // The few files open in Still, so the pipes can't fill up. This command refuses literal paths; the
+        // ./ keeps a name that starts with a colon from meaning something else.
+        if let Some(mut stdin) = child.stdin.take() { stdin.write_all(paths.iter().map(|path| format!("./{path}\0")).collect::<String>().as_bytes()).map_err(err)?; }
+        let output = child.wait_with_output().map_err(err)?;
+        // 1: none of them is ignored.
+        if output.status.code() == Some(1) { return Ok(Vec::new()) }
+        Ok(String::from_utf8_lossy(&check(output)?.stdout).split_terminator('\0').map(|path| path.strip_prefix("./").unwrap_or(path).to_owned()).collect())
+    })
+    .await
+    .map_err(err)?
+}
+
 /// Applies a patch for one change: to the index (stage it), or in reverse to the index (unstage it).
 #[tauri::command]
 pub async fn git_apply_patch(root_path: String, patch: String, cached: bool, reverse: bool) -> Result<()> {
@@ -3414,6 +3435,21 @@ mod kept_work_tests {
             assert!(message.contains("would be overwritten"), "{message}");
             assert_eq!(std::fs::read_to_string(clone.dir.join("a.txt")).unwrap(), "typed since\n");
         }
+    }
+
+    #[test]
+    fn a_stash_leaves_ignored_files_unless_they_are_tracked() {
+        let clone = Clone::new("ignored");
+        commit(&clone.dir, "kept.env", "tracked\n");
+        commit(&clone.dir, ".gitignore", "*.env\n");
+        std::fs::write(clone.dir.join("kept.env"), "changed\n").unwrap();
+        std::fs::write(clone.dir.join("own.env"), "mine\n").unwrap();
+        let ignored = |paths: &[&str]| wait(git_ignored(clone.root(), paths.iter().map(|path| path.to_string()).collect())).unwrap();
+        assert_eq!(ignored(&["a.txt", "own.env", "kept.env", ":é.env", "sub/new.env"]), ["own.env", ":é.env", "sub/new.env"]);
+        assert!(ignored(&["a.txt"]).is_empty());
+        stash(&clone, "push").unwrap();
+        assert_eq!(std::fs::read_to_string(clone.dir.join("own.env")).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(clone.dir.join("kept.env")).unwrap(), "tracked\n");
     }
 
     #[test]

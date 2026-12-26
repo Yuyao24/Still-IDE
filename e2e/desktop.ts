@@ -93,6 +93,7 @@ export async function start(page: Page, settings: object = {}, files: Record<str
       },
       agent_commit: () => { write(approved!); return { contents: null } },
       format_code: ({ path, source }) => path.endsWith('.md') ? { text: '# formatted as Markdown', tool: 'fake', hint: null } : ({ text: source.replace(/ +=/g, ' ='), tool: 'fake', hint: null }),
+      git_ignored: () => [],
       git_remote_url: () => 'https://github.com/someone/test.git',
       git_status: () => ({ branch: window.branch, changes: [] }),
       detect_runtimes: () => ({ python: null, pythonVenv: false, java: null, shell: 'Shell' }),
