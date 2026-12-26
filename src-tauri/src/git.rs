@@ -610,15 +610,17 @@ pub struct Branches {
 pub async fn git_branches(root_path: String) -> Result<Branches> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        // The full name without refs/heads/ or refs/remotes/. Git's own short one makes "origin" of
+        // refs/remotes/origin/HEAD, and "heads/x" of a branch x beside a tag x.
         let list = |kind: &str| -> Result<Vec<String>> {
-            Ok(text(background_git(&cwd).args(["for-each-ref", "--format=%(refname:short)", "--sort=-committerdate", kind]))?
+            Ok(text(background_git(&cwd).args(["for-each-ref", "--format=%(refname:lstrip=2)", "--sort=-committerdate", kind]))?
                 .lines()
                 .filter(|name| !name.ends_with("/HEAD") && !name.is_empty())
                 .map(String::from)
                 .collect())
         };
         Ok(Branches {
-            current: text(background_git(&cwd).args(["symbolic-ref", "--short", "HEAD"])).ok().map(|name| name.trim().to_owned()),
+            current: text(background_git(&cwd).args(["symbolic-ref", "HEAD"])).ok().map(|name| name.trim().trim_start_matches("refs/heads/").to_owned()),
             local: list("refs/heads")?,
             remote: list("refs/remotes")?,
         })
@@ -3126,6 +3128,21 @@ mod project_program_tests {
         trust::trust_for_test(&repo.dir);
         let _ = look();
         assert_eq!(repo.ran(), ["ssh"]);
+    }
+
+    /// A clone also has refs/remotes/origin/HEAD, which Git shortens to "origin".
+    #[test]
+    fn the_branch_list_holds_only_branches() {
+        let repo = Repo::new("branch-list");
+        let current = set_up(&repo.dir, &["symbolic-ref", "--short", "HEAD"]);
+        set_up(&repo.dir, &["update-ref", "refs/remotes/origin/topic/a", "HEAD"]);
+        set_up(&repo.dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/topic/a"]);
+        // Git writes a branch as "heads/..." when a tag has the same name.
+        set_up(&repo.dir, &["tag", &current]);
+        let branches = wait(git_branches(repo.root())).unwrap();
+        assert_eq!(branches.remote, ["origin/topic/a"]);
+        assert_eq!(branches.local, [current.clone()]);
+        assert_eq!(branches.current, Some(current));
     }
 
     #[test]
