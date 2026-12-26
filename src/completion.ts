@@ -5,6 +5,7 @@
 import { type Completion, type CompletionContext, type CompletionResult, type CompletionSource, closeCompletion, snippet, snippetCompletion } from '@codemirror/autocomplete'
 import type { EditorView } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import { type Snippet, writing } from './writing'
 
 type Entry = [name: string, signature?: string]
 interface Vocabulary { builtins: Entry[]; keywords: string[]; members: Entry[]; types?: Entry[] }
@@ -92,10 +93,12 @@ const vocabularies: Record<string, Vocabulary> = { python, javascript, typescrip
 
 // Names this file defines (functions, classes, variables, parameters), from the syntax tree.
 const definitionNames = new Set(['VariableDefinition', 'Definition'])
+/** The text looked through for names: all of it, or in a large file the part around the caret. */
+const nearby = ({ state: { doc }, pos }: CompletionContext) => doc.length > 300_000 ? { from: Math.max(0, pos - 150_000), to: Math.min(doc.length, pos + 150_000) } : { from: 0, to: doc.length }
 function fileNames(context: CompletionContext, word: string) {
   const counts = new Map<string, { count: number; defined: boolean; kind: string; signature?: string }>()
   const doc = context.state.doc
-  const text = doc.length > 300_000 ? doc.sliceString(Math.max(0, context.pos - 150_000), context.pos + 150_000) : doc.toString()
+  const near = nearby(context), text = doc.sliceString(near.from, near.to)
   // Every identifier-like word in the file counts as a candidate; repeats rank higher.
   for (const match of text.matchAll(/[A-Za-z_$][\w$]{1,}/g)) {
     const name = match[0]
@@ -105,7 +108,10 @@ function fileNames(context: CompletionContext, word: string) {
   }
   // Mark the ones the file defines, and keep function signatures.
   syntaxTree(context.state).iterate({
+    ...near,
     enter: node => {
+      // (Looking up a node's parent is slow, and most nodes aren't names.)
+      if (node.name !== 'VariableName' && !definitionNames.has(node.name)) return
       const parent = node.node.parent
       let kind = ''
       if (definitionNames.has(node.name)) kind = parent?.name.includes('Function') || parent?.name.includes('Method') ? 'function' : parent?.name.includes('Class') ? 'class' : 'variable'
@@ -131,7 +137,6 @@ const rank = (index: number, length: number) => 1 - index / Math.max(1, length)
 
 /** The completion source: typed prefix in, ranked names out. */
 // Snippets: type the prefix, press Tab, then Tab again to move between the parts to fill in.
-export interface Snippet { prefix: string; body: string; description: string; language: string }
 const builtinSnippets: Snippet[] = [
   { language: 'python', prefix: 'main', description: 'Run main() when the file is run directly', body: 'def main() -> None:\n\t${pass}\n\n\nif __name__ == "__main__":\n\tmain()' },
   { language: 'python', prefix: 'ifmain', description: 'if __name__ == "__main__"', body: 'if __name__ == "__main__":\n\t${main()}' },
@@ -177,11 +182,8 @@ const builtinSnippets: Snippet[] = [
   { language: 'latex', prefix: 'fig', description: 'figure', body: '\\begin{figure}[h]\n\t\\centering\n\t\\includegraphics[width=0.8\\linewidth]{${file}}\n\t\\caption{${caption}}\n\t\\label{fig:${label}}\n\\end{figure}' },
   { language: 'latex', prefix: 'frac', description: 'fraction', body: '\\frac{${a}}{${b}}' },
 ]
-let customSnippets: Snippet[] = []
-/** Snippets from Settings → Editor → Snippets. */
-export function setCustomSnippets(list: Snippet[]) { customSnippets = Array.isArray(list) ? list.filter(item => item && item.prefix && item.body) : [] }
 export function snippetsFor(languageName: string) {
-  return [...customSnippets, ...builtinSnippets].filter(item => item.language === languageName || item.language === 'any' || !item.language)
+  return [...writing().snippets, ...builtinSnippets].filter(item => item.language === languageName || item.language === 'any' || !item.language)
 }
 
 /** Expands the snippet whose name is right before the caret (`sout`, `ifmain`…). False when there's none. */
@@ -450,7 +452,7 @@ export function smartCompletions(languageName: string, path = ''): CompletionSou
     }
     if (afterDot) {
       // After a dot: names used after dots in this file, then common members.
-      const doc = context.state.doc.toString()
+      const near = nearby(context), doc = context.state.sliceDoc(near.from, near.to)
       const used = new Map<string, number>()
       for (const match of doc.matchAll(/\.([A-Za-z_$][\w$]*)/g)) if (match[1] !== typed) used.set(match[1], (used.get(match[1]) ?? 0) + 1)
       for (const [name, count] of used) if (matches(name)) add({ label: name, type: 'property', ['source' as never]: 'this file' } as Completion, 2.4 + Math.min(1, count / 6))

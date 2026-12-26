@@ -2,9 +2,8 @@ import { createContext, useContext } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { type Theme, applySyntax, applyTheme, findTheme, presets , resolve as resolveTheme } from './themes'
 import { desktop } from './bridge'
-import { type Snippet, setCustomSnippets } from './completion'
 import { type BadSetting, badSettings, clean, lostSettings } from './settingsCheck'
-import { type SpellVariant, setSpellVariant, setSpellWords } from './spell'
+import { type Snippet, type SpellVariant, setWriting } from './writing'
 import { watchSave } from './notices'
 
 export interface Settings {
@@ -366,9 +365,11 @@ export function applySettings(settings: Settings, systemDark: boolean) {
   classes.toggle('density-compact', settings.density === 'compact')
   classes.toggle('density-roomy', settings.density === 'roomy')
   watchKeyRepeat()
-  setCustomSnippets(settings.customSnippets)
-  setSpellWords(Array.isArray(settings.spellWords) ? settings.spellWords : [])
-  setSpellVariant(['both', 'uk', 'us'].includes(settings.spellLanguage) ? settings.spellLanguage : 'both')
+  setWriting({
+    snippets: Array.isArray(settings.customSnippets) ? settings.customSnippets.filter(item => item && item.prefix && item.body) : [],
+    spellWords: Array.isArray(settings.spellWords) ? settings.spellWords : [],
+    spellVariant: ['both', 'uk', 'us'].includes(settings.spellLanguage) ? settings.spellLanguage : 'both',
+  })
   return theme
 }
 
