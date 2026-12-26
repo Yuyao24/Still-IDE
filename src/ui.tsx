@@ -3,7 +3,7 @@ import { Braces, Check, Coffee, Copy, Eye, EyeOff, FileCode2, FileCog, FileImage
 import { returnFocus } from './focus'
 import { maximizeGlyph, playClick, playMaximize } from './iconMotion'
 import { Icon } from './icon'
-import { usedPointer } from './motion'
+import { TurnButton, usedPointer } from './motion'
 
 export { Icon, IconContext } from './icon'
 
@@ -67,8 +67,13 @@ export type MenuEntry = MenuItem | 'separator'
 
 /** A small popup menu anchored at a point. Arrow keys move, Enter chooses, → opens a submenu, ← and Escape go back. */
 /** An icon button for something that takes a moment (a refresh); a failure is left to its action to report. */
-export function SpinButton({ onClick, ...props }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean }) {
-  return <IconButton {...props} onClick={() => { void Promise.resolve(onClick()).catch(() => {}) }} />
+export function SpinButton({ onClick, ...props }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean; size?: number }) {
+  const [state, setState] = useState<'busy' | 'failed' | null>(null)
+  return <TurnButton {...props} busy={state === 'busy'} failed={state === 'failed'} onClick={() => {
+    if (state === 'busy') return
+    setState('busy')
+    void Promise.resolve(onClick()).then(result => setState(result === false ? 'failed' : null), () => setState('failed'))
+  }} />
 }
 
 /** Whether a dialog, menu or palette matching `selector` is open, not counting the fading copy a

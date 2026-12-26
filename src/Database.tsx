@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { invoke } from '@tauri-apps/api/core'
 import { ChevronDown, ChevronRight, Database as DatabaseGlyph, Download, KeyRound, Play, Plus, RefreshCw, Square, Table2, Trash2, Eye } from 'lucide-react'
 import { save } from '@tauri-apps/plugin-dialog'
-import { Icon, IconButton, SecretInput } from './ui'
+import { Icon, IconButton, SpinButton, SecretInput } from './ui'
 import { count, desktop, launcher } from './bridge'
 import type { Notify } from './notices'
 
@@ -107,8 +107,8 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
   useEffect(() => { setInTransaction(false); if (desktop && !remote && current) void checkTransaction(current) }, [current?.id])
   async function loadTables(item: DbConnection) {
     setTables(previous => ({ ...previous, [item.id]: 'loading' }))
-    try { const list = await invoke<DbTable[]>('db_tables', { conn: connArg(item) }); setTables(previous => ({ ...previous, [item.id]: list })) }
-    catch (problem) { setTables(previous => ({ ...previous, [item.id]: { error: String(problem) } })) }
+    try { const list = await invoke<DbTable[]>('db_tables', { conn: connArg(item) }); setTables(previous => ({ ...previous, [item.id]: list })); return true }
+    catch (problem) { setTables(previous => ({ ...previous, [item.id]: { error: String(problem) } })); return false }
   }
   function toggle(key: string, item?: DbConnection) {
     setOpen(previous => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next })
@@ -237,7 +237,7 @@ export function DatabasePanel({ root, files, readFile, remote, focus, notify }: 
       <div className="db-side-head">
         <span className="section-label">Databases</span>
         <span className="flex items-center gap-0.5">
-          <IconButton glyph={RefreshCw} label="Look for databases again" onClick={() => { void scan(); for (const item of connections) if (tables[item.id]) void loadTables(item) }} />
+          <SpinButton glyph={RefreshCw} label="Look for databases again" onClick={() => Promise.all([scan(), ...connections.filter(item => tables[item.id]).map(loadTables)]).then(([, ...loaded]) => !loaded.includes(false))} />
           <IconButton glyph={Plus} label="Add a Postgres server" onClick={() => setAdding(value => !value)} />
         </span>
       </div>

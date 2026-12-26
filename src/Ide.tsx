@@ -79,7 +79,7 @@ import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, dra
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { tabKeys, tabStop } from './focus'
-import { liftTab, Roll, useGlide, type Lifted } from './motion'
+import { liftTab, Roll, useGlide, willRefresh, type Lifted } from './motion'
 import { RunButton } from './RunButton'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 import { notices, watchSave, writeProblem, type Notify } from './notices'
@@ -621,7 +621,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.git(workspace.root)
       if (generation.current === id) { setStatus(result); setGitError('') }
-    } catch (error) { if (generation.current === id) setGitError(errorText(error)) }
+      return true
+    } catch (error) { if (generation.current === id) setGitError(errorText(error)); return false }
   }
 
   async function refreshLog(id = generation.current) {
@@ -637,7 +638,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.packages(workspace.root)
       if (generation.current === id) setPackageState(result)
-    } catch (error) { if (generation.current === id) notify.fail(error) }
+      return true
+    } catch (error) { if (generation.current === id) notify.fail(error); return false }
   }
 
   async function refreshRuntimes(id = generation.current) {
@@ -649,19 +651,21 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   async function refreshServers() {
-    try { setServers(await ssh.hosts()) } catch (error) { notify.fail(error) }
+    try { setServers(await ssh.hosts()); return true } catch (error) { notify.fail(error); return false }
   }
 
+  function putDirectory(path: string, result: Entry[]) {
+    // Only re-render when something changed (the tree also refreshes on its own).
+    setDirectories(previous => {
+      const before = previous[path]
+      if (before && before.length === result.length && before.every((entry, index) => entry.path === result[index].path && entry.directory === result[index].directory)) return previous
+      return { ...previous, [path]: result }
+    })
+  }
   async function directory(path: string, id = generation.current, quiet = false) {
     try {
       const result = await fs.list(path)
-      if (generation.current !== id) return
-      // Only re-render when something changed (the tree also refreshes on its own).
-      setDirectories(previous => {
-        const before = previous[path]
-        if (before && before.length === result.length && before.every((entry, index) => entry.path === result[index].path && entry.directory === result[index].directory)) return previous
-        return { ...previous, [path]: result }
-      })
+      if (generation.current === id) putDirectory(path, result)
     } catch (error) { if (generation.current === id && !quiet) notify.fail(error) }
   }
 
@@ -671,6 +675,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       await Promise.all(['', ...folders].map(path => directory(path, id, quiet && path !== '')))
       if (!remote) { const result = await fs.files(); if (generation.current === id) setFiles(onlyLoose(result)) }
     } catch (error) { if (generation.current === id) notify.fail(error) }
+  }
+
+  /** Someone asked for the files to be read again: they come in all at once, and the list shows when. */
+  async function refreshExplorer() {
+    const id = generation.current, show = willRefresh()
+    let worked = true
+    const failed = (error: unknown) => { worked = false; if (generation.current === id) notify.fail(error); return null }
+    reloadFromDisk()
+    const [found, ...lists] = await Promise.all([remote ? null : fs.files().catch(failed), ...['', ...latest.current.expanded].map(async path => [path, await fs.list(path).catch(failed)] as const)])
+    if (generation.current !== id) return
+    const tree = [...document.querySelectorAll<HTMLElement>('.tree-scroll [role="tree"]')].at(-1) ?? null
+    const put = () => {
+      if (generation.current !== id) return
+      for (const [path, result] of lists) if (result) putDirectory(path, result)
+      if (found) setFiles(onlyLoose(found))
+    }
+    if (lists[0][1]) await show(tree, put); else put()
+    return worked
   }
 
   /** What the disk looked like when each open tab was last compared with it. */
@@ -1885,7 +1907,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => copyInto(entry!, parentPath(entry!.path)) }),
       ...(entry && { rename: () => renameEntry(entry), trash: () => deleteEntry(entry) }),
       paste: !workspace.file && (() => paste(folder)),
-      refresh: !entry && (() => { void refreshFiles() }),
+      refresh: !entry && (() => { void refreshExplorer() }),
     }, { canPaste: Boolean(clip), permanent: remote, root: !entry })
     setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: entry ? event.currentTarget as HTMLElement : undefined })
   }
@@ -4314,16 +4336,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <PanelBoundary name={sideItems.find(item => item.key === shownSide)?.label ?? 'side'}>
         {shownSide === 'explorer' && <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={active?.path} coverage={coveragePercents} changes={status} symbols={symbols}
           onOpen={path => { void openFile(path) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
-          onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
+          onRefresh={refreshExplorer} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />}
         {shownSide === 'search' && <SearchPanel search={fs.search} remote={remote} focusKey={searchFocus} seed={searchSeed} onClear={() => setSearchSeed(null)} onOpen={(path, line, column, length) => jumpTo({ path, line, column, length })} />}
         {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} committed={committed} log={log} onCommitText={setCommit}
           onDiff={(change, index) => { void openDiff(change, index) }} onContext={(event, change, index) => gitRowMenu(event, change, index, () => { void openDiff(change, index) })} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshLog(); return refreshGit() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
         {shownSide === 'packages' && <PackagesPanel key={workspace.root} state={packageState} busy={Boolean(job)} onOpen={path => { void openFile(path) }}
-          onSearch={api.search} onAction={packageAction} onRefresh={() => { void refreshPackages() }} />}
-        {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={() => { void refreshServers() }} {...remoteActions}
+          onSearch={api.search} onAction={packageAction} onRefresh={() => refreshPackages()} />}
+        {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={refreshServers} {...remoteActions}
           hostId={workspace.remote ?? null} onOpenUrl={openLink} notify={notify}
           onMenu={(event, items) => setMenu({ x: event.clientX, y: event.clientY, items })} />}
         </PanelBoundary>
@@ -4589,7 +4611,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <div className="full-side island side">
         <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={filePreview?.path ?? active?.path} changes={status} symbols={[]}
           onOpen={path => { void fs.read(path).then(text => setFilePreview({ path, text })).catch(notify.fail) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
-          onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
+          onRefresh={refreshExplorer} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />
       </div>
       <div className="full-main">
@@ -4622,7 +4644,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           onDiff={previewChange} onContext={(event, change, index) => gitRowMenu(event, change, index, () => previewChange(change, index))}
           onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshLog(); return refreshGit() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
       </div>
       <div className="full-main">
         {gitPreview ? <>

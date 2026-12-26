@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { content, start, tab } from './desktop'
+import { content, held, start, tab } from './desktop'
 
 // What moves after a click, and what must not: nothing after a key press, nothing with “Reduce motion”, and
 // nothing left behind.
@@ -134,6 +134,40 @@ test('a folder unfolds when clicked, not from the keyboard', async ({ page }) =>
   await page.keyboard.press('ArrowRight')
   await expect(rows).toHaveCount(3)
   expect(await page.evaluate(() => window.played.length)).toBe(0)
+})
+
+test('refreshing the files dims the list when they come in, not on the press', async ({ page }) => {
+  await watch(page)
+  await start(page, {}, files)
+  const refresh = page.getByRole('button', { name: 'Refresh files' }), rows = page.locator('.tree-row')
+  await expect(rows).toHaveCount(3)
+  const dims = () => page.evaluate(() => document.querySelector('[role=tree]')!.getAnimations().length)
+  await page.evaluate(() => { window.hold('list_directory'); window.disk['new.py'] = '' })
+  await refresh.click()
+  await held(page, 'list_directory')
+  await page.waitForTimeout(700)
+  // Still reading: the arrows turn, the list is as it was.
+  expect(await dims()).toBe(0)
+  await expect(refresh).toHaveAttribute('aria-busy', 'true')
+  await expect(rows).toHaveCount(3)
+  await page.evaluate(() => window.release('list_directory'))
+  await expect.poll(dims).toBe(1)
+  await expect(rows).toHaveCount(4)
+  await expect(refresh.locator('.tick')).toBeVisible()
+  await expect(refresh.locator('.tick')).toHaveCount(0)
+  // One that fails has no tick and no dim, and the button works again.
+  await page.evaluate(() => window.fail('list_directory', 'Access is denied. (os error 5)'))
+  await refresh.click()
+  await expect(page.locator('.toast')).toBeVisible()
+  await page.waitForTimeout(800)
+  await expect(refresh.locator('.tick')).toHaveCount(0)
+  await page.evaluate(() => window.fail('list_directory', null))
+  // From the keyboard the new files are there at once.
+  await page.evaluate(() => { window.disk['newer.py'] = '' })
+  await refresh.focus()
+  await page.keyboard.press('Enter')
+  await expect(rows).toHaveCount(5)
+  await expect(refresh.locator('.tick')).toBeVisible()
 })
 
 test('one hint glides from icon to icon and goes when pressed', async ({ page }) => {

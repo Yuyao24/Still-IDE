@@ -104,8 +104,9 @@ for (const reduceMotion of [false, true]) {
     await page.getByText('Orbit Lab').first().click()
     const refresh = page.getByRole('button', { name: 'Refresh files' })
     await expect(refresh).toBeVisible()
-    const moving = await refresh.evaluate((button: HTMLButtonElement) => {
+    const moving = await refresh.evaluate(async (button: HTMLButtonElement) => {
       button.click()
+      await new Promise(requestAnimationFrame)
       return button.querySelector('svg')!.getAnimations().map(item => item.effect!.getTiming().iterations)
     })
     expect(moving).toEqual(reduceMotion ? [] : [1])

@@ -2,6 +2,7 @@
 // over to the next one, a button turns until its work is done. They play only after a click (never after a
 // key press, and so never while typing) and not at all with “Reduce motion”. None of them goes past its end.
 import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
+import { flushSync } from 'react-dom'
 import { Check, type LucideIcon } from 'lucide-react'
 import { Icon } from './icon'
 
@@ -191,6 +192,32 @@ export function Unfold({ clicked, children }: { clicked: () => boolean; children
     }
   }, [])
   return <div ref={ref} role="group">{children}</div>
+}
+
+// ---- Files read again ----
+/** Call when a refresh is asked for. What it returns puts the new list in: the old one goes pale, changes while
+ *  it is, and comes back. That is never sooner than most of a turn of the button's arrows, or it would look like
+ *  the press and not like the new files. */
+export function willRefresh() {
+  const plays = moves(), asked = performance.now()
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  return async (tree: HTMLElement | null, apply: () => void) => {
+    if (!plays || !tree) { apply(); return }
+    await wait(Math.max(0, 420 - (performance.now() - asked)))
+    const rows = () => [...tree.querySelectorAll<HTMLElement>('.tree-row')]
+    const before = new Set(rows().map(row => row.title))
+    const pale = tree.animate([{ opacity: 1 }, { opacity: .28 }], { duration: 150, easing: ease, fill: 'forwards' })
+    await wait(150)
+    flushSync(apply)
+    pale.cancel()
+    tree.animate([{ opacity: .28 }, { opacity: 1 }], { duration: 420, easing: 'ease' })
+    const added = rows().filter(row => !before.has(row.title))
+    if (added.length <= many) for (const row of added) {
+      row.animate([{ transform: 'translateY(-8px)' }, { transform: 'none' }], { duration: moveTime, easing: glide })
+      // Marked for a moment, so it can be found.
+      row.animate([{ backgroundColor: 'var(--selection)' }, { backgroundColor: 'var(--selection)', offset: .55 }, {}], { duration: 1800, easing: 'ease' })
+    }
+  }
 }
 
 // ---- Labels ----

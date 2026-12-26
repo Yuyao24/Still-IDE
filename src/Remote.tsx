@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type M
 import { open } from '@tauri-apps/plugin-dialog'
 import { ArrowRight, ArrowUp, Check, Copy, Ellipsis, ExternalLink, File, FileKey, Folder, FolderOpen, Pencil, Plug, Plus, RefreshCw, Server, SquareTerminal, Trash2, X } from 'lucide-react'
 import { type ForwardedPort, type ListeningPort, type RemoteListing, type SshHost, type SshOverview, desktop, hostLabel, nameHost, ssh } from './bridge'
-import { Icon, IconButton, Modal, type MenuEntry } from './ui'
+import { Icon, IconButton, SpinButton, Modal, type MenuEntry } from './ui'
 import type { Notify } from './notices'
 
 export const blankHost: SshHost = { id: '', name: '', host: '', user: '', port: null, identityFile: '', jump: '', forwards: [], remotePath: '', source: 'saved' }
@@ -226,7 +226,7 @@ export function ConnectDialog({ hosts, onClose, onOpen, onAdvanced, initial = ''
 
 interface PanelProps {
   overview: SshOverview | null
-  onRefresh: () => void
+  onRefresh: () => unknown
   onTerminal: (host: SshHost) => void
   onOpenFolder: (host: SshHost) => void
   onEdit: (host: SshHost) => void
@@ -262,7 +262,7 @@ function PortsSection({ hostId, onOpenUrl, notify }: { hostId: string; onOpenUrl
   }
   const forwarded = new Map(forwards.map(item => [item.remotePort, item]))
   return <section className="panel-group">
-    <h3>Ports<span><IconButton glyph={RefreshCw} label="Refresh ports" size={12} onClick={() => { void refresh() }} /></span></h3>
+    <h3>Ports<span><SpinButton glyph={RefreshCw} label="Refresh ports" size={12} onClick={refresh} /></span></h3>
     {forwards.map(item => <div key={item.id} className="port-row is-forwarded">
       <button className="port-link" onClick={() => onOpenUrl('http://localhost:' + item.localPort)} title={'Open http://localhost:' + item.localPort}>
         <span className="port-number">{item.remotePort}</span><span className="port-arrow">→</span><span>localhost:{item.localPort}</span><Icon glyph={ExternalLink} size={12} />
@@ -315,7 +315,7 @@ export function RemotePanel(props: PanelProps) {
     <div className="side-head"><h2 className="section-label">Servers</h2>
       <div className="flex items-center gap-0.5">
         <IconButton glyph={Plus} label="Add server" onClick={() => props.onEdit(blankHost)} disabled={!desktop} />
-        <IconButton glyph={RefreshCw} label="Refresh servers" onClick={props.onRefresh} />
+        <SpinButton glyph={RefreshCw} label="Refresh servers" onClick={props.onRefresh} />
       </div>
     </div>
     <div className="sidebar-content">

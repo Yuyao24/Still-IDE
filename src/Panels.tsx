@@ -49,7 +49,8 @@ interface ExplorerProps {
   onNew: () => void
   onNewFolder: () => void
   onWorkspace: () => void
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   onJump: (line: number) => void
   onContext: (event: MouseEvent, entry: Entry | null) => void
   onKey: (event: KeyboardEvent, entry: Entry) => void
@@ -238,7 +239,8 @@ interface GitProps {
   onAction: (action: 'commit' | 'pull' | 'push' | 'fetch') => void
   onBranch: (event: MouseEvent) => void
   onInit: () => void
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   /** Opens the commit graph (all branches). */
   onGraph?: () => void
   /** The project folder, for drawing the branch lines beside the history (desktop). */
@@ -340,7 +342,8 @@ export function SourceControl(props: GitProps) {
 interface PackageProps {
   state: Packages | null
   busy: boolean
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   onOpen: (path: string) => void
   onSearch: (name: string) => Promise<PackageMatch[]>
   onAction: (action: string, name?: string) => void
@@ -369,7 +372,7 @@ export function PackagesPanel(props: PackageProps) {
   const installed = props.state?.installed.filter(item => !query || item.name.toLowerCase().includes(query.trim().toLowerCase())) ?? []
   const python = Boolean(props.state?.environment) || !desktop
   return <>
-    <div className="side-head"><h2 className="section-label">Packages</h2><IconButton glyph={RefreshCw} label="Refresh packages" onClick={props.onRefresh} /></div>
+    <div className="side-head"><h2 className="section-label">Packages</h2><SpinButton glyph={RefreshCw} label="Refresh packages" onClick={props.onRefresh} /></div>
     <div className="sidebar-content">
       <form onSubmit={search}>
         <label className="field-label" htmlFor="pypi-search">Find on PyPI</label>
