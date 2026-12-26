@@ -1571,14 +1571,15 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .pr-side-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 10px 8px 16px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); }
 .pr-number { color: var(--muted); font-weight: 400; }
 .pr-main { overflow: auto; }
-.pr-detail { max-width: 920px; margin: 0 auto; padding: 24px 28px 64px; }
+.pr-detail { width: 100%; max-width: 920px; margin: 0 auto; padding: 24px 28px 64px; }
 .pr-head h2 { font-size: 20px; font-weight: 600; letter-spacing: -.02em; margin-bottom: 4px; }
 .pr-head code, .pr-detail code { font: 12px var(--font-mono); }
 .pr-actions { display: flex; gap: 8px; margin: 12px 0 18px; }
 .pr-body { padding: 14px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .pr-section { margin: 22px 0 8px; font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
 .pr-file { border-top: 1px solid var(--line); }
-.pr-file summary { display: flex; justify-content: space-between; gap: 12px; padding: 7px 2px; cursor: pointer; font: 12.5px var(--font-mono); }
+.pr-file summary, .pr-file-head { display: flex; justify-content: space-between; gap: 12px; padding: 7px 2px; font: 12.5px var(--font-mono); }
+.pr-file summary { cursor: pointer; }
 .pr-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pr-stat { color: var(--muted); font-family: var(--font-sans); font-size: 12px; white-space: nowrap; }
 .pr-stat .is-add { color: var(--green); font-weight: 500; } .pr-stat .is-del { color: var(--red); font-weight: 500; }
@@ -1587,6 +1588,28 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .pr-patch .is-add { background: color-mix(in srgb, var(--green) 12%, transparent); }
 .pr-patch .is-del { background: color-mix(in srgb, var(--red) 10%, transparent); }
 .pr-patch .is-hunk { color: var(--muted); }
+
+/* Hairlines where text is still on its way (Skeleton.tsx). They keep its place, then fade out over it. */
+.arriving { position: relative; }
+.arrived { animation: fade 200ms var(--ease); }
+.skeleton { position: relative; overflow: hidden; opacity: 0; pointer-events: none; transition: opacity 200ms var(--ease); }
+.skeleton.is-lines { opacity: 1; }
+.skeleton.is-leaving { position: absolute; inset: 0; z-index: 1; }
+.skeleton .pr-patch { background: none; }
+.hairline { position: relative; display: block; }
+.pr-file-head .hairline:first-child { flex: 1; }
+.pr-file-head .hairline:last-child { width: var(--width); }
+.hairline::before { content: ""; position: absolute; left: 0; bottom: 5px; width: var(--width); height: 1px; background: color-mix(in srgb, var(--muted) 80%, var(--editor)); transform: scaleX(0); transform-origin: left; }
+.pr-patch .hairline::before { left: 12px; }
+.pr-file-head .hairline:last-child::before { width: 100%; }
+.skeleton:is(.is-lines, .is-leaving) .hairline::before { transform: none; transition: transform 420ms calc(var(--turn) * 35ms) var(--ease); }
+/* The darker stretch: a veil over all the lines with a gap in it, so that only one thing moves. */
+.skeleton::after { --veil: color-mix(in srgb, var(--editor) 68%, transparent); content: ""; position: absolute; inset: 0 -100%; background: linear-gradient(90deg, var(--veil) 42%, transparent 50%, var(--veil) 58%); }
+.skeleton:is(.is-lines, .is-leaving)::after { animation: glide 2s cubic-bezier(.45, .05, .55, .95) infinite; }
+@keyframes glide { from { transform: translateX(-28%); } to { transform: translateX(28%); } }
+.reduce-motion .skeleton::after { animation: none !important; background: var(--veil); }
+.reduce-motion .hairline::before { transition: none !important; }
+@media (prefers-reduced-motion: reduce) { .skeleton::after { animation: none !important; background: var(--veil); } .hairline::before { transition: none !important; } }
 .pr-comment { padding: 10px 0; border-top: 1px solid var(--line); }
 .pr-reply { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; margin-top: 12px; }
 .pr-reply textarea { width: 100%; resize: vertical; }
