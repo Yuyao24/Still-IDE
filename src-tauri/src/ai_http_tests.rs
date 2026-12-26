@@ -88,7 +88,8 @@ impl Server {
         self.connections.load(Ordering::SeqCst)
     }
     fn wait_closed(&self, count: usize) -> bool {
-        let end = Instant::now() + Duration::from_secs(5);
+        // Far longer than it takes: a busy test machine can stall for seconds.
+        let end = Instant::now() + Duration::from_secs(20);
         while Instant::now() < end {
             if self.closed.load(Ordering::SeqCst) >= count {
                 return true;
@@ -267,10 +268,10 @@ fn post(url: String, body: &str) -> Outgoing {
 // ---- The policy file and the production rules -------------------------------------------------
 
 #[test]
-fn the_policy_lists_exactly_the_seven_providers_and_no_credential_headers() {
+fn the_policy_lists_exactly_the_six_providers_and_no_credential_headers() {
     let mut names: Vec<&String> = specs().keys().collect();
     names.sort();
-    assert_eq!(names, ["anthropic", "deepseek", "gemini", "github-api", "github-models", "kimi", "openai"]);
+    assert_eq!(names, ["anthropic", "deepseek", "gemini", "github-api", "kimi", "openai"]);
     for (name, spec) in specs() {
         for header in &spec.headers {
             assert!(!matches!(header.as_str(), "authorization" | "x-api-key" | "cookie" | "proxy-authorization" | "host"), "{name} must not let the page set {header}");
@@ -280,7 +281,7 @@ fn the_policy_lists_exactly_the_seven_providers_and_no_credential_headers() {
     }
     assert!(Policy::for_provider("ollama").is_err(), "Ollama never goes through here");
     assert!(Policy::for_provider("evil").is_err());
-    assert_eq!(Policy::for_provider("github-models").unwrap().key_source(), KeySource::Keychain("github".into()), "GitHub Models uses the Settings → AI token");
+    assert!(Policy::for_provider("github-models").is_err(), "GitHub Models has closed");
     assert_eq!(Policy::for_provider("github-api").unwrap().key_source(), KeySource::GitAccount, "pull requests use only the signed-in account");
     for name in ["anthropic", "openai", "gemini", "deepseek", "kimi"] {
         assert_eq!(Policy::for_provider(name).unwrap().key_source(), KeySource::Keychain(name.into()));
@@ -344,10 +345,9 @@ fn github_api_is_limited_to_the_operations_still_uses() {
     ] {
         assert!(!check(method.clone(), url), "{method} {url} must be refused");
     }
-    // The Models host takes no GitHub API calls either: the two ids never mix.
-    let models = Policy::for_provider("github-models").unwrap();
-    assert!(models.check_url(&Method::GET, &Url::parse("https://models.github.ai/catalog/models").unwrap()).is_ok());
-    assert!(models.check_url(&Method::GET, &Url::parse("https://api.github.com/repos/o/r/pulls").unwrap()).is_err());
+    // An AI provider takes no GitHub API calls either: the ids never mix.
+    let openai = Policy::for_provider("openai").unwrap();
+    assert!(openai.check_url(&Method::GET, &Url::parse("https://api.github.com/repos/o/r/pulls").unwrap()).is_err());
 }
 
 #[test]
@@ -376,7 +376,6 @@ fn only_listed_headers_pass_and_credentials_never_do() {
     };
     assert_eq!(names("anthropic"), ["accept", "anthropic-beta", "anthropic-version", "content-type"]);
     assert_eq!(names("openai"), ["accept", "content-type"]);
-    assert_eq!(names("github-models"), ["accept", "content-type", "x-github-api-version"]);
     assert_eq!(names("github-api"), ["accept", "content-type", "x-github-api-version"]);
     let bad = vec![("content-type".to_string(), "application/json\r\nx-injected: 1".to_string())];
     assert!(Policy::for_provider("openai").unwrap().filter_headers(&bad).is_err(), "a value with a line break is refused");
@@ -852,65 +851,65 @@ fn run_to_end(rt: &tokio::runtime::Runtime, requests: &Requests, id: &str, polic
 }
 
 #[test]
-fn each_github_provider_reads_only_its_own_credential() {
-    let models_token = marker("STILLTEST-MODELS");
+fn ai_providers_and_pull_requests_read_only_their_own_credential() {
+    let saved_key = marker("STILLTEST-SAVED");
     let account_token = marker("STILLTEST-ACCOUNT");
     let rt = runtime();
     let requests = Requests::default();
     let server = Server::start(|_| ok("{}"));
 
-    // GitHub Models: only the Settings → AI token, never the account.
-    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
-    let models = policy("github-models", &[&server]);
-    run_to_end(&rt, &requests, "m-1", &models, store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap();
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "GitHub Models asks for its own token only");
+    // An AI provider: only its Settings → AI key, never the account.
+    let store = fake_store(&[("openai", &saved_key), ("github-account", &account_token)]);
+    let openai = policy("openai", &[&server]);
+    run_to_end(&rt, &requests, "m-1", &openai, store.clone(), post(server.url("/v1/responses"), "{}")).unwrap();
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("openai".into())], "OpenAI asks for its own key only");
     let seen = server.requests().pop().unwrap();
-    assert_eq!(seen.header("authorization"), Some(format!("Bearer {models_token}")));
-    assert!(!seen.contains(&account_token), "the account token never goes to GitHub Models");
+    assert_eq!(seen.header("authorization"), Some(format!("Bearer {saved_key}")));
+    assert!(!seen.contains(&account_token), "the account token never goes to an AI provider");
 
-    // Pull requests: only the signed-in account, never the Models token.
-    let store = fake_store(&[("github", &models_token), ("github-account", &account_token)]);
+    // Pull requests: only the signed-in account, never the saved key.
+    let store = fake_store(&[("openai", &saved_key), ("github-account", &account_token)]);
     let api = policy("github-api", &[&server]);
     run_to_end(&rt, &requests, "p-1", &api, store.clone(), get(server.url("/repos/my-org/my_repo.js/pulls?state=open&per_page=50"))).unwrap();
     assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "pull requests ask for the account only");
     let seen = server.requests().pop().unwrap();
     assert_eq!(seen.header("authorization"), Some(format!("Bearer {account_token}")));
-    assert!(!seen.contains(&models_token), "the Models token never goes to the pull-request API");
+    assert!(!seen.contains(&saved_key), "the saved key never goes to the pull-request API");
 }
 
 #[test]
 fn a_missing_credential_never_falls_back_to_the_other_one() {
-    let models_token = marker("STILLTEST-MODELS");
+    let saved_key = marker("STILLTEST-SAVED");
     let account_token = marker("STILLTEST-ACCOUNT");
     let rt = runtime();
     let requests = Requests::default();
     let server = Server::start(|_| ok("[]"));
 
-    // No Models token, though an account is signed in: nothing is sent at all.
+    // No saved key, though an account is signed in: nothing is sent at all.
     let store = fake_store(&[("github-account", &account_token)]);
-    let failure = run_to_end(&rt, &requests, "m-2", &policy("github-models", &[&server]), store.clone(), post(server.url("/inference/chat/completions"), "{}")).unwrap_err();
+    let failure = run_to_end(&rt, &requests, "m-2", &policy("openai", &[&server]), store.clone(), post(server.url("/v1/responses"), "{}")).unwrap_err();
     assert_eq!(failure, Failure::NoKey);
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("github".into())], "the account was never asked for");
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::Keychain("openai".into())], "the account was never asked for");
     assert_eq!(server.connections(), 0);
 
-    // Not signed in, though a Models token is saved: the request goes without any credential
-    // (public repositories still work), and the Models token is never read.
-    let store = fake_store(&[("github", &models_token)]);
+    // Not signed in, though a key is saved: the request goes without any credential
+    // (public repositories still work), and the saved key is never read.
+    let store = fake_store(&[("openai", &saved_key)]);
     let (status, _) = run_to_end(&rt, &requests, "p-2", &policy("github-api", &[&server]), store.clone(), get(server.url("/repos/octo/hello-world/pulls?state=open&per_page=50"))).unwrap();
     assert_eq!(status, 200);
-    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "the Models token was never asked for");
+    assert_eq!(*store.asked.lock().unwrap(), vec![KeySource::GitAccount], "the saved key was never asked for");
     let seen = server.requests().pop().unwrap();
     assert_eq!(seen.header("authorization"), None, "no credential at all");
-    assert!(!seen.contains(&models_token));
+    assert!(!seen.contains(&saved_key));
 
     // If git can't be asked, the request fails; nothing else is tried and nothing is sent.
-    let failing = Arc::new(FakeCredentials { keys: vec![("github".into(), models_token.clone())], asked: Mutex::new(Vec::new()), fail: true });
+    let failing = Arc::new(FakeCredentials { keys: vec![("openai".into(), saved_key.clone())], asked: Mutex::new(Vec::new()), fail: true });
     let before = server.connections();
     let failure = run_to_end(&rt, &requests, "p-3", &policy("github-api", &[&server]), failing.clone(), get(server.url("/repos/octo/hello/pulls?state=open&per_page=50"))).unwrap_err();
     assert_eq!(failure, Failure::AccountUnreadable);
     assert_eq!(*failing.asked.lock().unwrap(), vec![KeySource::GitAccount]);
     assert_eq!(server.connections(), before);
-    assert!(!failure.message().contains(&models_token));
+    assert!(!failure.message().contains(&saved_key));
     assert_eq!(requests.live_count(), 0);
 }
 
@@ -1036,8 +1035,9 @@ fn abandoned_requests_are_swept_and_shutdown_cancels_everything() {
 
 #[test]
 fn the_idle_limit_applies_between_streamed_chunks() {
-    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(60) };
-    let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 300 }), format!("c{n}").into_bytes())).collect()));
+    // Each gap is far from the limit on either side, as a busy test machine can stall for a second.
+    let idle = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_secs(2), overall: Duration::from_secs(60) };
+    let steady = Server::start(|_| Reply::Chunks((0..4).map(|n| (Duration::from_millis(if n == 0 { 0 } else { 700 }), format!("c{n}").into_bytes())).collect()));
     let rt = runtime();
     let requests = Requests::default();
     rt.block_on(requests.start("i-1", &test_client(idle.connect), &policy("openai", &[&steady]), fake(&[("openai", "k")]), post(steady.url("/v1/x"), "{}"), &idle)).unwrap();
@@ -1049,8 +1049,8 @@ fn the_idle_limit_applies_between_streamed_chunks() {
         }
         body.extend(chunk);
     }
-    assert_eq!(body, b"c0c1c2c3", "1.2 s in total, longer than the idle limit, but no single gap is");
-    let gap = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"a".to_vec()), (Duration::from_millis(300), b"b".to_vec()), (Duration::from_millis(800), b"c".to_vec())]));
+    assert_eq!(body, b"c0c1c2c3", "2.1 s in total, longer than the idle limit, but no single gap is");
+    let gap = Server::start(|_| Reply::Chunks(vec![(Duration::ZERO, b"a".to_vec()), (Duration::from_millis(300), b"b".to_vec()), (Duration::from_secs(4), b"c".to_vec())]));
     rt.block_on(requests.start("i-2", &test_client(idle.connect), &policy("openai", &[&gap]), fake(&[("openai", "k")]), post(gap.url("/v1/x"), "{}"), &idle)).unwrap();
     let mut seen = Vec::new();
     let failure = loop {
@@ -1059,7 +1059,7 @@ fn the_idle_limit_applies_between_streamed_chunks() {
             Err(failure) => break failure,
         }
     };
-    assert_eq!((seen, failure), (b"ab".to_vec(), Failure::Timeout), "an 800 ms gap is over the 500 ms idle limit");
+    assert_eq!((seen, failure), (b"ab".to_vec(), Failure::Timeout), "a 4 s gap is over the 2 s idle limit");
     assert!(requests.get("i-2").is_none());
 }
 
@@ -1122,7 +1122,7 @@ fn sensitive_commands_are_limited_to_the_main_window() {
     // Line endings are normalised first: a Windows checkout (core.autocrlf) has CRLF, and
     // include_str! embeds the file exactly as it is on disk.
     let sources = [include_str!("ai_http.rs"), include_str!("ai.rs"), include_str!("git.rs")].map(|source| source.replace("\r\n", "\n"));
-    for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in", "github_account_clear", "git_signing_set", "git_signing_register", "git_signing_check"] {
+    for name in ["ai_fetch_start", "ai_fetch_read", "ai_fetch_cancel", "github_device_start", "github_device_poll", "github_device_cancel", "github_sign_in_token", "ai_key_status", "ai_key_set", "github_account_set", "github_account_signed_in", "github_account_clear", "git_identity_everywhere", "git_signing_set", "git_signing_register", "git_signing_check"] {
         let source = sources.iter().find(|source| source.contains(&format!("pub async fn {name}(")) || source.contains(&format!("pub fn {name}("))).unwrap_or_else(|| panic!("{name} not found"));
         let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}: no function"));
         let end = source[start..].find("\n}\n").unwrap_or_else(|| panic!("{name}: the end of its body wasn't found"));
@@ -1137,7 +1137,7 @@ fn sensitive_commands_are_limited_to_the_main_window() {
 fn unknown_policy_fields_are_rejected_at_every_level() {
     // The real file parses, with every provider and the GitHub operation limit intact.
     let parsed = parse_policy(POLICY_JSON).expect("the built-in policy is valid");
-    assert_eq!(parsed.len(), 7);
+    assert_eq!(parsed.len(), 6);
     assert!(parsed["github-api"].operations.as_ref().is_some_and(|operations| operations.len() == 8));
     let base: serde_json::Value = serde_json::from_str(POLICY_JSON).unwrap();
     let with = |change: &dyn Fn(&mut serde_json::Value)| {
@@ -1174,8 +1174,8 @@ fn forgetting_an_old_request_never_removes_a_newer_one_with_the_same_id() {
 
 #[test]
 fn the_overall_deadline_ends_a_response_that_keeps_trickling() {
-    // A chunk every 200 ms (well within the 500 ms idle limit) for 4 s; the overall limit is 1 s.
-    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(500), overall: Duration::from_secs(1) };
+    // A chunk every 200 ms (well within the 1.5 s idle limit) for 4 s; the overall limit is 2 s.
+    let limits = Timeouts { connect: Duration::from_secs(5), first_response: Duration::from_secs(5), idle: Duration::from_millis(1500), overall: Duration::from_secs(2) };
     let server = Server::start(|_| Reply::Chunks((0..20).map(|_| (Duration::from_millis(200), b"data: x\n\n".to_vec())).collect()));
     let rt = runtime();
     let requests = Requests::default();
@@ -1193,7 +1193,7 @@ fn the_overall_deadline_ends_a_response_that_keeps_trickling() {
     assert_eq!(failure, Failure::Timeout);
     assert_eq!(failure.message(), "The provider didn't answer in time.", "a fixed message");
     assert!(chunks >= 2, "chunks arrived before the deadline ({chunks})");
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "{took:?}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3500), "{took:?}");
     assert!(requests.get("t-1").is_none(), "the request is forgotten");
     settle(&rt);
     assert!(server.wait_closed(1), "and its connection closed");

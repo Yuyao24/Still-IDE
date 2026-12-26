@@ -551,6 +551,9 @@ fn a_launch_cannot_proceed_through_a_migration_transition() {
     let b = world.process();
     let legacy = old(None, Some(A));
     claimed_local(&world, &a, &legacy);
+    // The claim starts a background cleanup pass in process A; B waits only for its own, so wait
+    // for A's here, or B can meet A's short sweep reservation (`cleanup-in-progress`).
+    a.maintenance_idle(Duration::from_secs(5));
     let resolved = resolve(&b, &local("a.py"), "run", "local", Some(&legacy));
     assert_eq!(resolved.state, "claimed-local");
     let proof = legacy::tag(resolved.proof_salt.as_deref().unwrap(), None, Some(A));

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { overlayOpen } from './ui'
 
-export interface OverviewCard { key: string; title: string; note?: string; wide?: boolean; hidden?: boolean; current?: boolean; full?: boolean; fullLabel?: string; body: ReactNode; code?: string; kind?: 'file' | 'tool' }
+export interface OverviewCard { key: string; title: string; note?: string; wide?: boolean; hidden?: boolean; current?: boolean; full?: boolean; body: ReactNode; code?: string; kind?: 'file' | 'tool' }
 export interface OverviewSpace { id: string; label: string; kind: 'home' | 'project' | 'server'; current?: boolean; preview?: string[] }
 export interface OverviewLayout { id: string; label: string }
 
@@ -74,14 +74,18 @@ export function Overview(props: Props) {
     const current = grid.current?.querySelector<HTMLButtonElement>('.ov-card.is-current') ?? grid.current?.querySelector<HTMLButtonElement>('.ov-card')
     current?.focus({ preventScroll: true })
   }, [])
+  // One listener for as long as the overview is open. Replaced on each render, it could be swapped while a key
+  // press was on its way to it, and that press (Escape) was lost.
+  const close = useRef(props.onClose)
+  useLayoutEffect(() => { close.current = props.onClose })
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (overlayOpen('.modal-backdrop, .menu')) return
-      if (event.key === 'Escape' || ((event.ctrlKey || event.metaKey) && event.key === 'ArrowDown')) { event.preventDefault(); event.stopPropagation(); props.onClose() }
+      if (event.key === 'Escape' || ((event.ctrlKey || event.metaKey) && event.key === 'ArrowDown')) { event.preventDefault(); event.stopPropagation(); close.current() }
     }
     addEventListener('keydown', key, true)
     return () => removeEventListener('keydown', key, true)
-  }, [props.onClose])
+  }, [])
 
   function move(event: React.KeyboardEvent, key: string) {
     if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); props.onToggle(key); return }
@@ -114,7 +118,7 @@ export function Overview(props: Props) {
         <span className="ov-card-body">{card.code !== undefined ? <pre dangerouslySetInnerHTML={{ __html: card.code }} /> : card.body}</span>
       </button>
       <span className="ov-label">{card.title}</span>
-      {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>{card.fullLabel ?? 'Fullscreen'}</button>}
+      {card.full !== false && <button className="ov-full" tabIndex={-1} onClick={() => choose(card.key, props.onFullscreen)}>Fullscreen</button>}
     </div>
   }
 

@@ -22,9 +22,24 @@ export interface SshHost {
   identityFile?: string | null; jump?: string | null; forwards: string[]; remotePath?: string | null; lastUsed?: number | null; source: 'saved' | 'config'
 }
 export interface SshOverview { saved: SshHost[]; imported: SshHost[]; client: string | null }
-export interface SearchMatch { path: string; line: number; column: number; preview: string }
-export interface SearchResult { matches: SearchMatch[]; files: number; truncated: boolean }
-export interface SearchOptions { regex: boolean; caseSensitive: boolean; wholeWord: boolean }
+/** 20,000 */
+export const count = (value: number) => value.toLocaleString('en-US')
+
+export interface SearchMatch { path: string; line: number; column: number; preview: string; /** Characters of the line before the preview. */ skipped?: number }
+export interface SearchResult {
+  matches: SearchMatch[]; files: number; truncated: boolean
+  /** How many files it went through; not known for a server. */
+  scanned?: number
+  /** Where to go on, if it stopped before the end of the project. */
+  rest?: unknown
+  /** Text files left out because of their size. */
+  large?: string[]
+}
+/** Goes on where a search stopped, or searches only these files, whatever their size. */
+export type SearchMore = { rest: unknown } | { only: string[] }
+/** Part of the project's files, and where to go on for the others. */
+export interface Walked { files: string[]; rest: unknown }
+export interface SearchOptions { regex: boolean; caseSensitive: boolean; wholeWord: boolean; /** Only in this folder of the project. */ folder?: string }
 export interface Branches { current: string | null; local: string[]; remote: string[] }
 export interface Commit { hash: string; subject: string; author: string; when: string }
 export interface PlanItem { action: 'remove' | 'keep' | 'package' | 'rescue' | 'nothing' | 'skip'; detail: string }
@@ -60,8 +75,9 @@ export function textHash(text: string) {
 /** Unsaved edits kept outside the project, so closing Still or a crash loses nothing. */
 /** `everSensitive`: the tab was judged as possibly holding secrets at some point (missing in backups from
  *  released versions). `unverified` (only on read): Rust couldn't check it, so it's restored only after
- *  Rust's own check of the file succeeds. */
-export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean }
+ *  Rust's own check of the file succeeds. `theirs`: a notebook's other versions waiting for a choice
+ *  (checked on the way back in; see conflicts.ts keptVersions). */
+export interface BackupEntry { path: string; contents: string; base: string; time: number; everSensitive?: boolean; unverified?: boolean; theirs?: unknown }
 /** What a backup write did: entries not kept (`protected`: may hold secrets; `unreadable`) and paths kept
  *  without a check (project folder unavailable, or a check that couldn't run). */
 export interface BackupReport { dropped: { path: string; reason: 'protected' | 'unreadable' }[]; unverified: string[] }
@@ -208,6 +224,25 @@ export const home = {
   uninstall: (confirm: string) => invoke<void>('uninstall_start', { confirm }),
 }
 
+// ---- Trusted folders ------------------------------------------------------------
+/** `new`: not asked yet, which Rust treats as restricted. */
+export interface TrustCheck { state: 'trusted' | 'restricted' | 'new'; parent: string | null; found: { name: string; when: string; what: string }[] }
+export interface TrustedFolder { path: string; host: string | null; since: number; inside: boolean }
+/** Tells the open project that its folder may have become trusted, or stopped being. */
+const trustChanged = () => { dispatchEvent(new Event('still-trust')) }
+export const trust = {
+  check: (workspace: Workspace): Promise<TrustCheck> => desktop
+    ? invoke('trust_check', { rootPath: workspace.root, host: workspace.remote ?? null })
+    : Promise.resolve({ state: 'trusted', parent: null, found: [] }),
+  answer: async (workspace: Workspace, trusted: boolean, parent = false) => {
+    await invoke<void>('trust_answer', { rootPath: workspace.root, host: workspace.remote ?? null, trusted, parent, project: !workspace.file })
+    trustChanged()
+  },
+  list: () => invoke<TrustedFolder[]>('trust_list'),
+  add: async (path: string) => { await invoke<void>('trust_add', { path }); trustChanged() },
+  remove: async (folder: TrustedFolder) => { await invoke<void>('trust_remove', { path: folder.path, host: folder.host }); trustChanged() },
+}
+
 // ---- Passwords for remote files ------------------------------------------------
 // When a server needs a password, the app shows one prompt (registered by App),
 // sends the answer to the backend's in-memory store and retries the call.
@@ -217,6 +252,7 @@ const pending = new Map<string, Promise<boolean>>()
 const hostNames = new Map<string, string>()
 export function setPasswordPrompt(value: PasswordPrompt | null) { prompt = value }
 export function nameHost(id: string, name: string) { hostNames.set(id, name) }
+export const hostName = (id: string) => hostNames.get(id) ?? id
 
 async function askFor(id: string, retry: boolean): Promise<boolean> {
   const running = pending.get(id)
@@ -263,6 +299,9 @@ export const ssh = {
 export const hostLabel = (host: SshHost) => (host.user ? host.user + '@' : '') + (host.address || host.host) + (host.port && host.port !== 22 ? ':' + host.port : '')
 
 /** File operations for a workspace, whether local, remote over SSH, or the browser preview. */
+/** A quick look at a file on disk. `unknown`: couldn't tell, so nothing may be concluded. */
+export interface FileStamp { state: 'file' | 'missing' | 'unknown'; modified: number | null; size: number }
+
 export interface FileSystem {
   list: (path?: string) => Promise<Entry[]>
   files: () => Promise<Entry[]>
@@ -272,12 +311,22 @@ export interface FileSystem {
   readChecked: (path: string) => Promise<{ contents: string; sensitive: boolean }>
   /** A binary file (PDF, image) as base64. */
   readBinary: (path: string) => Promise<string>
+  /** Refused if the file no longer holds `previous`, or is gone. */
   save: (path: string, contents: string, previous: string) => Promise<void>
+  /** Looks at files without reading them. Never asks for a server's password. */
+  stamps: (paths: string[]) => Promise<FileStamp[]>
+  /** These three also make the folders in the path that don't exist yet. */
   create: (path: string) => Promise<void>
   createFolder: (path: string) => Promise<void>
   rename: (from: string, to: string) => Promise<void>
+  /** Copies a file or folder; never overwrites. */
+  copy: (from: string, to: string) => Promise<void>
   remove: (path: string) => Promise<void>
-  search: (query: string, options: SearchOptions) => Promise<SearchResult>
+  search: (query: string, options: SearchOptions, more?: SearchMore) => Promise<SearchResult>
+  /** The project's files a part at a time, on from an earlier part's `rest` (null: from the start). */
+  find: (rest: unknown, limit: number) => Promise<Walked>
+  /** How many to ask for at once, where asking often is slow. */
+  findPage?: number
 }
 
 /** The assistant's file access, all decided in Rust (agent.rs). Not available in the browser preview. */
@@ -293,8 +342,9 @@ export function agentFiles(workspace: Workspace) {
     commit: (id: string) => call<{ contents: string | null }>('agent_commit', { id }),
     drop: (id: string) => invoke<void>('agent_ops_drop', { id }),
     clear: () => invoke<void>('agent_ops_clear'),
-    /** The project's files for the assistant, without Still's own temporary and backup copies. */
-    list: () => call<string[]>('agent_list', {}),
+    /** The project's files for the assistant, without Still's own temporary and backup copies.
+     *  `more`: there are more than the list holds. */
+    list: () => call<{ files: string[]; more: boolean }>('agent_list', {}),
   }
 }
 
@@ -305,18 +355,36 @@ export function fileSystem(workspace: Workspace): FileSystem {
     const root = workspace.root
     if (workspace.hostName) nameHost(id, workspace.hostName)
     const call = <T>(command: string, args: object) => withPassword(id, () => invoke<T>(command, { id, root, ...args }))
+    const change = (op: string, path: string, target: string | null = null) => call<void>('ssh_fs', { op, path, target })
+    /** Makes the folders `path` is to go in, when that's why `run` failed, and runs it again. */
+    const withFolders = async (path: string, run: () => Promise<void>): Promise<void> => {
+      try { await run() } catch (error) {
+        if (!parentPath(path) || !String(error).includes("The parent folder doesn't exist.")) throw error
+        await makeFolder(parentPath(path))
+        await run()
+      }
+    }
+    const makeFolder = (path: string): Promise<void> => withFolders(path, () => change('mkdir', path))
     return {
       list: (path = '') => call('ssh_list', { path }),
       files: () => call('ssh_files', {}),
       read: async path => normalize(await call<string>('ssh_read', { path })),
       readChecked: async path => { const result = await call<{ contents: string; sensitive: boolean }>('ssh_read_checked', { path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
       readBinary: path => call<string>('ssh_read_binary', { path }),
-      save: (path, contents) => call('ssh_write', { path, contents }),
-      create: path => call('ssh_fs', { op: 'touch', path, target: null }),
-      createFolder: path => call('ssh_fs', { op: 'mkdir', path, target: null }),
-      rename: (from, to) => call('ssh_fs', { op: 'rename', path: from, target: to }),
-      remove: path => call('ssh_fs', { op: 'delete', path, target: null }),
+      save: (path, contents, previous) => call('ssh_write', { path, contents, previous }),
+      stamps: paths => invoke('ssh_stamps', { id, root, paths }),
+      create: path => withFolders(path, () => change('touch', path)),
+      createFolder: makeFolder,
+      rename: (from, to) => withFolders(to, () => change('rename', from, to)),
+      copy: (from, to) => change('copy', from, to),
+      remove: path => change('delete', path),
       search: (query, options) => call('ssh_search', { query, ...options }),
+      find: async (rest, limit) => {
+        const skip = typeof rest === 'number' ? rest : 0
+        const [files, more] = await call<[string[], boolean]>('ssh_find_files', { skip, limit })
+        return { files, rest: more ? skip + limit : null }
+      },
+      findPage: 100_000,
     }
   }
   if (desktop) return {
@@ -326,11 +394,14 @@ export function fileSystem(workspace: Workspace): FileSystem {
     readChecked: async path => { const result = await invoke<{ contents: string; sensitive: boolean }>('read_file_checked', { rootPath, path }); return { contents: normalize(result.contents), sensitive: result.sensitive } },
     readBinary: path => invoke<string>('read_binary', { rootPath, path }),
     save: (path, contents, previous) => invoke('save_file', { rootPath, path, contents, previous }),
+    stamps: paths => invoke('file_stamps', { rootPath, paths }),
     create: path => invoke('create_file', { rootPath, path }),
     createFolder: path => invoke('create_folder', { rootPath, path }),
     rename: (from, to) => invoke('rename_path', { rootPath, from, to }),
+    copy: (from, to) => invoke('copy_path', { rootPath, from, to }),
     remove: path => invoke('delete_path', { rootPath, path }),
-    search: (query, options) => invoke('search_workspace', { rootPath, query, ...options }),
+    search: (query, options, more) => invoke('search_workspace', { rootPath, query, ...options, ...more }),
+    find: (rest, limit) => invoke('find_files', { rootPath, rest, limit }),
   }
   const write = (files: Record<string, string>) => localStorage.setItem(key, JSON.stringify(files))
   return {
@@ -338,9 +409,19 @@ export function fileSystem(workspace: Workspace): FileSystem {
     files: async () => Object.keys(disk()).map(path => ({ path, name: fileName(path), directory: false })),
     read: async path => normalize(disk()[path] ?? ''),
     // The browser preview has no Rust and no real files: the display hint stands in.
-    readChecked: async path => ({ contents: normalize(disk()[path] ?? ''), sensitive: sensitiveHint(path) }),
+    readChecked: async path => {
+      const text = disk()[path]
+      if (text === undefined) throw new Error('It wasn’t found. It may have been moved, renamed or deleted.')
+      return { contents: normalize(text), sensitive: sensitiveHint(path) }
+    },
     readBinary: async () => { throw new Error('PDFs and images open in the Still desktop app.') },
-    save: async (path, contents) => write({ ...disk(), [path]: contents }),
+    save: async (path, contents, previous) => {
+      const files = disk()
+      if (!(path in files) && previous) throw new Error('The file was deleted on disk, so it wasn’t saved.')
+      if (normalize(files[path] ?? '') !== normalize(previous)) throw new Error('The file changed on disk since you opened it, so it wasn’t saved.')
+      write({ ...files, [path]: contents })
+    },
+    stamps: async paths => { const files = disk(); return paths.map(path => path in files ? { state: 'file', modified: null, size: files[path].length } : { state: 'missing', modified: null, size: 0 }) },
     create: async path => api.create(rootPath, path),
     createFolder: async () => { throw new Error('Folders are available in the Still desktop app.') },
     rename: async (from, to) => {
@@ -351,7 +432,15 @@ export function fileSystem(workspace: Workspace): FileSystem {
       delete files[from]
       write(files)
     },
+    copy: async (from, to) => {
+      const files = disk()
+      if (Object.keys(files).some(path => path === to || path.startsWith(to + '/'))) throw new Error('Something with this name already exists.')
+      if (to.startsWith(from + '/')) throw new Error('A folder can’t be copied into itself.')
+      for (const [path, text] of Object.entries(files)) if (path === from || path.startsWith(from + '/')) files[to + path.slice(from.length)] = text
+      write(files)
+    },
     remove: async path => { const files = disk(); delete files[path]; write(files) },
+    find: async () => ({ files: Object.keys(disk()), rest: null }),
     search: async (query, options) => {
       const matches: SearchMatch[] = []
       let pattern: RegExp
@@ -360,15 +449,21 @@ export function fileSystem(workspace: Workspace): FileSystem {
         pattern = new RegExp(options.wholeWord ? '\\b(?:' + source + ')\\b' : source, options.caseSensitive ? '' : 'i')
       } catch { throw new Error('This regular expression is not valid.') }
       for (const [path, text] of Object.entries(disk())) {
+        if (options.folder && !path.startsWith(options.folder + '/')) continue
         text.split('\n').forEach((line, index) => {
           const found = pattern.exec(line)
           if (found) matches.push({ path, line: index + 1, column: found.index + 1, preview: line.trimEnd().slice(0, 240) })
         })
       }
-      return { matches, files: new Set(matches.map(item => item.path)).size, truncated: false }
+      return { matches, files: new Set(matches.map(item => item.path)).size, truncated: false, scanned: Object.keys(disk()).length }
     },
   }
 }
+
+/** What checking out a pull request did. `switched` false: the branch and the pull request have both moved
+ *  on, so nothing was changed yet. `own`: the branch's commits that aren't in the pull request; `kept`:
+ *  the branch they were moved to; `problem`: what a hook complained about after the switch. */
+export interface PrCheckout { branch: string; switched: boolean; own: number; kept: string | null; problem: string | null }
 
 export const api = {
   list: async (rootPath: string, path = '') => desktop
@@ -386,7 +481,6 @@ export const api = {
     const parts = path.split('/')
     if (parts.some(part => !part || part === '..' || part === '.' || part.includes('\\'))) throw new Error('Enter a workspace-relative file path.')
     if (path in disk()) throw new Error('A file already exists at this path.')
-    if (parts.length > 1 && !Object.keys(disk()).some(file => file.startsWith(parentPath(path) + '/'))) throw new Error('This folder does not exist.')
     localStorage.setItem(key, JSON.stringify({ ...disk(), [path]: '' }))
   },
   runtimes: async (rootPath: string): Promise<Runtimes> => desktop
@@ -396,13 +490,16 @@ export const api = {
   stash: (rootPath: string, action: 'push' | 'pop' | 'apply' | 'drop' | 'list', index?: number, message?: string) => invoke<{ index: number; message: string; when: string }[]>('git_stash', { rootPath, action, index: index ?? null, message: message ?? null }),
   applyPatch: (rootPath: string, patch: string, cached: boolean, reverse = false) => invoke<void>('git_apply_patch', { rootPath, patch, cached, reverse }),
   remoteUrl: (rootPath: string) => invoke<string>('git_remote_url', { rootPath }),
-  checkoutPr: (rootPath: string, number: number) => invoke<string>('git_checkout_pr', { rootPath, number }),
+  /** `keep`: which side to take, once Still has asked (`switched` was false). */
+  checkoutPr: (rootPath: string, number: number, keep?: 'mine' | 'latest') => invoke<PrCheckout>('git_checkout_pr', { rootPath, number, keep: keep ?? null }),
   stageAll: async (rootPath: string, unstage: boolean) => {
     if (desktop) return invoke<void>('git_stage_all', { rootPath, unstage })
     if (unstage) staged.clear()
     else for (const change of demoGit().changes) staged.set(change.path, disk()[change.path])
   },
-  discard: (rootPath: string, change: Change) => invoke<void>('git_discard', { rootPath, path: change.path, untracked: change.worktree === '?' }),
+  /** An untracked file goes to the trash like any other deleted file, so its history says when. */
+  discard: (rootPath: string, change: Change) => change.worktree === '?' ? invoke<void>('delete_path', { rootPath, path: change.path })
+    : invoke<void>('git_discard', { rootPath, path: change.path, untracked: false }),
   log: async (rootPath: string): Promise<Commit[]> => desktop ? invoke('git_log', { rootPath })
     : [{ hash: 'a1b2c3d', subject: 'Add orbital period examples', author: 'Still', when: '2 days ago' }],
   gitInit: (rootPath: string) => invoke<void>('git_init', { rootPath }),
@@ -452,23 +549,29 @@ export const editorSupport = {
 }
 
 /** Starting contents for a new file, from its name: a Java class with its package, a pytest file, an HTML page… */
-export function fileTemplate(path: string): string {
+export type FileStart = 'empty' | 'main' | 'class' | 'interface' | 'record' | 'enum' | 'test'
+/** `start`: what the person chose to start with; left out, the name decides. */
+export function fileTemplate(path: string, start?: FileStart): string {
   const name = path.split('/').at(-1) ?? path
   const base = name.replace(/\.[^.]+$/, '')
   const extension = name.includes('.') ? name.split('.').at(-1)!.toLowerCase() : ''
   if (extension === 'java') {
     const folders = path.split('/').slice(0, -1)
-    const start = folders.findIndex(part => part === 'java' || part === 'src')
-    const pkg = (start >= 0 ? folders.slice(start + 1) : []).filter(part => /^[a-z_][\w]*$/.test(part)).join('.')
-    const kind = /Test$/.test(base) ? 'test' : 'class'
+    // The package starts after src, or after java in src/main/java and src/test/java.
+    const src = folders.indexOf('src')
+    const source = src >= 0 && folders[src + 2] !== 'java' ? src : src >= 0 ? src + 2 : folders.indexOf('java')
+    const pkg = (source >= 0 ? folders.slice(source + 1) : []).filter(part => /^[a-z_][\w]*$/.test(part)).join('.')
+    const kind = start ?? (/Test$/.test(base) ? 'test' : 'class')
     const body = kind === 'test'
       ? `import org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.*;\n\nclass ${base} {\n    @Test\n    void works() {\n        assertTrue(true);\n    }\n}\n`
-      : `public class ${base} {\n\n}\n`
+      : kind === 'record' ? `public record ${base}() {\n\n}\n` : `public ${kind === 'interface' || kind === 'enum' ? kind : 'class'} ${base} {\n\n}\n`
     return (pkg ? `package ${pkg};\n\n` : '') + body
   }
-  if (extension === 'py' && /^test_|_test\.py$/.test(name)) return 'def test_example():\n    assert 1 + 1 == 2\n'
-  if (extension === 'py' && name === '__main__.py') return 'def main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n'
+  if (extension === 'py' && (start ? start === 'test' : /^test_|_test\.py$/.test(name))) return 'def test_example():\n    assert 1 + 1 == 2\n'
+  if (extension === 'py' && (start ? start === 'main' : name === '__main__.py')) return 'def main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n'
   if (extension === 'html') return `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>${base}</title>\n</head>\n<body>\n\n</body>\n</html>\n`
+  // An empty file isn't a notebook to Jupyter; this is one, with a single empty cell.
+  if (extension === 'ipynb') return JSON.stringify({ cells: [{ cell_type: 'code', execution_count: null, id: crypto.randomUUID().slice(0, 8), metadata: {}, outputs: [], source: [] }], metadata: { kernelspec: { name: 'python3', display_name: 'Python 3', language: 'python' }, language_info: { name: 'python' } }, nbformat: 4, nbformat_minor: 5 }, null, 1) + '\n'
   if (extension === 'sh') return '#!/usr/bin/env bash\nset -euo pipefail\n\n'
   if (extension === 'md') return `# ${base.replace(/[-_]/g, ' ')}\n\n`
   if (/^(test|spec)/.test(base) && ['js', 'ts'].includes(extension)) return `import { test } from 'node:test'\nimport assert from 'node:assert'\n\ntest('works', () => {\n  assert.equal(1 + 1, 2)\n})\n`
@@ -477,7 +580,7 @@ export function fileTemplate(path: string): string {
 
 export interface BlameLine { line: number; hash: string; author: string; time: number; summary: string }
 export interface FileCommit { hash: string; subject: string; author: string; time: number; path: string }
-export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string }
+export interface TexResult { pdf: string | null; engine: string | null; seconds: number; errors: { line: number; message: string }[]; log: string; /** Not compiled: the folder isn’t trusted. */ restricted?: boolean }
 export const tex = {
   compile: (rootPath: string, path: string) => invoke<TexResult>('tex_compile', { rootPath, path }),
 }
@@ -494,11 +597,18 @@ export const protectedCopies = {
   remove: (confirm: string) => invoke<number>('quarantine_delete', { confirm }),
 }
 
+/** A deleted file with its saved versions, the latest first. `deleted` is null when it wasn't deleted in Still. */
+export interface DeletedFile { path: string; deleted: number | null; versions: { id: string; time: number; size: number }[] }
+
 export const history = {
-  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. */
-  save: (rootPath: string, path: string, contents: string, everSensitive: boolean) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive }) : Promise.resolve(false),
+  /** Rust keeps no copy for files that may hold secrets, or when `everSensitive` is true. `previous` is the
+   *  text the save replaced: it shows whether a deleted file came back. */
+  save: (rootPath: string, path: string, contents: string, everSensitive: boolean, previous?: string) => desktop ? invoke<boolean>('history_save', { rootPath, path, contents, everSensitive, previous: previous ?? null }) : Promise.resolve(false),
   list: async (rootPath: string, path: string): Promise<{ id: string; time: number; size: number }[]> => desktop ? invoke('history_list', { rootPath, path }) : [],
   read: (rootPath: string, path: string, id: string) => invoke<string>('history_read', { rootPath, path, id }),
+  deleted: (rootPath: string) => invoke<DeletedFile[]>('history_deleted', { rootPath }),
+  /** Puts a version back as the file `to`. False, changing nothing, when `to` is taken and `replace` is off. */
+  restore: (rootPath: string, path: string, id: string, to: string, replace: boolean, everSensitive: boolean) => invoke<boolean>('history_restore', { rootPath, path, id, to, replace, everSensitive }),
   blame: async (rootPath: string, path: string, contents?: string): Promise<BlameLine[]> => desktop ? invoke('git_blame', { rootPath, path, contents: contents ?? null }) : [],
   fileLog: async (rootPath: string, path: string): Promise<FileCommit[]> => desktop ? invoke('git_file_log', { rootPath, path }) : [],
   showAt: (rootPath: string, rev: string, path: string) => invoke<string>('git_show_at', { rootPath, rev, path }),

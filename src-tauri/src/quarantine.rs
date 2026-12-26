@@ -2,9 +2,9 @@
 //! (a copy at every save) and hot-exit backups (unsaved edits). Saving no longer keeps them (history.rs,
 //! backup.rs); this moves the old copies into a quarantine folder (`history-quarantine`) beside them.
 //!
-//! - Matching is exact where it can be: a history folder is named after the project folder's hash and
-//!   the file's path with some characters turned into `~`, so `a/b.env` and a file literally called
-//!   `a~b.env` share a folder. A folder is moved only when exactly one current file maps to it and that
+//! - Matching is exact where it can be: an old history folder is named after the project folder's hash
+//!   and the file's path with some characters turned into `~`, so `a/b.env` and a file literally called
+//!   `a~b.env` share a folder (newer folders hold one file and record its path). A folder is moved only when exactly one current file maps to it and that
 //!   file is protected. Folders several files map to, folders no current file maps to, and folders of
 //!   projects no longer on the project list are only reported; Settings shows them for review first.
 //! - Backups are rewritten entry by entry: the original file is moved into quarantine, then a copy
@@ -15,7 +15,7 @@
 use crate::{
     backup, history,
     sensitive,
-    workspace::{err, root, Result},
+    workspace::{err, folder, Result},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,6 +73,25 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8], sync: bool) -> Result<()>
     file.write_all(bytes).map_err(err)?;
     if sync { file.sync_all().map_err(err)?; }
     Ok(())
+}
+
+/// Creates a new owner-only file and writes it; fails with `AlreadyExists` instead of replacing a file
+/// already at `path` (0600 on Unix; never through a link).
+pub(crate) fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
 }
 
 /// Writes `temp`, flushes it to disk and moves it over `path`, so `path` is always whole.
@@ -188,12 +207,14 @@ pub(crate) fn root_variants(path: &str) -> Vec<String> {
     list
 }
 
-/// Whether a history folder's name could be a protected file's: as written, or with `~` read as `/`.
+/// Whether a history folder's name could be a protected file's: as written, or with `~` read as `/`
+/// (without the hash newer names end with).
 fn looks_protected(folder: &str) -> bool {
+    let folder = folder.split('@').next().unwrap_or(folder);
     sensitive::is_sensitive(folder) || sensitive::is_sensitive(&folder.replace('~', "/"))
 }
 
-fn rel_text(path: &Path) -> String {
+pub(crate) fn rel_text(path: &Path) -> String {
     path.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
 }
 
@@ -330,7 +351,7 @@ pub fn scan(env: &Env) -> Result<Plan> {
                 continue;
             };
             let (base, tree, complete) = trees.entry(project.clone()).or_insert_with(|| {
-                let base = root(project).ok();
+                let base = crate::workspace::folder(project).ok();
                 let (tree, complete) = base.as_deref().map(walk).unwrap_or_default();
                 (base, tree, complete)
             });
@@ -367,7 +388,7 @@ pub fn scan(env: &Env) -> Result<Plan> {
         };
         // A known local project is judged by where each file really leads; one whose folder can't be
         // found right now, and backups Still can't tie to a project, by name and flag, unverified.
-        let found = project.as_deref().map(|project| root(project).ok());
+        let found = project.as_deref().map(|project| folder(project).ok());
         let base = match &found {
             Some(Some(path)) => backup::Base::Local(path),
             Some(None) => backup::Base::Unavailable,

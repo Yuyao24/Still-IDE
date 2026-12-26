@@ -1,7 +1,6 @@
 // Pull requests on GitHub for this repository: read the description, the changed files and the
 // conversation, check one out locally to try it, and reply. Uses the GitHub account git is signed in
-// to (Settings → Git and GitHub), read by Rust just before each request; never the GitHub Models token from
-// Settings → AI. Signing in is needed for private repositories and for commenting; public ones can be
+// to (Settings → Git and GitHub), read by Rust just before each request. Signing in is needed for private repositories and for commenting; public ones can be
 // read without it.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, GitPullRequest, RefreshCw } from 'lucide-react'
@@ -10,6 +9,7 @@ import { api, desktop } from './bridge'
 import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Icon, IconButton, relativeTime } from './ui'
+import type { Notify } from './notices'
 
 interface Pull { number: number; title: string; user: { login: string }; head: { ref: string }; base: { ref: string }; created_at: string; updated_at: string; draft: boolean; body: string | null; html_url: string; comments?: number }
 interface PullFile { filename: string; status: string; additions: number; deletions: number; patch?: string }
@@ -65,7 +65,7 @@ function PatchView({ patch }: { patch: string }) {
   return <pre className="pr-patch">{patch.split('\n').map((line, index) => <span key={index} className={line.startsWith('@@') ? 'is-hunk' : line.startsWith('+') ? 'is-add' : line.startsWith('-') ? 'is-del' : ''}>{line + '\n'}</span>)}</pre>
 }
 
-export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootPath: string; notify: (message: unknown) => void; onCheckedOut: () => void; onLink: (url: string) => void }) {
+export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPath: string; notify: Notify; onCheckout: (number: number) => Promise<void>; onLink: (url: string) => void }) {
   const [repo, setRepo] = useState<{ owner: string; repo: string } | null | undefined>(undefined)
   const [pulls, setPulls] = useState<Pull[] | null>(null)
   const [error, setError] = useState('')
@@ -94,7 +94,7 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
     if (!picked || !repo) return
     setFiles(null); setComments(null)
     let live = true
-    void github<PullFile[]>(prPaths.files(repo, picked.number)).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify(problem) } })
+    void github<PullFile[]>(prPaths.files(repo, picked.number)).then(list => { if (live) setFiles(list) }).catch(problem => { if (live) { setFiles([]); notify.fail(problem) } })
     void github<Comment[]>(prPaths.comments(repo, picked.number)).then(list => { if (live) setComments(list) }).catch(() => { if (live) setComments([]) })
     return () => { live = false }
   }, [picked?.number])
@@ -103,8 +103,7 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
   async function checkout() {
     if (!picked) return
     setBusy(true)
-    try { const branch = await api.checkoutPr(rootPath, picked.number); notify('Switched to ' + branch + ' (pull request #' + picked.number + ').'); onCheckedOut() }
-    catch (problem) { notify(problem) } finally { setBusy(false) }
+    try { await onCheckout(picked.number) } finally { setBusy(false) }
   }
   async function send() {
     if (!picked || !repo || !reply.trim()) return
@@ -115,7 +114,7 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
       // Only add it to the list on screen if that's still this pull request's conversation.
       if (shown.current === number) setComments(previous => [...(previous ?? []), comment])
       setReply('', number)
-    } catch (problem) { notify(problem) } finally { setBusy(false) }
+    } catch (problem) { notify.fail(problem) } finally { setBusy(false) }
   }
 
   return <>
@@ -134,14 +133,14 @@ export function PullRequests({ rootPath, notify, onCheckedOut, onLink }: { rootP
     </div>
     <div className="full-main pr-main">
       {!picked ? <p className="full-empty"><Icon glyph={GitPullRequest} size={14} /> Choose a pull request to read it.</p> : <div className="pr-detail">
-        <header className="pr-head">
+        <div className="pr-head">
           <h2>{picked.title} <span className="pr-number">#{picked.number}</span></h2>
           <p className="muted">{picked.user.login} wants to merge <code>{picked.head.ref}</code> into <code>{picked.base.ref}</code> · opened {relativeTime(Date.parse(picked.created_at))}</p>
           <div className="pr-actions">
             <button className="text-btn primary" disabled={busy} onClick={() => { void checkout() }}>Check out locally</button>
             <button className="text-btn" onClick={() => onLink(picked.html_url)}><Icon glyph={ExternalLink} size={12} />Open on GitHub</button>
           </div>
-        </header>
+        </div>
         {body ? <article className="doc-markdown pr-body" dangerouslySetInnerHTML={{ __html: body }} /> : <p className="muted pr-body">No description.</p>}
         <h3 className="pr-section">Files changed {files ? `· ${files.length}` : ''}</h3>
         {!files ? <p className="muted">Loading…</p> : files.map(file => <details key={file.filename} className="pr-file" open={files.length <= 6}>

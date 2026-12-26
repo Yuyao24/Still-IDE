@@ -105,7 +105,7 @@ pub(crate) struct Policy {
 }
 
 /// Where a provider's credential comes from (Step 9). Each provider has exactly one source and
-/// never falls back to another: GitHub Models uses the "github" key saved in Settings → AI; the
+/// never falls back to another: the AI providers use the keys saved in Settings → AI; the
 /// pull-request API uses only the GitHub account git is signed in to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeySource {
@@ -1005,8 +1005,10 @@ async fn complete_sign_in_with(client: &reqwest::Client, endpoints: &GithubEndpo
     Ok(account)
 }
 
-fn store_in_git(account: Account, token: Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-    Box::pin(async move { crate::git::github_account_store(account.login, account.name, account.email, Some(token)).await })
+type Storing = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+fn store_in_git(keep: Option<crate::git_account::Keep>) -> impl FnOnce(Account, Zeroizing<String>) -> Storing {
+    move |account, token| Box::pin(async move { crate::git::github_account_store(account.login, account.name, account.email, Some(token), keep).await })
 }
 
 async fn device_poll_with(client: &reqwest::Client, endpoints: &GithubEndpoints, flows: &DeviceFlows, id: &str, store: impl FnOnce(Account, Zeroizing<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>) -> std::result::Result<DevicePoll, String> {
@@ -1057,9 +1059,9 @@ pub async fn github_device_start(webview: tauri::Webview, flows: tauri::State<'_
 /// Asks GitHub once whether the code was approved. On success Rust signs git in; the page gets
 /// only the account's login, name and email.
 #[tauri::command]
-pub async fn github_device_poll(webview: tauri::Webview, flows: tauri::State<'_, DeviceFlows>, id: String) -> Result<DevicePoll> {
+pub async fn github_device_poll(webview: tauri::Webview, flows: tauri::State<'_, DeviceFlows>, id: String, keep: Option<crate::git_account::Keep>) -> Result<DevicePoll> {
     main_window_only(&webview)?;
-    device_poll_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &flows, &id, store_in_git).await
+    device_poll_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &flows, &id, store_in_git(keep)).await
 }
 
 #[tauri::command]
@@ -1078,12 +1080,12 @@ fn cancel_flow(flows: &DeviceFlows, id: &str) {
 
 /// Signs in with a pasted token: checked with GitHub in Rust, kept by git, never returned.
 #[tauri::command]
-pub async fn github_sign_in_token(webview: tauri::Webview, token: String) -> Result<Account> {
+pub async fn github_sign_in_token(webview: tauri::Webview, token: String, keep: Option<crate::git_account::Keep>) -> Result<Account> {
     // Wiped when dropped, whether or not the window may do this.
     let typed = Zeroizing::new(token);
     main_window_only(&webview)?;
     let token = Zeroizing::new(typed.trim().to_owned());
-    complete_sign_in_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &token, store_in_git).await
+    complete_sign_in_with(&auth_client(Duration::from_secs(30))?, &GithubEndpoints::production(), &token, store_in_git(keep)).await
 }
 
 /// Cancels every provider request (the app is quitting).

@@ -2,24 +2,29 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { CircleAlert, X } from 'lucide-react'
-import { type SshHost, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh } from './bridge'
+import { type SshHost, type TrustCheck, type Workspace, home, launcher, nameHost, setPasswordPrompt, ssh, trust } from './bridge'
+import { afterReload, crash } from './crash'
+import { SettingError } from './ErrorScreen'
 import Home, { type OpenOptions } from './Home'
 import Ide from './Ide'
+import { notify, writeProblem } from './notices'
+import { Announcer, Toasts } from './NoticeList'
+import { RestartQuestion, covered, restart, type RestartWork } from './Restart'
 import type { SettingsSection } from './SettingsView'
-import { LoginPrompt, PasswordDialog } from './Remote'
-import { type Update, findUpdate, installUpdate } from './updates'
+import { TrustQuestion } from './Trust'
+import { LoginPrompt, PasswordDialog, ServerKeyDialog, type ServerKey } from './Remote'
+import { type Update, downloadUpdate, findUpdate, installUpdate } from './updates'
 import { type Settings, SettingsContext, activeTheme, applySettings, cachedSettings, loadSettings, saveSettings } from './settings'
-import { findTheme } from './themes'
+import type { BadSetting } from './settingsCheck'
+import { counterpart, fadeTheme, findTheme } from './themes'
 import { AttentionPoller, DECISION_CONFIRM, attentionActions, attentionMessage, makeReconciler, runAttentionAction, type AttentionAction, candidateLabel, chooseIndex, discardRetained, indexMessage, openIndex, reconcile, retainedMessage, type Candidate, type IndexState, type OpStatus } from './runEnv'
-import { Icon, IconButton } from './ui'
 
 // Settings load the first time they're opened.
 const SettingsView = lazy(() => import('./SettingsView'))
 // The first-run introduction (and its replay from Home while Still is in preview).
 const Intro = lazy(() => import('./Intro'))
 
-type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions }
+type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions; trusted: boolean }
 
 const darkQuery = () => matchMedia('(prefers-color-scheme: dark)')
 
@@ -32,14 +37,18 @@ export default function App() {
   const [systemDark, setSystemDark] = useState(() => darkQuery().matches)
   const [view, setView] = useState<View>({ kind: 'home' })
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null)
-  const [toast, setToast] = useState('')
+  const [badSettings, setBadSettings] = useState<{ bad: BadSetting[]; lost: string } | null>(null)
+  const [configNotice, setConfigNotice] = useState<string | null>(null)
+  const [question, setQuestion] = useState<{ workspace: Workspace; options?: OpenOptions; check: TrustCheck } | null>(null)
   const [intro, setIntro] = useState<'first' | 'preview' | null>(null)
+  // Nothing kept from an earlier start: the introduction is probably next, so Home isn't shown before it.
+  const [notReady, setNotReady] = useState(() => { try { return !localStorage.length } catch { return false } })
   const [pending, setPending] = useState<Update | null>(null)
   const [installing, setInstalling] = useState<number | null>(null)
   // Look for a newer build a few seconds after starting, and then every six hours.
   useEffect(() => {
     if (!settings.autoUpdate) return
-    const look = () => { void findUpdate().then(found => { if (found) setPending(found) }).catch(() => {}) }
+    const look = () => { void findUpdate().then(found => { if (found) setPending(previous => previous?.version === found.version ? previous : found) }).catch(() => {}) }
     const first = setTimeout(look, 5000)
     const repeat = setInterval(look, 6 * 3600 * 1000)
     return () => { clearTimeout(first); clearInterval(repeat) }
@@ -51,10 +60,15 @@ export default function App() {
   }, [])
   const [asking, setAsking] = useState<{ host: string; retry: boolean; answer: (value: string | null) => void } | null>(null)
   // Sign-in questions from SSH (password, key passphrase, verification code), one at a time.
-  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean }[]>([])
+  const [logins, setLogins] = useState<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }[]>([])
+  const answerLogin = (answer: string | null) => {
+    const request = logins[0].request
+    setLogins(previous => previous.filter(login => login.request !== request))
+    void invoke('ssh_prompt_answer', { request, answer }).catch(() => {})
+  }
   useEffect(() => {
     if (!isTauri()) return
-    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean }>('ssh-prompt', ({ payload }) => setLogins(previous => [...previous, payload]))
+    const stop = listen<{ request: number; host: string; prompt: string; kind: string; retry: boolean; kept: boolean; key?: ServerKey }>('ssh-prompt', ({ payload }) => setLogins(previous => payload.kind === 'closed' ? previous.filter(login => login.request !== payload.request) : [...previous, payload]))
     return () => { void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
@@ -62,6 +76,33 @@ export default function App() {
     return () => setPasswordPrompt(null)
   }, [])
   const theme = useMemo(() => activeTheme(settings, systemDark), [settings, systemDark])
+
+  // Every folder opens through here, however it was picked: a new one asks first, and nothing in it runs
+  // before the answer. (Rust holds to that by itself; a folder without an answer counts as restricted.)
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const opening = useRef(0)
+  const afterIntro = useRef<(() => void) | null>(null)
+  const enter = useCallback(async (workspace: Workspace, options?: OpenOptions) => {
+    const turn = ++opening.current
+    const check = await trust.check(workspace)
+    if (turn !== opening.current) return
+    // A single file opens without a question, and restricted: it's the file that was asked for, not its folder.
+    if (check.state === 'new' && !workspace.file) setQuestion({ workspace, options, check })
+    else { setQuestion(null); setView({ kind: 'workspace', workspace, options, trusted: check.state === 'trusted' }) }
+  }, [])
+  // The open project's folder was trusted, or stopped being (from Settings, or the project itself).
+  useEffect(() => {
+    const look = () => {
+      const { current } = viewRef
+      if (current.kind !== 'workspace') return
+      const { workspace } = current
+      const now = (trusted: boolean) => setView(view => view.kind === 'workspace' && view.workspace === workspace ? { ...view, trusted } : view)
+      void trust.check(workspace).then(check => now(check.state === 'trusted'), () => now(false))
+    }
+    addEventListener('still-trust', look)
+    return () => removeEventListener('still-trust', look)
+  }, [])
 
   useLayoutEffect(() => { applySettings(settings, systemDark) }, [settings, systemDark])
   // The window opens hidden; show it after the first frame in the theme's colours, and keep the
@@ -97,10 +138,31 @@ export default function App() {
     return () => { clearTimeout(timer); clearTimeout(pending); void stop.then(unlisten => unlisten()) }
   }, [])
   useEffect(() => {
-    void loadSettings().then(async loaded => {
-      setSettings(loaded); saveSettings(loaded)
+    void loadSettings().finally(() => setNotReady(false)).then(async ({ settings: loaded, bad, lost }) => {
+      setSettings(loaded)
+      // A value Still can't work with: ask first, and save or open nothing until then.
+      if (bad.length) { setBadSettings({ bad, lost }); return }
+      saveSettings(loaded)
+      if (isTauri()) void invoke<string | null>('settings_notice').catch(() => null).then(notice => setConfigNotice([notice, lost].filter(Boolean).join(' ') || null))
+      else setConfigNotice(lost || null)
+      const start = () => { void openFirst(loaded.openLastProject) }
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
-      if (!loaded.introSeen) setIntro('first')
+      // Nothing opens behind it: what Still was started with comes after.
+      if (loaded.introSeen) start()
+      else { afterIntro.current = start; setIntro('first') }
+    })
+    async function openFirst(openLastProject: boolean) {
+      // Reloaded from the error screen: back to the same project, or to Home.
+      const again = afterReload()
+      if (again) {
+        const workspace = again.workspace
+        if (!workspace) return
+        try {
+          const opened = workspace.remote ? workspace : workspace.file ? await home.openFile(workspace.root + '/' + workspace.file) : await home.open(workspace.root)
+          await enter(opened, opened.file ? { file: opened.file } : undefined)
+        } catch { /* stay on Home */ }
+        return
+      }
       // Started with a folder or file (still ., Open with Still): open that.
       const target = await launcher.target()
       if (target) {
@@ -108,18 +170,18 @@ export default function App() {
           // Windows paths use backslashes; either kind of slash separates the folder from the file.
           // A folder opens as a project; a file opens on its own.
           const workspace = target.directory ? await home.open(target.path) : await home.openFile(target.path)
-          setView({ kind: 'workspace', workspace, options: workspace.file ? { file: workspace.file } : undefined })
+          await enter(workspace, workspace.file ? { file: workspace.file } : undefined)
           return
         } catch { /* fall through to the usual start */ }
       }
       // Optionally pick up where you left off: the most recently opened local project.
-      if (!loaded.openLastProject || !isTauri()) return
+      if (!openLastProject || !isTauri()) return
       try {
         const state = await home.state()
         const last = state.projects.filter(project => !project.missing && project.lastOpened).sort((a, b) => (b.lastOpened ?? 0) - (a.lastOpened ?? 0))[0]
-        if (last) { const workspace = await home.open(last.path); setView(view => view.kind === 'home' ? { kind: 'workspace', workspace } : view) }
+        if (last) { const workspace = await home.open(last.path); if (viewRef.current.kind === 'home') await enter(workspace) }
       } catch { /* stay on Home */ }
-    })
+    }
   }, [])
   useEffect(() => {
     const query = darkQuery()
@@ -127,7 +189,8 @@ export default function App() {
     query.addEventListener('change', change)
     return () => query.removeEventListener('change', change)
   }, [])
-  // This is an app, not a web page: no reload keys, no print dialog, and no browser menu outside text.
+  // This is an app, not a web page: no reload keys, no print dialog, and no browser menu (it can go back or reload)
+  // where nothing can be typed. Text that can only be read has Still's own (textMenu.ts).
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
       const key = event.key.toLowerCase()
@@ -136,7 +199,7 @@ export default function App() {
     }
     const menu = (event: MouseEvent) => {
       const target = event.target as Element | null
-      if (event.defaultPrevented || target?.closest('input, textarea, [contenteditable="true"], .cm-content, .xterm, .console-scroll, .doc-preview')) return
+      if (event.defaultPrevented || target?.closest('input, textarea, [contenteditable="true"]')) return
       event.preventDefault()
     }
     addEventListener('keydown', keys)
@@ -144,11 +207,7 @@ export default function App() {
     return () => { removeEventListener('keydown', keys); removeEventListener('contextmenu', menu) }
   }, [])
 
-  useEffect(() => {
-    if (!toast) return
-    const timer = setTimeout(() => setToast(''), 5600)
-    return () => clearTimeout(timer)
-  }, [toast])
+  useEffect(() => { crash.workspace = view.kind === 'workspace' ? view.workspace : null }, [view])
   useEffect(() => {
     document.title = view.kind === 'workspace' ? view.workspace.name + ' — Still' : 'Still'
   }, [view])
@@ -166,8 +225,6 @@ export default function App() {
       return next
     })
   }, [])
-
-  const notify = useCallback((message: unknown) => setToast(message instanceof Error ? message.message : String(message)), [])
 
   // Run variables: open Rust's record with the page's evidence of earlier use, then finish every
   // forget operation the record or the page knows about. A lost, damaged or older record blocks
@@ -205,88 +262,122 @@ export default function App() {
       // A record that changed after the person looked: nothing was written; show the new state.
       if (!outcome.applied) notify('Still’s record of saved run variables changed meanwhile. Check the message again.')
       await afterOpen(outcome.state)
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   const [retainedLater, setRetainedLater] = useState(false)
   const discard = async () => {
     if (!confirm('Delete the saved run variables kept for set-aside records? Those records can no longer be chosen afterwards. This can’t be undone.')) return
-    try { setIndexState(await discardRetained(invoke, localStorage)) } catch (error) { notify(error) }
+    try { setIndexState(await discardRetained(invoke, localStorage)) } catch (error) { notify.fail(error) }
   }
   const act = async (item: OpStatus, action: AttentionAction) => {
     if (action === 'override' && item.variables.decision && !confirm(DECISION_CONFIRM(item.root))) return
     if (action === 'override' && !item.variables.decision && !confirm(`Forget the saved run variables for ${item.root} anyway? Still can’t confirm the folder was moved to the trash; the variables are deleted from the system credential store either way, and a project created at this path later starts without them.`)) return
     if (action === 'cancel' && !confirm(`Cancel forgetting the saved run variables for ${item.root}? The project keeps them.`)) return
-    try { const note = await runAttentionAction(invoke, localStorage, item, action); if (note) notify(note) } catch (error) { notify(error) }
+    try { const note = await runAttentionAction(invoke, localStorage, item, action); if (note) notify(note) } catch (error) { notify.fail(error) }
     poller.current?.refresh()
   }
 
+  // Restarting to update: asks first when something isn't saved or still runs. The update is downloaded
+  // before anything is stopped, and what changed meanwhile is asked about again.
+  const [restarting, setRestarting] = useState<RestartWork | null>(null)
+  const downloaded = useRef<Update | null>(null)
+  const askRestart = async (update: Update) => {
+    const work = await restart.look?.()
+    if (work && (work.files.length || work.running.length || work.open.length)) setRestarting(work)
+    else await updateNow(update, null, false)
+  }
+  const updateNow = async (update: Update, agreed: RestartWork | null, save: boolean) => {
+    setInstalling(0)
+    try {
+      if (downloaded.current !== update) await downloadUpdate(update, setInstalling)
+      downloaded.current = update
+      const work = await restart.look?.()
+      if (work && !covered(work, agreed)) { setInstalling(null); setRestarting(work); return }
+      if (restart.prepare && !await restart.prepare(save)) { setInstalling(null); return }
+      await installUpdate(update)
+    } catch (error) {
+      setInstalling(null)
+      notify.fail('The update couldn’t be installed', { detail: writeProblem(error) })
+    }
+  }
+
+  // Light ⇄ dark: the other version of this theme, or for one that has none, the last theme used of that kind.
   const toggleTheme = useCallback(() => {
-    const target = theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme
+    const target = counterpart(theme) ?? findTheme(theme.kind === 'dark' ? settings.lightTheme : settings.darkTheme, settings.customThemes)
     const fallback = theme.kind === 'dark' ? 'still-light' : 'still-dark'
-    const chosen = findTheme(target, settings.customThemes)
-    const apply = () => update({ followSystem: false, theme: chosen.kind !== theme.kind ? chosen.id : fallback })
-    // Light ⇄ dark fades instead of snapping: a cross-fade where the web view can do one, else the colours ease over.
-    const root = document.documentElement
-    if (root.classList.contains('reduce-motion')) { apply(); return }
-    const view = (document as Document & { startViewTransition?: (callback: () => Promise<void>) => unknown }).startViewTransition
-    if (view) { view.call(document, () => new Promise<void>(resolve => { apply(); setTimeout(resolve, 60) })); return }
-    root.classList.add('theme-fading')
-    apply()
-    setTimeout(() => root.classList.remove('theme-fading'), 300)
+    fadeTheme(() => update({ followSystem: false, theme: target.kind !== theme.kind ? target.id : fallback }))
   }, [theme, settings, update])
 
   const openRemote = useCallback(async (host: SshHost, path: string) => {
     nameHost(host.id, host.name)
     const root = await ssh.resolve(host.id, path)
-    setView({ kind: 'workspace', workspace: { root, name: root.split('/').filter(Boolean).at(-1) ?? root, remote: host.id, hostName: host.name } })
-  }, [])
+    await enter({ root, name: root.split('/').filter(Boolean).at(-1) ?? root, remote: host.id, hostName: host.name })
+  }, [enter])
+
+  const open = (workspace: Workspace, options?: OpenOptions) => { void enter(workspace, options).catch(notify.fail) }
 
   const context = useMemo(() => ({ settings, theme, update }), [settings, theme, update])
   const openSettings = (section?: SettingsSection) => setSettingsSection(section ?? settingsSection ?? 'appearance')
 
+  if (badSettings) return <SettingError {...badSettings} />
   return <SettingsContext.Provider value={context}>
     {view.kind === 'home'
-      ? <Home onOpen={(workspace, options) => setView({ kind: 'workspace', workspace, options })} onOpenRemote={openRemote}
+      ? <Home onOpen={open} onOpenRemote={openRemote}
           onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} onIntro={() => setIntro('preview')} />
       : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
-          onHome={() => setView({ kind: 'home' })} onSwitch={workspace => setView({ kind: 'workspace', workspace })}
+          onHome={() => setView({ kind: 'home' })} onSwitch={open} trusted={view.trusted}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
-    {indexState && indexState.status !== 'ok' && <div className="update-bar run-env-index" role="alertdialog">
-      <span>{indexMessage(indexState.status)}</span>
-      <button className="text-btn" onClick={() => { void choose('retry') }}>Retry</button>
-      {(indexState.status === 'index-regressed' || indexState.status === 'index-lineage-conflict') && indexState.candidates.map(candidate =>
-        <button key={candidate.where + candidate.sum} className="text-btn" onClick={() => { if (confirm(candidateLabel(candidate) + '? The other records are set aside and never used on their own.')) void choose('use', candidate) }}>
-          {candidateLabel(candidate)}
-        </button>)}
-      <button className="text-btn primary" onClick={() => { if (confirm(indexState.status === 'index-lost' ? 'Continue without the saved variables?' : 'Start a new record of saved run variables?')) void choose('new') }}>{indexState.status === 'index-lost' ? 'Continue without saved variables' : 'Start a new record'}</button>
-    </div>}
-    {indexState && indexState.status === 'ok' && (indexState.retained ?? 0) > 0 && !retainedLater && <div className="update-bar run-env-retained" role="status">
-      <span>{retainedMessage(indexState.retained ?? 0)}</span>
-      <button className="text-btn" onClick={() => { void discard() }}>Delete them</button>
-      <button className="text-btn" onClick={() => setRetainedLater(true)}>Later</button>
-    </div>}
-    {attention.slice(0, 3).map(item => <div key={item.op} className="update-bar run-env-attention" role="status">
-      <span>{attentionMessage(item, localStorage)}</span>
-      {attentionActions(item, localStorage).map(action => <button key={action} className="text-btn" onClick={() => { void act(item, action) }}>{action === 'override' && item.variables.decision ? 'Forget them' : ACTION_LABELS[action]}</button>)}
-      <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
-    </div>)}
-    {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
-    {intro && <Suspense fallback={null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => { setIntro(null); if (!settings.introSeen) update({ introSeen: true }) }} /></Suspense>}
+    {/* One above the other, and clear of the notifications on the right. */}
+    <div className="update-bars">
+      {indexState && indexState.status !== 'ok' && <div className="update-bar run-env-index" role="alertdialog">
+        <span>{indexMessage(indexState.status)}</span>
+        <button className="text-btn" onClick={() => { void choose('retry') }}>Retry</button>
+        {(indexState.status === 'index-regressed' || indexState.status === 'index-lineage-conflict') && indexState.candidates.map(candidate =>
+          <button key={candidate.where + candidate.sum} className="text-btn" onClick={() => { if (confirm(candidateLabel(candidate) + '? The other records are set aside and never used on their own.')) void choose('use', candidate) }}>
+            {candidateLabel(candidate)}
+          </button>)}
+        <button className="text-btn primary" onClick={() => { if (confirm(indexState.status === 'index-lost' ? 'Continue without the saved variables?' : 'Start a new record of saved run variables?')) void choose('new') }}>{indexState.status === 'index-lost' ? 'Continue without saved variables' : 'Start a new record'}</button>
+      </div>}
+      {indexState && indexState.status === 'ok' && (indexState.retained ?? 0) > 0 && !retainedLater && <div className="update-bar run-env-retained" role="status">
+        <span>{retainedMessage(indexState.retained ?? 0)}</span>
+        <button className="text-btn" onClick={() => { void discard() }}>Delete them</button>
+        <button className="text-btn" onClick={() => setRetainedLater(true)}>Later</button>
+      </div>}
+      {attention.slice(0, 3).map(item => <div key={item.op} className="update-bar run-env-attention" role="status">
+        <span>{attentionMessage(item, localStorage)}</span>
+        {attentionActions(item, localStorage).map(action => <button key={action} className="text-btn" onClick={() => { void act(item, action) }}>{action === 'override' && item.variables.decision ? 'Forget them' : ACTION_LABELS[action]}</button>)}
+        <button className="text-btn" onClick={() => poller.current?.dismiss(item)}>Later</button>
+      </div>)}
+      {configNotice && <div className="update-bar config-notice" role="status"><span>{configNotice}</span><button className="text-btn" onClick={() => setConfigNotice(null)}>OK</button></div>}
+      {indexNotice && <div className="update-bar" role="status"><span>{indexNotice}</span><button className="text-btn" onClick={() => setIndexNotice(null)}>OK</button></div>}
+      {pending && <div className="update-bar" role="status">
+        <span>{installing === null ? <>Still {pending.version} is ready.</> : <>Downloading Still {pending.version}… {Math.round(installing * 100)}%</>}</span>
+        {installing === null && <>
+          <button className="text-btn primary" onClick={() => { void askRestart(pending) }}>Restart to update</button>
+          <button className="quiet-link" onClick={() => setPending(null)}>Later</button>
+        </>}
+        {installing !== null && <i className="update-progress" style={{ transform: `scaleX(${installing})` }} />}
+      </div>}
+    </div>
+    {notReady && <div className="intro-cover" />}
+    {intro && <Suspense fallback={intro === 'first' ? <div className="intro-cover" /> : null}><Intro preview={intro === 'preview'} notify={notify} onDone={() => {
+      setIntro(null); if (!settings.introSeen) update({ introSeen: true })
+      const next = afterIntro.current; afterIntro.current = null; next?.()
+    }} /></Suspense>}
     {settingsSection && <Suspense fallback={null}><SettingsView section={settingsSection} onSection={setSettingsSection} onClose={() => setSettingsSection(null)} notify={notify} /></Suspense>}
-    {logins[0] && <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry}
-      onAnswer={answer => { const request = logins[0].request; setLogins(previous => previous.slice(1)); void invoke('ssh_prompt_answer', { request, answer }).catch(() => {}) }} />}
+    {question && <TrustQuestion key={(question.workspace.remote ?? '') + '|' + question.workspace.root} workspace={question.workspace} check={question.check} onClose={() => setQuestion(null)}
+      onAnswer={answer => {
+        const { workspace, options } = question
+        setQuestion(null)
+        void trust.answer(workspace, answer.trusted, answer.parent).then(() => setView({ kind: 'workspace', workspace, options, trusted: answer.trusted })).catch(notify.fail)
+      }} />}
+    {logins[0] && (logins[0].key
+      ? <ServerKeyDialog key={logins[0].request} {...logins[0].key} onAnswer={connect => answerLogin(connect ? 'yes' : null)} />
+      : <LoginPrompt key={logins[0].request} host={logins[0].host} prompt={logins[0].prompt} kind={logins[0].kind} retry={logins[0].retry} kept={logins[0].kept} onAnswer={answerLogin} />)}
     {asking && <PasswordDialog host={asking.host} retry={asking.retry} onAnswer={value => { asking.answer(value); setAsking(null) }} />}
-    {pending && <div className="update-bar" role="status">
-      <span>{installing === null ? <>Still {pending.version} is ready.</> : <>Downloading Still {pending.version}… {Math.round(installing * 100)}%</>}</span>
-      {installing === null && <>
-        <button className="text-btn primary" onClick={() => {
-          setInstalling(0)
-          void installUpdate(pending, setInstalling).catch(error => { setInstalling(null); notify('The update could not be installed: ' + (error instanceof Error ? error.message : String(error))) })
-        }}>Restart to update</button>
-        <button className="quiet-link" onClick={() => setPending(null)}>Later</button>
-      </>}
-      {installing !== null && <i className="update-progress" style={{ transform: `scaleX(${installing})` }} />}
-    </div>}
-    {toast && <div className="toast" role="status"><Icon glyph={CircleAlert} /><span className="flex-1">{toast}</span><IconButton glyph={X} label="Dismiss message" onClick={() => setToast('')} /></div>}
+    {restarting && pending && <RestartQuestion version={pending.version} work={restarting} onClose={() => setRestarting(null)}
+      onLater={() => { setRestarting(null); setPending(null) }} onRestart={save => { setRestarting(null); void updateNow(pending, restarting, save) }} />}
+    <Toasts />
+    <Announcer />
   </SettingsContext.Provider>
 }

@@ -1,7 +1,7 @@
-// The assistant behind the Chat island. Three providers share one set of tools:
-// Claude through the official Anthropic SDK (tool runner, streamed), GitHub Models
-// (OpenAI, Llama, Mistral, DeepSeek… with a GitHub token) and a local model through
-// Ollama. Tools that change anything wait for the person's approval. The same providers
+// The assistant behind the Chat island. Every provider shares one set of tools:
+// Claude through the official Anthropic SDK (tool runner, streamed), OpenAI, Gemini,
+// DeepSeek and Kimi through their own APIs, and a local model through Ollama.
+// Tools that change anything wait for the person's approval. The same providers
 // also power inline code suggestions (ghost text, like Copilot).
 
 import type Anthropic from '@anthropic-ai/sdk'
@@ -10,19 +10,27 @@ import { fetch as appFetch } from '@tauri-apps/plugin-http'
 import { desktop } from './bridge'
 import { sensitiveHint } from './sensitive'
 
-export type Provider = 'anthropic' | 'ollama' | 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
+export type Provider = 'anthropic' | 'ollama' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
 /** Providers that need a saved key or token. */
 export type KeyedProvider = Exclude<Provider, 'ollama'>
 /** Providers that speak the OpenAI chat-completions API (with tools). */
-export type CompatibleProvider = 'github' | 'openai' | 'gemini' | 'deepseek' | 'kimi'
-export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string; noTools?: RegExp }> = {
-  github: { label: 'GitHub Models', base: 'https://models.github.ai/inference', keyName: 'GitHub token', placeholder: 'github_pat_…', where: 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.', models: ['openai/gpt-4.1', 'openai/gpt-4.1-mini'], fast: 'openai/gpt-4.1-mini', noTools: /deepseek|llama|codestral|phi-|mistral-small/i },
-  openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'], fast: 'gpt-4.1-mini' },
-  gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'], fast: 'gemini-2.5-flash-lite' },
-  deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-chat', 'deepseek-reasoner'], fast: 'deepseek-chat', noTools: /reasoner/i },
-  kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.moonshot.ai → API keys.', models: ['kimi-k2-turbo-preview', 'kimi-k2-0905-preview', 'moonshot-v1-32k'], fast: 'kimi-k2-turbo-preview' },
+export type CompatibleProvider = 'openai' | 'gemini' | 'deepseek' | 'kimi'
+export const compatible: Record<CompatibleProvider, { label: string; base: string; keyName: string; placeholder: string; where: string; models: string[]; fast: string }> = {
+  openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', keyName: 'OpenAI API key', placeholder: 'sk-…', where: 'platform.openai.com → API keys.', models: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.3-astra'], fast: 'gpt-6-luna' },
+  gemini: { label: 'Gemini', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyName: 'Gemini API key', placeholder: 'AIza…', where: 'aistudio.google.com → Get API key.', models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'], fast: 'gemini-3.5-flash-lite' },
+  deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', keyName: 'DeepSeek API key', placeholder: 'sk-…', where: 'platform.deepseek.com → API keys.', models: ['deepseek-flash', 'deepseek-v4-pro'], fast: 'deepseek-flash' },
+  kimi: { label: 'Kimi', base: 'https://api.moonshot.ai/v1', keyName: 'Moonshot (Kimi) API key', placeholder: 'sk-…', where: 'platform.kimi.ai → API keys.', models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3'], fast: 'kimi-k3.1-pro-highspeed' },
 }
 export const isCompatible = (provider: Provider): provider is CompatibleProvider => provider in compatible
+/** Models Still has offered that their providers ended, what to use instead, and from when if that is still to come. */
+const retired: Partial<Record<Provider, { was: RegExp; now: string; from?: string }[]>> = {
+  openai: [{ was: /^o4-mini$/, now: 'gpt-6.1-terra' }, { was: /^gpt-4(\.1|o)(-mini)?$/, now: 'gpt-6-luna', from: '2027-01-14' }],
+  deepseek: [{ was: /^deepseek-(chat|reasoner)$/, now: 'deepseek-flash' }],
+  kimi: [{ was: /^(kimi-k2-(turbo|0905)-preview|moonshot-v1-32k)$/, now: 'kimi-k3.1-pro' }],
+}
+/** The saved model, or the one that replaced it. */
+export const currentModel = (provider: Provider, saved: string | undefined, today = new Date()) =>
+  retired[provider]?.find(({ was, from }) => was.test(saved ?? '') && (!from || today >= new Date(from)))?.now ?? saved ?? ''
 export type Mode = 'ask' | 'agent'
 export const claudeModels = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
@@ -30,7 +38,7 @@ export const claudeModels = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
 ]
 
-export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; githubModel: string; autoApproveEdits: boolean
+export interface AiSettings { provider: Provider; model: string; effort: 'low' | 'medium' | 'high'; ollamaUrl: string; ollamaModel: string; autoApproveEdits: boolean
   /** The chosen model for OpenAI, Gemini, DeepSeek and Kimi. */
   compatModels?: Partial<Record<CompatibleProvider, string>> }
 
@@ -41,15 +49,18 @@ export interface AgentHost {
   root: string
   remote: boolean
   activeFile?: { path: string; text: string; selection?: string; everSensitive: boolean }
-  listFiles: () => Promise<string[]>
+  /** `more`: the project has more files than these. */
+  listFiles: () => Promise<{ files: string[]; more: boolean }>
   /** Whether a file may hold secrets (Rust). A failed check counts as sensitive. */
   check: (path: string) => Promise<{ sensitive: boolean }>
   /** A file that isn't sensitive. Rust refuses a sensitive one. */
   read: (path: string) => Promise<string>
   /** Searches files that aren't sensitive. */
   search: (query: string) => Promise<string>
-  /** Saves a file that isn't sensitive. Rust refuses a sensitive one. */
-  write: (path: string, contents: string, previous?: string) => Promise<void>
+  /** Makes the change from `previous` to `contents` in a file that isn't sensitive (Rust refuses a
+   *  sensitive one), keeping what the person typed meanwhile; throws when it no longer fits. 'unsaved':
+   *  it builds on text the person hasn't saved, so it's in the editor only. */
+  write: (path: string, contents: string, previous: string) => Promise<'saved' | 'unsaved'>
   /** Records an operation on a sensitive file for the person to approve (nothing happens yet). */
   prepare: (op: 'read' | 'edit' | 'write', path: string, payload?: { oldText?: string; newText?: string; contents?: string }) => Promise<Prepared>
   /** Carries out an approved operation, once. */
@@ -58,9 +69,20 @@ export interface AgentHost {
   drop: (id: string) => Promise<void>
   /** After an approved edit or write: update open tabs and the journal. */
   wrote: (path: string, before: string, after: string) => void
-  run: (command: string) => Promise<string>
+  /** Runs an approved command. When `signal` aborts, it is stopped with everything it started. */
+  run: (command: string, signal?: AbortSignal) => Promise<string>
   open: (path: string, line?: number) => void
   approve: (request: Approval) => Promise<boolean>
+}
+/** The result of `work`, unless `signal` aborts first: then `stop` is called to end it, and it counts as
+ *  stopped at once, however long it takes to end. */
+export function untilStopped<T>(work: Promise<T>, signal: AbortSignal | undefined, stop: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => { stop(); reject(new Error('stopped')) }
+    signal?.addEventListener('abort', abort, { once: true })
+    void work.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort))
+    if (signal?.aborted) abort()
+  })
 }
 /** What Rust returns for a prepared operation. `before`/`after` are for the person's card only. */
 export interface Prepared { id: string | null; status: 'ready' | 'not_found' | 'ambiguous'; before: string | null; after: string | null; sensitive: boolean }
@@ -74,6 +96,57 @@ export interface Events {
   text: (delta: string) => void
   thinking: (delta: string) => void
   tool: (call: { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }) => void
+  /** Why the reply ended before it was finished, for the person (the conversation can go on). */
+  note: (text: string) => void
+}
+
+/** How many times one message may go back to the model with tool results. */
+const MAX_STEPS = { claude: 24, others: 16 }
+const stepLimitNote = (steps: number) => `The assistant stopped here because it reached its limit of ${steps} steps for one message. Send “continue” to let it go on.`
+const cutOffNote = (name: string) => `This reply is incomplete: the connection to ${name} dropped before it was finished. Send “continue”, or ask again.`
+const LENGTH_NOTE = 'This reply is incomplete: it reached the model’s length limit. Send “continue” for the rest.'
+/** Stands in the history for a reply that was cut off before it said anything. */
+const NOTHING_SAID = '(The reply was cut off.)'
+
+const isAbort = (error: unknown) => error instanceof Error && error.name === 'AbortError'
+/** A request that never got an answer, in words. The browser's own ("Failed to fetch") name neither
+ *  the cause nor the provider. */
+function unreachable(name: string, error: unknown) {
+  if (isAbort(error)) return error
+  const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof TypeError || message.startsWith('Couldn\'t reach the provider')) return new Error(`Couldn’t reach ${name}. Check your internet connection and try again.`)
+  if (message === 'The provider didn\'t answer in time.') return new Error(`${name} didn’t answer in time. Try again in a moment.`)
+  return error
+}
+/** "OpenAI answered 500", with the provider's own detail if it gave one, and what to do about it. */
+function answered(name: string, status: number, suffix = '') {
+  const said = `${name} answered ${status}${suffix}`.replace(/\.$/, '')
+  if (status >= 500) return new Error(`${said}. That is a problem at ${name}, not in Still. Try again in a moment.`)
+  if (status === 404) return new Error(`${said}. The model may not be available to you. Choose another in Settings → AI.`)
+  return new Error(suffix ? said : `${said}. It didn’t accept the request. Try a new chat, or another model in Settings → AI.`)
+}
+
+/** The lines of a streamed answer, the last one included when no line break follows it. A connection
+ *  that drops ends the lines; whoever reads them knows the answer's end mark is missing. */
+async function* streamedLines(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      let part
+      try { part = await reader.read() } catch (error) {
+        if (signal.aborted || isAbort(error)) throw error
+        break
+      }
+      if (part.done) break
+      buffer += decoder.decode(part.value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop()!
+      for (const line of lines) yield line.trim()
+    }
+    if (buffer.trim()) yield buffer.trim()
+  } finally { void reader.cancel().catch(() => {}) }
 }
 
 // The Anthropic SDK is large, so it loads the first time Claude is asked rather than with the app.
@@ -91,12 +164,10 @@ export const fetchForAi: typeof fetch = desktop ? (appFetch as typeof fetch) : f
 // `Response`, so the SDK, the stream parsers and every error message work as before.
 
 /** Where a request goes. Rust has a fixed list of hosts (and, for github-api, operations) for each. */
-export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-models' | 'github-api'
+export type RemoteId = 'anthropic' | 'openai' | 'gemini' | 'deepseek' | 'kimi' | 'github-api'
 /** The saved key each remote uses in the browser preview. Pull requests ('github-api') use only the
- *  GitHub account git is signed in to (desktop, read by Rust), never the GitHub Models token. */
-const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-models': 'github', 'github-api': null }
-/** The remote a chat provider talks to (GitHub Models for the "github" provider). */
-export const remoteFor = (provider: KeyedProvider): RemoteId => provider === 'github' ? 'github-models' : provider
+ *  GitHub account git is signed in to (desktop, read by Rust). */
+const savedKeyOf: Record<RemoteId, KeyedProvider | null> = { anthropic: 'anthropic', openai: 'openai', gemini: 'gemini', deepseek: 'deepseek', kimi: 'kimi', 'github-api': null }
 /** What the Anthropic SDK is given instead of a key: Rust replaces whatever the page sends. */
 const KEY_ADDED_BY_STILL = 'key-added-by-still'
 /** Rust's answer for a cancelled request; it becomes an AbortError, as fetch does. */
@@ -212,6 +283,10 @@ async function isSensitive(host: AgentHost, path: string) {
 export const NOT_APPLIED = 'DECLINED: The change was not applied.'
 /** A save that may have changed the file but didn't finish cleanly (details go to the person only). */
 export const NOT_CLEAN = 'DECLINED: The save didn’t finish cleanly; the person has been told what happened.'
+/** What the model is told after an ordinary edit or write. */
+const written = (path: string, outcome: 'saved' | 'unsaved') => outcome === 'unsaved'
+  ? 'The change to ' + path + ' is in the editor but not saved, because it builds on text the person hasn’t saved yet. The file on disk is unchanged until they save it.'
+  : 'Saved ' + path + '.'
 /** Always added to search results: never a count, so a search can't reveal what a protected file holds. */
 export const PROTECTED_NOTE = '(Protected files, like .env and private keys, are never searched.)'
 
@@ -248,9 +323,17 @@ async function approved(host: AgentHost, prepared: Prepared, request: Approval, 
 const toolSpecs: ToolSpec[] = [
   {
     name: 'list_files', changes: false,
-    description: 'List every file in the open project (paths relative to the project root). Call this first when you need to find where something lives.',
-    schema: { type: 'object', properties: {} },
-    run: async (_, host) => { const all = await host.listFiles(); return all.slice(0, 3000).join('\n') + (all.length > 3000 ? `\n… and ${all.length - 3000} more` : '') },
+    description: 'List every file in the open project (paths relative to the project root). Call this first when you need to find where something lives. In a large project the list is cut and says so: pass a folder to list only what is in it.',
+    schema: { type: 'object', properties: { folder: { type: 'string', description: 'Only list files in this folder (path relative to the project root)' } } },
+    run: async (input, host) => {
+      const { files, more } = await host.listFiles()
+      const folder = typeof input.folder === 'string' ? input.folder.replace(/^(\.?\/)+|\/+$/g, '').replace(/^\.$/, '') : ''
+      const inside = folder ? files.filter(path => path.startsWith(folder + '/')) : files
+      const left = inside.length - 3000
+      return [...inside.slice(0, 3000),
+        ...(left > 0 ? [`… and ${left} more${more ? ' or above' : ''}. This list is not complete: pass a folder to see the files in it, or use search_project.`]
+          : more ? ['… The project has more files than Still lists, so some may be missing here. Use search_project to find others.'] : [])].join('\n')
+    },
   },
   {
     name: 'read_file', changes: false,
@@ -302,8 +385,7 @@ const toolSpecs: ToolSpec[] = [
       if (count > 1) throw new Error('old_text appears ' + count + ' times in ' + path + '. Include more surrounding lines so it is unique.')
       const after = before.replace(oldText, () => newText)
       if (!await host.approve({ kind: 'edit', path, before, after })) return 'DECLINED: The person did not apply this change.'
-      await host.write(path, after, before)
-      return 'Saved ' + path + '.'
+      return written(path, await host.write(path, after, before))
     },
   },
   {
@@ -322,8 +404,7 @@ const toolSpecs: ToolSpec[] = [
       }
       const before = await host.read(path).catch(() => '')
       if (!await host.approve({ kind: 'edit', path, before, after: contents })) return 'DECLINED: The person did not save this file.'
-      await host.write(path, contents, before)
-      return 'Saved ' + path + '.'
+      return written(path, await host.write(path, contents, before))
     },
   },
   {
@@ -493,17 +574,20 @@ export function redactClaude(redactor: Redactor, messages: ClaudeHistory, mode: 
   return { messages: out, carried }
 }
 
-/** OpenAI-compatible history, the same way (tool results are found by tool_call_id). */
+/** OpenAI-compatible history, the same way (tool results are found by tool_call_id). Thinking that only the
+ *  provider can read may repeat what a file held, so it is kept only for the tool loop in progress. */
 export function redactCompat(redactor: Redactor, messages: ChatMessage[], mode: 'request' | 'store') {
   const carried: string[] = []
   if (!redactor.active) return { messages, carried }
-  const out = messages.map(message => {
+  const loopStart = mode === 'request' ? messages.map(message => message.role).lastIndexOf('user') : messages.length
+  const out = messages.map((message, index) => {
     const key = message.role === 'tool' ? message.tool_call_id : undefined
     if (key && redactor.has(key)) {
       if (mode === 'request' && redactor.pending(key)) { carried.push(key); return message }
       return { ...message, content: redactor.placeholder(key) }
     }
-    return redactor.scrub(message)
+    if (index > loopStart) return redactor.scrub(message)
+    return redactor.scrub({ ...message, output: undefined, tool_calls: message.tool_calls?.map(call => ({ ...call, extra_content: undefined })) })
   })
   return { messages: out, carried }
 }
@@ -581,28 +665,55 @@ export async function askClaude(options: { settings: AiSettings; mode: Mode; his
     messages,
     stream: true,
     thread: false,
-    max_iterations: 24,
+    max_iterations: MAX_STEPS.claude,
     ...fallback,
   }, { signal: options.signal })
 
   let last: Anthropic.Beta.BetaMessage | null = null
   let wrote = false
+  /** What the history keeps of a reply that ended early. */
+  let ending: Anthropic.Beta.BetaContentBlockParam[] | null = null
   for await (const stream of runner) {
-    let fresh = true
-    for await (const event of stream) {
-      if (event.type === 'content_block_delta') {
-        // Text from separate steps starts on a new paragraph.
-        if (event.delta.type === 'text_delta') { events.text((fresh && wrote ? '\n\n' : '') + event.delta.text); fresh = false; wrote = true }
-        else if (event.delta.type === 'thinking_delta') events.thinking(event.delta.thinking)
+    let fresh = true, started = false, finished = false, said = ''
+    try {
+      for await (const event of stream) {
+        started = true
+        if (event.type === 'message_stop') finished = true
+        if (event.type === 'content_block_delta') {
+          // Text from separate steps starts on a new paragraph.
+          if (event.delta.type === 'text_delta') { events.text((fresh && wrote ? '\n\n' : '') + event.delta.text); fresh = false; wrote = true; said += event.delta.text }
+          else if (event.delta.type === 'thinking_delta') events.thinking(event.delta.thinking)
+        }
       }
+    } catch (error) {
+      // Only a connection that dropped mid-reply is a cut-off; an error Anthropic reported is shown as one.
+      if (options.signal.aborted || !started || (error instanceof Client.APIError && !(error instanceof Client.APIConnectionError))) throw error
+    }
+    if (options.signal.aborted) throw abortError()
+    if (started && !finished) {
+      // Its tool calls are never run, and neither they nor its unsigned thinking can be sent back.
+      events.note(cutOffNote('Anthropic'))
+      ending = [{ type: 'text', text: said.trim() ? said : NOTHING_SAID }]
+      break
     }
     last = await stream.finalMessage()
     // A cut-off tool call could pass validation, and a refusal can end mid-call: stop instead of running either.
     if (last.stop_reason === 'max_tokens' && last.content.some(block => block.type === 'tool_use')) throw new Error('The reply was cut off in the middle of a tool call. Try asking for a smaller step.')
-    if (last.stop_reason === 'refusal') { events.text('\n\n(Claude declined to continue with this request.)'); break }
+    if (last.stop_reason === 'max_tokens' || last.stop_reason === 'model_context_window_exceeded') events.note(LENGTH_NOTE)
+    if (last.stop_reason === 'refusal') {
+      events.text('\n\n(Claude declined to continue with this request.)')
+      // A tool call without its result would make the next request fail.
+      const kept = last.content.filter(block => block.type !== 'tool_use')
+      ending = kept.length ? kept : [{ type: 'text', text: '(Declined.)' }]
+      break
+    }
   }
+  if (!ending && (last?.stop_reason === 'tool_use' || last?.stop_reason === 'pause_turn')) events.note(stepLimitNote(MAX_STEPS.claude))
   const history = [...runner.params.messages] as ClaudeHistory
-  if (last && history.at(-1)?.role !== 'assistant') history.push({ role: 'assistant', content: last.content })
+  if (ending) {
+    if (history.at(-1)?.role === 'assistant') history.pop()
+    history.push({ role: 'assistant', content: ending })
+  }
   // Stored without approved contents, exact copies or this chat's thinking (see Redactor).
   return redactClaude(redactor, history, 'store').messages
 }
@@ -658,11 +769,17 @@ export function explain(error: unknown) {
     if (error instanceof A.PermissionDeniedError) return 'This API key is not allowed to use that model.'
     if (error instanceof A.NotFoundError) return 'That model is not available to this API key.'
     if (error instanceof A.RateLimitError) return 'Rate limit reached. Wait a moment and try again.'
-    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + safeDetail(error.message)
-    if (error instanceof A.APIConnectionError) return "Couldn't reach Anthropic. Check your internet connection."
-    if (error instanceof A.APIError) return 'Anthropic returned an error (' + error.status + '): ' + safeDetail(error.message)
+    // The SDK's own message is the status and the whole JSON answer; Anthropic's sentence is inside it.
+    const detail = (failure: { error?: unknown; message: string }) => safeDetail((failure.error as { error?: { message?: unknown } } | undefined)?.error?.message) || safeDetail(failure.message)
+    if (error instanceof A.APIUserAbortError) return 'Stopped.'
+    if (error instanceof A.BadRequestError) return 'The request was not accepted: ' + detail(error)
+    if (error instanceof A.APIConnectionError) return 'Couldn’t reach Anthropic. Check your internet connection and try again.'
+    // An error in the middle of a reply has no status.
+    if (error instanceof A.APIError && (error.status === 529 || error.type === 'overloaded_error')) return 'Anthropic is too busy right now. Wait a moment and try again.'
+    if (error instanceof A.APIError) return answered('Anthropic', error.status ?? 500, ': ' + detail(error)).message
   }
-  if (error instanceof Error && error.name === 'AbortError') return 'Stopped.'
+  if (isAbort(error)) return 'Stopped.'
+  if (error instanceof TypeError && /fetch|load failed|network/i.test(error.message)) return 'Couldn’t reach the AI provider. Check your internet connection and try again.'
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -685,34 +802,35 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: OllamaMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
-  for (let round = 0; round < 16; round++) {
+  for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactOllama(redactor, messages, 'request')
     const response = await fetchForAi(settings.ollamaUrl.replace(/\/$/, '') + '/api/chat', {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: options.signal,
       body: JSON.stringify({ model: settings.ollamaModel, messages: outgoing.messages, tools, stream: true }),
+    }).catch(error => {
+      if (options.signal.aborted || isAbort(error)) throw error
+      throw new Error(`Couldn’t reach Ollama at ${settings.ollamaUrl}. Start Ollama, or check its address in Settings → AI.`)
     })
-    if (!response.ok || !response.body) throw new Error('Ollama answered ' + response.status + '. Is the model pulled and does it support tools?')
+    if (!response.ok || !response.body) throw await ollamaError(settings.ollamaModel, response)
     redactor.markDelivered(outgoing.carried)
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = '', content = ''
+    let content = '', finished = false, tooLong = false
     const calls: NonNullable<OllamaMessage['tool_calls']> = []
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newline
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).trim()
-        buffer = buffer.slice(newline + 1)
-        if (!line) continue
-        const chunk = JSON.parse(line) as { message?: { content?: string; thinking?: string; tool_calls?: typeof calls }; error?: string }
-        if (chunk.error) throw new Error(chunk.error)
-        if (chunk.message?.thinking) events.thinking(chunk.message.thinking)
-        if (chunk.message?.content) { events.text((!content && round > 0 ? '\n\n' : '') + chunk.message.content); content += chunk.message.content }
-        if (chunk.message?.tool_calls) calls.push(...chunk.message.tool_calls)
-      }
+    for await (const line of streamedLines(response.body, options.signal)) {
+      let chunk: { message?: { content?: string; thinking?: string; tool_calls?: typeof calls }; error?: string; done?: boolean; done_reason?: string }
+      try { chunk = JSON.parse(line) } catch { continue }
+      if (chunk.error) throw new Error('Ollama reported a problem: ' + safeDetail(chunk.error))
+      if (chunk.message?.thinking) events.thinking(chunk.message.thinking)
+      if (chunk.message?.content) { events.text((!content && round > 0 ? '\n\n' : '') + chunk.message.content); content += chunk.message.content }
+      if (chunk.message?.tool_calls) calls.push(...chunk.message.tool_calls)
+      if (chunk.done) { finished = true; tooLong = chunk.done_reason === 'length' }
     }
+    if (!finished) {
+      // Whatever it was about to do is not done.
+      events.note(cutOffNote('Ollama'))
+      messages.push({ role: 'assistant', content: content || NOTHING_SAID })
+      return redactOllama(redactor, messages, 'store').messages
+    }
+    if (tooLong && !calls.length) events.note(LENGTH_NOTE)
     messages.push({ role: 'assistant', content, tool_calls: calls.length ? calls : undefined })
     if (!calls.length) return redactOllama(redactor, messages, 'store').messages
     for (const call of calls) {
@@ -726,26 +844,23 @@ export async function askOllama(options: { settings: AiSettings; mode: Mode; his
       if (toolContext.approved) redactor.approve(message, toolContext.approved.path, toolContext.approved.contents)
     }
   }
+  events.note(stepLimitNote(MAX_STEPS.others))
   return redactOllama(redactor, messages, 'store').messages
 }
 
-// ---- GitHub Models -------------------------------------------------------------------
-// GitHub's model catalog (the models GitHub Copilot users reach) through its OpenAI-style
-// inference API. A GitHub token with the "Models: read" permission is all it needs.
+async function ollamaError(model: string, response: Response) {
+  if (response.status === 404) {
+    await discard(response)
+    return new Error(`Ollama doesn’t have the model “${model}”. Get it with “ollama pull ${model}”, or choose another in Settings → AI.`)
+  }
+  const body = await readErrorBody(response)
+  let detail = ''
+  try { detail = 'text' in body ? safeDetail((JSON.parse(body.text) as { error?: unknown }).error) : '' } catch { /* not JSON */ }
+  if (/does not support tools/i.test(detail)) return new Error(`The model “${model}” can’t use tools, which the assistant needs. Choose another in Settings → AI.`)
+  return answered('Ollama', response.status, errorSuffix(body, detail, text => ': ' + text))
+}
 
-const githubApi = 'https://models.github.ai'
-const githubHeaders = () => ({ accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' })
-
-export interface GithubModel { id: string; name: string; publisher: string; tools: boolean }
-export const githubFallbackModels: GithubModel[] = [
-  { id: 'openai/gpt-4.1', name: 'GPT-4.1', publisher: 'OpenAI', tools: true },
-  { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 mini', publisher: 'OpenAI', tools: true },
-  { id: 'openai/gpt-4o', name: 'GPT-4o', publisher: 'OpenAI', tools: true },
-  { id: 'openai/o4-mini', name: 'o4-mini', publisher: 'OpenAI', tools: true },
-  { id: 'deepseek/DeepSeek-V3-0324', name: 'DeepSeek V3', publisher: 'DeepSeek', tools: false },
-  { id: 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8', name: 'Llama 4 Maverick', publisher: 'Meta', tools: false },
-  { id: 'mistral-ai/Codestral-2501', name: 'Codestral', publisher: 'Mistral AI', tools: false },
-]
+// ---- OpenAI, Gemini, DeepSeek and Kimi -------------------------------------------------
 
 /** What reading an error response's body gave: its text, or that it was too large or couldn't be read. */
 export type ErrorBody = { text: string } | { tooLarge: true } | { failed: true }
@@ -801,30 +916,18 @@ export async function discard(response: Response) {
   await response.body?.cancel().catch(() => {})
 }
 
-export async function githubModels(): Promise<GithubModel[]> {
-  const response = await providerFetch('github-models')(githubApi + '/catalog/models', { headers: githubHeaders() })
-  if (!response.ok) await discard(response)
-  if (response.status === 401 || response.status === 403) throw new Error('GitHub rejected the token. It needs the “Models: read” permission.')
-  if (!response.ok) throw new Error('GitHub answered ' + response.status)
-  const body = await response.json() as { id: string; name?: string; publisher?: string; capabilities?: string[]; supported_output_modalities?: string[] }[]
-  return body.filter(model => !model.supported_output_modalities || model.supported_output_modalities.includes('text'))
-    .map(model => ({ id: model.id, name: model.name ?? model.id, publisher: model.publisher ?? '', tools: (model.capabilities ?? []).includes('tool-calling') }))
-}
-
 /** The models an OpenAI-compatible provider offers the saved key (GET /models). */
 export async function compatModels(provider: CompatibleProvider): Promise<string[]> {
-  if (provider === 'github') return (await githubModels()).map(model => model.id)
-  const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/models', { headers: compatHeaders(provider) })
+  const response = await providerFetch(provider)(compatible[provider].base + '/models', { headers: compatHeaders }).catch(error => { throw unreachable(compatible[provider].label, error) })
   if (!response.ok) await discard(response)
   if (response.status === 401 || response.status === 403) throw new Error(compatible[provider].label + ' rejected the key.')
-  if (!response.ok) throw new Error(compatible[provider].label + ' answered ' + response.status)
+  if (!response.ok) throw answered(compatible[provider].label, response.status)
   const body = await response.json() as { data?: { id: string }[] }
   return (body.data ?? []).map(model => model.id.replace(/^models\//, '')).filter(id => !/embed|whisper|tts|dall-e|image|audio|moderation|realtime|transcribe|search/i.test(id)).sort()
 }
 /** No key here: Rust adds it. */
-const compatHeaders = (provider: CompatibleProvider) => provider === 'github' ? githubHeaders() : { 'content-type': 'application/json' }
+const compatHeaders = { 'content-type': 'application/json' }
 async function compatError(provider: CompatibleProvider, response: Response) {
-  if (provider === 'github') return githubError(response)
   const name = compatible[provider].label
   // A rejected key: only our own words (providers' texts for this often quote part of the key), and
   // the body isn't read at all.
@@ -837,25 +940,44 @@ async function compatError(provider: CompatibleProvider, response: Response) {
   const inBrackets = (text: string) => ' (' + text + ')'
   if (response.status === 402) return new Error(name + ': the account has no credit left.' + errorSuffix(body, detail, inBrackets))
   if (response.status === 429) return new Error(name + ' rate limit reached. Wait a moment and try again.' + errorSuffix(body, detail, inBrackets))
-  return new Error(name + ' answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
+  return answered(name, response.status, errorSuffix(body, detail, text => ': ' + text))
 }
 
-export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]; tool_call_id?: string }
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  reasoning_content?: string
+  /** `extra_content` holds Gemini's thought signature. */
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string }; extra_content?: unknown }[]
+  tool_call_id?: string
+  /** OpenAI: everything the model put out, its encrypted thinking too, and the model that can read it. */
+  output?: { model: string; items: unknown[] }
+}
 
-async function githubError(response: Response) {
-  if (response.status === 401) {
-    await discard(response)
-    return new Error('GitHub rejected the token. Check it in Settings → AI.')
+/** A request for OpenAI's Responses API: its current models can't use tools through chat completions. */
+function responsesRequest(model: string, messages: ChatMessage[], specs: typeof toolSpecs) {
+  const input = messages.flatMap((message): unknown[] => {
+    if (message.role === 'system') return []
+    if (message.role === 'tool') return [{ type: 'function_call_output', call_id: message.tool_call_id, output: message.content ?? '' }]
+    if (message.output?.model === model) return message.output.items
+    return [...(message.content ? [{ role: message.role, content: message.content }] : []),
+      ...(message.tool_calls ?? []).map(call => ({ type: 'function_call', call_id: call.id, name: call.function.name, arguments: call.function.arguments }))]
+  })
+  return {
+    model, input, instructions: messages.find(message => message.role === 'system')?.content ?? undefined, stream: true, store: false,
+    ...(specs.length ? { tools: specs.map(spec => ({ type: 'function', name: spec.name, description: spec.description, parameters: spec.schema, strict: false })) } : {}),
   }
-  const body = await readErrorBody(response)
-  const detail = errorDetail(body)
-  const inBrackets = (text: string) => ' (' + text + ')'
-  if (response.status === 403) return new Error('This GitHub token can’t use GitHub Models. Give it the “Models: read” permission.' + errorSuffix(body, detail, inBrackets))
-  if (response.status === 429) return new Error('GitHub Models rate limit reached. Wait a moment, or pick a lighter model.' + errorSuffix(body, detail, inBrackets))
-  return new Error('GitHub Models answered ' + response.status + errorSuffix(body, detail, text => ': ' + text))
 }
 
-/** One reply from an OpenAI-compatible model (GitHub Models, OpenAI, Gemini, DeepSeek, Kimi), with tools
+interface ResponsesEvent {
+  type?: string
+  delta?: string
+  message?: string
+  item?: { type?: string; status?: string; call_id?: string; name?: string; arguments?: string }
+  response?: { error?: { message?: string } | null; incomplete_details?: { reason?: string } | null }
+}
+
+/** One reply from an OpenAI-compatible model (OpenAI, Gemini, DeepSeek, Kimi), with tools
  *  when the model supports them. Returns the updated conversation. */
 export async function askCompatible(options: { provider: CompatibleProvider; model: string; settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }): Promise<ChatMessage[]> {
   const { host, events, provider, model, redactor } = options
@@ -864,47 +986,71 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
   const tools = specs.map(spec => ({ type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.schema } }))
   const messages: ChatMessage[] = options.history.length ? [...options.history] : [{ role: 'system', content: systemPrompt(host, options.mode) }]
   messages.push({ role: 'user', content: options.prompt + await contextNote(host) })
-  for (let round = 0; round < 16; round++) {
+  const label = compatible[provider].label
+  const openai = provider === 'openai'
+  for (let round = 0; round < MAX_STEPS.others; round++) {
     const outgoing = redactCompat(redactor, messages, 'request')
-    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
-      body: JSON.stringify({ model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
-    })
+    const response = await providerFetch(provider)(compatible[provider].base + (openai ? '/responses' : '/chat/completions'), {
+      method: 'POST', headers: compatHeaders, signal: options.signal,
+      body: JSON.stringify(openai ? responsesRequest(model, outgoing.messages, specs) : { model, messages: outgoing.messages, stream: true, ...(tools.length ? { tools } : {}) }),
+    }).catch(error => { throw unreachable(label, error) })
     if (!response.ok || !response.body) throw await compatError(provider, response)
     redactor.markDelivered(outgoing.carried)
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = '', content = ''
-    const calls: { id: string; name: string; arguments: string }[] = []
-    for (let finished = false; !finished;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newline
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).trim()
-        buffer = buffer.slice(newline + 1)
-        if (!line.startsWith('data:')) continue
-        const data = line.slice(5).trim()
-        if (data === '[DONE]') { finished = true; break }
-        let chunk: { choices?: { delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; error?: { message?: string } }
-        try { chunk = JSON.parse(data) } catch { continue }
-        if (chunk.error) throw new Error(safeDetail(chunk.error.message) || compatible[provider].label + ' returned an error.')
-        const delta = chunk.choices?.[0]?.delta
-        if (!delta) continue
-        if (delta.reasoning_content) events.thinking(delta.reasoning_content)
-        if (delta.content) { events.text((!content && round > 0 ? '\n\n' : '') + delta.content); content += delta.content }
-        for (const call of delta.tool_calls ?? []) {
-          const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
-          if (call.id) slot.id = call.id
-          if (call.function?.name) slot.name += call.function.name
-          if (call.function?.arguments) slot.arguments += call.function.arguments
+    let content = '', reasoning = '', finished = false, tooLong = false
+    const calls: { id: string; name: string; arguments: string; extra?: unknown }[] = []
+    const items: unknown[] = []
+    const failed = (message: string | undefined) => new Error(label + ' reported a problem: ' + (safeDetail(message) || 'it gave no details. Try again in a moment.'))
+    const say = (text: string) => { events.text((!content && round > 0 ? '\n\n' : '') + text); content += text }
+    for await (const line of streamedLines(response.body, options.signal)) {
+      if (!line.startsWith('data:')) continue
+      const data = line.slice(5).trim()
+      if (data === '[DONE]') { finished = true; break }
+      if (openai) {
+        let event: ResponsesEvent
+        try { event = JSON.parse(data) as ResponsesEvent } catch { continue }
+        const { type, item } = event
+        if (type === 'error' || type === 'response.failed') throw failed(event.message ?? event.response?.error?.message)
+        if ((type === 'response.output_text.delta' || type === 'response.refusal.delta') && event.delta) say(event.delta)
+        if (type === 'response.output_item.done' && item) {
+          items.push(item)
+          if (item.type === 'function_call' && item.status !== 'incomplete') calls.push({ id: item.call_id ?? '', name: item.name ?? '', arguments: item.arguments ?? '' })
         }
+        if (type === 'response.completed') { finished = true; break }
+        if (type === 'response.incomplete') { finished = true; tooLong = event.response?.incomplete_details?.reason === 'max_output_tokens'; items.length = 0; break }
+        continue
+      }
+      let chunk: { choices?: { finish_reason?: string | null; delta?: { content?: string | null; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string }; extra_content?: unknown }[] } }[]; error?: { message?: string } }
+      try { chunk = JSON.parse(data) } catch { continue }
+      if (chunk.error) throw failed(chunk.error.message)
+      const choice = chunk.choices?.[0]
+      if (choice?.finish_reason) { finished = true; tooLong = choice.finish_reason === 'length' }
+      const delta = choice?.delta
+      if (!delta) continue
+      if (delta.reasoning_content) { events.thinking(delta.reasoning_content); reasoning += delta.reasoning_content }
+      if (delta.content) say(delta.content)
+      for (const call of delta.tool_calls ?? []) {
+        const slot = calls[call.index] ?? (calls[call.index] = { id: call.id ?? crypto.randomUUID(), name: '', arguments: '' })
+        if (call.id) slot.id = call.id
+        if (call.function?.name) slot.name += call.function.name
+        if (call.function?.arguments) slot.arguments += call.function.arguments
+        if (call.extra_content) slot.extra = call.extra_content
       }
     }
+    // DeepSeek refuses the next request when a reply comes back without the thinking that went with it. Kimi
+    // asks for the same. Gemini does so for the signature with a tool call, OpenAI for its encrypted thinking.
+    const thought = provider === 'deepseek' || (provider === 'kimi' && reasoning) ? { reasoning_content: reasoning } : {}
+    if (!finished) {
+      // Whatever it was about to do is not done.
+      events.note(cutOffNote(label))
+      messages.push({ role: 'assistant', content: content || NOTHING_SAID, ...thought })
+      return redactCompat(redactor, messages, 'store').messages
+    }
     const made = calls.filter(Boolean)
-    messages.push({ role: 'assistant', content: content || null, tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) : undefined })
-    if (!made.length) return redactCompat(redactor, messages, 'store').messages
+    messages.push({ role: 'assistant', content: content || null, ...thought, ...(items.length ? { output: { model, items } } : {}), tool_calls: made.length ? made.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments }, ...(call.extra ? { extra_content: call.extra } : {}) })) : undefined })
+    if (!made.length) {
+      if (tooLong) events.note(LENGTH_NOTE)
+      return redactCompat(redactor, messages, 'store').messages
+    }
     for (const call of made) {
       const spec = specs.find(item => item.name === call.name)
       let input: Record<string, unknown> = {}
@@ -916,16 +1062,13 @@ export async function askCompatible(options: { provider: CompatibleProvider; mod
       if (toolContext.approved) redactor.approve(call.id, toolContext.approved.path, toolContext.approved.contents)
     }
   }
+  events.note(stepLimitNote(MAX_STEPS.others))
   return redactCompat(redactor, messages, 'store').messages
 }
 
-/** GitHub Models (kept for callers that still use the older name). */
-export const askGithub = (options: { settings: AiSettings; mode: Mode; history: ChatMessage[]; prompt: string; host: AgentHost; events: Events; signal: AbortSignal; tools: boolean; redactor: Redactor }) =>
-  askCompatible({ ...options, provider: 'github', model: options.settings.githubModel })
-
 // ---- Inline suggestions (ghost text) -----------------------------------------------------
 
-export interface CompleteSettings { provider: Provider; model: string; ollamaUrl: string; githubModel: string }
+export interface CompleteSettings { provider: Provider; model: string; ollamaUrl: string }
 
 const completeSystem = 'You are the code completion engine inside a code editor. You are given a file with a <CURSOR> marker. Reply with ONLY the exact text to insert at the cursor: no explanation, no Markdown fences, and never repeat code that is already before or after the cursor. Continue naturally from where the person is typing; when they have just written a function or class signature, write the complete body. Match the file\'s indentation and style. If nothing useful fits, reply with an empty message.'
 
@@ -942,6 +1085,14 @@ function tidySuggestion(raw: string, prefix: string, suffix: string) {
   const next = suffix.split('\n').find(line => line.trim())?.trim()
   if (next && next.length > 3) { const at = text.indexOf(next); if (at > 0) text = text.slice(0, at) }
   return text.replace(/\s+$/, '')
+}
+
+/** How long a suggestion may get, and as little thinking as the model allows. Thinking counts towards the limit. */
+function suggestionLimits(provider: CompatibleProvider, model: string) {
+  if (provider === 'openai') return { max_completion_tokens: 4000, ...(/^gpt-6.*-(luna|terra)/.test(model) ? { reasoning_effort: 'none' } : /^(gpt-[5-9]|o\d)/.test(model) ? { reasoning_effort: 'low' } : {}) }
+  if (provider === 'gemini') return { max_tokens: 4000, reasoning_effort: /^gemini-2\.5-flash/.test(model) ? 'none' : 'low' }
+  if (provider === 'kimi') return { max_completion_tokens: 4000, ...(/^kimi-k3/.test(model) ? { reasoning_effort: 'low' } : {}) }
+  return { max_tokens: 400 }
 }
 
 /** Asks the chosen provider what to insert at the cursor. Returns '' when there's nothing to suggest. */
@@ -963,8 +1114,8 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   // DeepSeek can fill in the middle: the code after the caret goes along as `suffix`.
   if (settings.provider === 'deepseek') {
     const response = await providerFetch('deepseek')('https://api.deepseek.com/beta/completions', {
-      method: 'POST', headers: compatHeaders('deepseek'), signal: options.signal,
-      body: JSON.stringify({ model: settings.model || 'deepseek-chat', prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
+      method: 'POST', headers: compatHeaders, signal: options.signal,
+      body: JSON.stringify({ model: currentModel('deepseek', settings.model) || compatible.deepseek.fast, prompt: prefix.slice(-12000), suffix: suffix.slice(0, 4000), max_tokens: 256, temperature: 0.2 }),
     })
     if (!response.ok) throw await compatError('deepseek', response)
     const body = await response.json() as { choices?: { text?: string }[] }
@@ -972,9 +1123,10 @@ export async function suggestCode(options: { settings: CompleteSettings; hasKey:
   }
   if (isCompatible(settings.provider)) {
     const provider = settings.provider
-    const response = await providerFetch(remoteFor(provider))(compatible[provider].base + '/chat/completions', {
-      method: 'POST', headers: compatHeaders(provider), signal: options.signal,
-      body: JSON.stringify({ model: (provider === 'github' ? settings.githubModel : '') || settings.model, max_tokens: 400, messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
+    const model = currentModel(provider, settings.model) || compatible[provider].fast
+    const response = await providerFetch(provider)(compatible[provider].base + '/chat/completions', {
+      method: 'POST', headers: compatHeaders, signal: options.signal,
+      body: JSON.stringify({ model, ...suggestionLimits(provider, model), messages: [{ role: 'system', content: completeSystem }, { role: 'user', content: prompt }] }),
     })
     if (!response.ok) throw await compatError(provider, response)
     const body = await response.json() as { choices?: { message?: { content?: string } }[] }

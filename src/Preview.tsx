@@ -74,7 +74,7 @@ async function drawDiagrams(root: HTMLElement) {
       holder.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
     } catch (error) {
       holder.classList.add('is-error')
-      holder.textContent = 'This diagram has a mistake: ' + String((error as Error)?.message ?? error).split('\n')[0]
+      holder.textContent = 'This diagram has a mistake: ' + String((error as Error)?.message ?? error)
     }
   }
 }
@@ -102,7 +102,7 @@ export function Preview({ text, kind, onLink, syncLine, onJumpLine }: { text: st
     const top = block.offsetTop + share * ((next?.offsetTop ?? block.offsetTop + block.offsetHeight) - block.offsetTop) - 16
     scroller.scrollTo({ top: Math.max(0, top) })
   }, [syncLine, html])
-  return <div ref={box} className="doc-preview" onDoubleClick={event => {
+  return <div ref={box} className="doc-preview" role="region" aria-label="Preview" tabIndex={0} onDoubleClick={event => {
     const block = (event.target as Element).closest<HTMLElement>('[data-line]')
     if (block && onJumpLine) onJumpLine(Number(block.dataset.line))
   }} onClick={event => {

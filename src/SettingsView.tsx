@@ -1,19 +1,26 @@
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, RotateCcw } from 'lucide-react'
+  Check, Code2, Copy, GitBranch, FileDown, FolderOpen, FolderSearch, Import, Info, Keyboard, Palette, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Sparkles , AlignLeft, Moon, Sun } from 'lucide-react'
 import { type AppPaths, clipboard, type PlanItem, type ProtectedStatus, type ShellOption, type SshOverview, desktop, editorSupport, home, hostLabel, launcher, mod, pickFolder, protectedCopies, ssh } from './bridge'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { createPortal } from 'react-dom'
 import { listen } from '@tauri-apps/api/event'
 import { blankHost, HostDialog } from './Remote'
 import { type Settings, editorFonts, syntaxIdFor, useSettings } from './settings'
 import { bindings, comboOf, describeCombo, keyActions, keyPresets, type KeyPreset } from './keymap'
 import { findUpdate } from './updates'
+import { updateProblem } from './updateProblem'
 import { exportSettingsFile, importSettingsFile } from './settingsFile'
 import { type Signing, describeSigning } from './signingStatus'
-import { type CompatibleProvider, type GithubModel, claudeModels, compatModels, compatible, githubFallbackModels, githubModels, isCompatible, keys, ollamaModels } from './ai'
-import { type Theme, type ThemeColors, editableColors, exportTheme, isHex, parseTheme, presets, resolve } from './themes'
-import { Icon, IconButton, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { type CompatibleProvider, claudeModels, compatModels, compatible, currentModel, isCompatible, keys, ollamaModels } from './ai'
+import { type Theme, counterpart, editableColors, exportTheme, fadeTheme, parseTheme, presets, resolve } from './themes'
+import { themeSlots, uniqueName } from './customTheme'
+import { DeleteTheme, ThemeWindow } from './ThemeWindow'
+import { returnFocus } from './focus'
+import { CopyIcon, Icon, IconButton, Modal, SecretInput, Segmented, Toggle, useExitAnimation } from './ui'
+import { TrustedFolders } from './Trust'
+import type { Notify } from './notices'
 
 export type SettingsSection = 'appearance' | 'editor' | 'formatting' | 'ai' | 'terminal' | 'git' | 'projects' | 'remote' | 'shortcuts' | 'about'
 
@@ -37,7 +44,7 @@ const sections: { id: SettingsSection; label: string; icon: typeof Palette; grou
 ]
 
 export default function SettingsView({ section, onSection, onClose, notify }: {
-  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: (message: unknown) => void
+  section: SettingsSection; onSection: (section: SettingsSection) => void; onClose: () => void; notify: Notify
 }) {
   const [query, setQuery] = useState('')
   const body = useRef<HTMLDivElement>(null)
@@ -46,9 +53,9 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   const [matches, setMatches] = useState<number | null>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
+    const node = backdrop.current
     searchInput.current?.focus({ preventScroll: true })
-    return () => { if (previous?.isConnected) previous.focus() }
+    return () => returnFocus(node)
   }, [])
   const term = query.trim().toLowerCase()
   // Links to each group on the page, so a long page (Editor, Appearance) is quick to get around.
@@ -56,7 +63,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   useLayoutEffect(() => {
     const root = body.current
     if (!root) return
-    const read = () => setJumps([...root.querySelectorAll<HTMLElement>('.settings-group')].map(group => group.querySelector('h3')?.textContent?.trim() || ''))
+    const read = () => setJumps([...root.querySelectorAll<HTMLElement>('.settings-group')].map(group => group.dataset.jump || group.querySelector('h3')?.textContent?.trim() || ''))
     read()
     const watcher = new MutationObserver(read)
     watcher.observe(root, { childList: true, subtree: true })
@@ -67,7 +74,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
   useLayoutEffect(() => {
     const root = body.current
     if (!root) return
-    const rows = '.setting-row, .theme-card, .color-field, .form-grid > label, .shortcut-row'
+    const rows = '.setting-row, .theme-card, .color-value, .form-grid > label, .shortcut-row'
     let count = 0
     root.querySelectorAll<HTMLElement>('[data-search-hidden]').forEach(node => node.removeAttribute('data-search-hidden'))
     if (!term) { setMatches(null); return }
@@ -109,7 +116,7 @@ export default function SettingsView({ section, onSection, onClose, notify }: {
         </div>)}
       </nav>
       <div className="settings-body">
-        <header className="settings-head"><h2>{term ? (matches === 0 ? 'No matching settings' : 'Results for “' + query.trim() + '”') : sections.find(item => item.id === section)?.label}</h2><IconButton glyph={X} label="Close settings" onClick={onClose} /></header>
+        <div className="settings-head"><h2>{term ? (matches === 0 ? 'No matching settings' : 'Results for “' + query.trim() + '”') : sections.find(item => item.id === section)?.label}</h2><IconButton glyph={X} label="Close settings" onClick={onClose} /></div>
         {!term && jumps.length > 2 && <nav className="settings-jumps" aria-label="On this page">
           {jumps.map((label, index) => <button key={label + index} type="button" onClick={() => {
             const heading = body.current?.querySelectorAll<HTMLElement>('.settings-group')[index]
@@ -155,7 +162,7 @@ function ThemeSwatch({ theme, active, onClick }: { theme: Theme; active: boolean
   </button>
 }
 
-function Appearance({ notify }: { notify: (message: unknown) => void }) {
+function Appearance({ notify }: { notify: Notify }) {
   const { settings, theme, update } = useSettings()
   const [importing, setImporting] = useState(false)
   const [importText, setImportText] = useState('')
@@ -175,95 +182,31 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
   const syntaxId = syntaxIdFor(settings, theme.kind)
   const syntaxKey = theme.kind === 'dark' ? 'syntaxDark' as const : 'syntaxLight' as const
 
-  // Custom themes. A preset is never changed: editing one carries on in your copy of it ("One Dark (edited)"),
-  // made the first time and reused after, so copies don't pile up. Each changed colour can go back to the
-  // preset's; an edited copy with nothing left changed is dropped and the preset chosen again.
+  const [allThemes, setAllThemes] = useState(false)
+  // The theme window: open for a new theme, or for one of yours.
+  const [making, setMaking] = useState<{ edit?: Theme } | null>(null)
+  const [deleting, setDeleting] = useState<Theme | null>(null)
+  const other = counterpart(theme)
   const base = theme.custom && theme.basedOn ? all.find(item => item.id === theme.basedOn) : undefined
-  const baseColors = base ? resolve(base).colors : null
-  const editedName = (preset: Theme) => preset.name + ' (edited)'
-  function uniqueName(name: string, except?: string) {
-    const taken = new Set(all.filter(item => item.id !== except).map(item => item.name.trim().toLowerCase()))
-    if (!taken.has(name.trim().toLowerCase())) return name.trim()
-    for (let number = 2; ; number++) if (!taken.has((name.trim() + ' ' + number).toLowerCase())) return name.trim() + ' ' + number
-  }
-  /** Makes `id` the theme in use (in its light or dark slot when following the system). */
-  const use = (id: string, kind: Theme['kind']) => settings.followSystem ? (kind === 'dark' ? { darkTheme: id } : { lightTheme: id }) : { theme: id }
-  function copyOf(source: Theme, name: string): Theme {
-    const full = resolve(source).colors
-    return {
-      ...source, id: 'custom-' + Date.now().toString(36), name: uniqueName(name), custom: true, basedOn: source.custom ? source.basedOn ?? source.id : source.id,
-      colors: { ...source.colors, bar: full.bar, selection: full.selection, variable: full.variable, operator: full.operator },
-    }
-  }
-  const changedKeys = (item: Theme) => {
-    const from = item.basedOn ? all.find(other => other.id === item.basedOn) : undefined
-    if (!from) return []
-    const mine = resolve(item).colors, theirs = resolve(from).colors
-    return editableColors.filter(color => mine[color.key].toLowerCase() !== theirs[color.key].toLowerCase()).map(color => color.key)
-  }
-  function editColor(key: keyof ThemeColors, value: string) {
-    if (theme.custom) {
-      update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? { ...item, colors: { ...item.colors, [key]: value } } : item) })
-      return
-    }
-    const existing = settings.customThemes.find(item => item.basedOn === theme.id && item.name === editedName(theme))
-    if (existing) {
-      update({ customThemes: settings.customThemes.map(item => item.id === existing.id ? { ...item, colors: { ...item.colors, [key]: value } } : item), ...use(existing.id, existing.kind) })
-      return
-    }
-    const copy = copyOf(theme, editedName(theme))
-    copy.colors = { ...copy.colors, [key]: value }
-    update({ customThemes: [...settings.customThemes, copy], ...use(copy.id, copy.kind) })
-  }
-  /** Puts colours back to the preset's; an edited copy with nothing left changed goes away. */
-  function resetColors(keys: (keyof ThemeColors)[]) {
-    if (!theme.custom || !base || !baseColors) return
-    const colors = { ...theme.colors }
-    for (const key of keys) colors[key] = baseColors[key]
-    const next = { ...theme, colors }
-    if (next.name === editedName(base) && changedKeys(next).length === 0 && (next.italicComments ?? true) === (base.italicComments ?? true)) { removeCustom(); return }
-    update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? next : item) })
-  }
-  function patchCustom(change: Partial<Theme>) {
-    const extra: Partial<Settings> = {}
-    // Turning a theme from dark to light (or back) moves it to the matching slot when following the system.
-    if (change.kind && change.kind !== theme.kind && settings.followSystem) {
-      const fallback = (kind: Theme['kind']) => base && base.kind === kind ? base.id : kind === 'dark' ? 'still-dark' : 'still-light'
-      if (change.kind === 'light') Object.assign(extra, { lightTheme: theme.id, ...(settings.darkTheme === theme.id ? { darkTheme: fallback('dark') } : {}) })
-      else Object.assign(extra, { darkTheme: theme.id, ...(settings.lightTheme === theme.id ? { lightTheme: fallback('light') } : {}) })
-    }
-    update({ customThemes: settings.customThemes.map(item => item.id === theme.id ? { ...item, ...change } : item), ...extra })
-  }
-  function rename(name: string) {
-    const tidy = name.trim()
-    patchCustom({ name: tidy ? uniqueName(tidy, theme.id) : uniqueName(base ? editedName(base) : 'My theme', theme.id) })
-  }
-  function duplicate() {
-    const copy = copyOf(theme, theme.name + ' copy')
-    update({ customThemes: [...settings.customThemes, copy], ...use(copy.id, copy.kind) })
-  }
-  function removeCustom() {
-    const fallback = (kind: Theme['kind']) => base && base.kind === kind ? base.id : kind === 'dark' ? 'still-dark' : 'still-light'
-    update({
-      customThemes: settings.customThemes.filter(item => item.id !== theme.id),
-      theme: settings.theme === theme.id ? fallback(theme.kind) : settings.theme,
-      darkTheme: settings.darkTheme === theme.id ? fallback('dark') : settings.darkTheme,
-      lightTheme: settings.lightTheme === theme.id ? fallback('light') : settings.lightTheme,
-      ...(settings.syntaxDark === theme.id ? { syntaxDark: '' } : {}), ...(settings.syntaxLight === theme.id ? { syntaxLight: '' } : {}),
-    })
-  }
+  const isUsed = (item: Theme) => settings.followSystem ? (item.kind === 'dark' ? settings.darkTheme : settings.lightTheme) === item.id : activeId === item.id
+  // Yours are picked with the code colours you made for them.
+  const chooseOwn = (item: Theme) => update(themeSlots(settings, item.id, item.kind))
+  const setKind = (kind: Theme['kind']) => { if (other && kind !== theme.kind) fadeTheme(() => update({ followSystem: false, theme: other.id })) }
+  const kinds = ['light', 'dark'] as const
+  // Following the system uses one of each, so both lists show.
+  const both = allThemes || settings.followSystem
+  const listed = both ? kinds : kinds.filter(kind => kind === theme.kind)
   function runImport() {
     try {
       const imported = parseTheme(importText)
       // The same theme imported again is chosen, not added twice.
       const same = settings.customThemes.find(item => item.name === imported.name && item.kind === imported.kind && JSON.stringify(resolve(item).colors) === JSON.stringify(resolve(imported).colors))
-      if (same) update({ ...use(same.id, same.kind) })
-      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name) }], ...use(imported.id, imported.kind) })
+      if (same) update(themeSlots(settings, same.id, same.kind))
+      else update({ customThemes: [...settings.customThemes, { ...imported, name: uniqueName(imported.name, settings.customThemes) }], ...themeSlots(settings, imported.id, imported.kind) })
       setImporting(false); setImportText('')
-      notify(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
-    } catch (error) { notify(error) }
+      notify.done(same ? 'You already have ' + same.name + '; it is chosen now.' : 'Imported ' + imported.name + '.')
+    } catch (error) { notify.fail(error) }
   }
-  const changed = theme.custom ? changedKeys(theme) : []
   const resolved = resolve(theme).colors
 
   return <>
@@ -276,7 +219,7 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       <div className="settings-group-head"><h3>Theme</h3>
         <div className="flex gap-1">
           <button className="text-btn" onClick={() => setImporting(value => !value)}><Icon glyph={Import} size={13} />Import</button>
-          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
+          <button className="text-btn" onClick={() => { void navigator.clipboard.writeText(exportTheme(theme)).then(() => notify.done('Copied ' + theme.name + ' as JSON.')) }}><Icon glyph={FileDown} size={13} />Export</button>
         </div>
       </div>
       {importing && <div className="import-box">
@@ -284,19 +227,26 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
           placeholder={'{\n  "name": "My theme",\n  "kind": "dark",\n  "colors": { "editor": "#1b1b1d", "accent": "#7aa2c7", … }\n}'} />
         <div className="flex justify-end gap-2 mt-2"><button className="text-btn" onClick={() => setImporting(false)}>Cancel</button><button className="text-btn primary" onClick={runImport} disabled={!importText.trim()}>Import theme</button></div>
       </div>}
+      <div className="theme-now">
+        <span className="theme-now-text"><b>{theme.name}</b><small>{theme.custom ? 'Your theme. It has no ' + (theme.kind === 'dark' ? 'light' : 'dark') + ' version.'
+          : other ? 'Its ' + other.kind + ' version is ' + other.name + '.' : 'This theme has no ' + (theme.kind === 'dark' ? 'light' : 'dark') + ' version.'}</small></span>
+        <Segmented label="Light or dark" value={theme.kind} onChange={setKind}
+          options={[{ value: 'light', label: 'Light', icon: Sun, disabled: theme.kind === 'dark' && !other }, { value: 'dark', label: 'Dark', icon: Moon, disabled: theme.kind === 'light' && !other }]} />
+      </div>
       <Toggle label="Match the system appearance" description="Switch between a light and a dark theme with your operating system."
         checked={settings.followSystem} onChange={value => update({ followSystem: value, ...(value ? { [theme.kind === 'dark' ? 'darkTheme' : 'lightTheme']: theme.id } : { theme: theme.id }) })} />
-      {settings.followSystem ? <>
-        <p className="settings-caption">Dark</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'dark').map(item => <ThemeSwatch key={item.id} theme={item} active={settings.darkTheme === item.id} onClick={() => update({ darkTheme: item.id })} />)}</div>
-        <p className="settings-caption">Light</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'light').map(item => <ThemeSwatch key={item.id} theme={item} active={settings.lightTheme === item.id} onClick={() => update({ lightTheme: item.id })} />)}</div>
-      </> : <>
-        <p className="settings-caption">Dark</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'dark').map(item => <ThemeSwatch key={item.id} theme={item} active={activeId === item.id} onClick={() => chooseTheme(item.id)} />)}</div>
-        <p className="settings-caption">Light</p>
-        <div className="theme-grid">{all.filter(item => item.kind === 'light').map(item => <ThemeSwatch key={item.id} theme={item} active={activeId === item.id} onClick={() => chooseTheme(item.id)} />)}</div>
+      {settings.customThemes.length > 0 && <>
+        <p className="settings-caption">Yours</p>
+        <div className="theme-grid">{settings.customThemes.map(item => <div key={item.id} className="theme-own">
+          <ThemeSwatch theme={item} active={isUsed(item)} onClick={() => chooseOwn(item)} />
+          <span><IconButton glyph={Pencil} size={12} label={'Edit ' + item.name} onClick={() => setMaking({ edit: item })} /><IconButton glyph={Trash2} size={12} label={'Delete ' + item.name} onClick={() => setDeleting(item)} /></span>
+        </div>)}</div>
       </>}
+      {listed.map((kind, index) => <div key={kind}>
+        <div className="theme-list-head"><p className="settings-caption">{kind}</p>
+          {index === 0 && !settings.followSystem && <button className="text-btn" onClick={() => setAllThemes(value => !value)}>{allThemes ? 'Show ' + theme.kind + ' only' : 'Show all themes'}</button>}</div>
+        <div className="theme-grid">{presets.filter(item => item.kind === kind).map(item => <ThemeSwatch key={item.id} theme={item} active={isUsed(item)} onClick={() => chooseTheme(item.id)} />)}</div>
+      </div>)}
     </section>
 
     <section className="settings-group">
@@ -308,37 +258,32 @@ function Appearance({ notify }: { notify: (message: unknown) => void }) {
       </div>
     </section>
 
-    <section className="settings-group">
+    <section className="settings-group" data-jump="Colours">
       <div className="settings-group-head">
-        <h3>Customize {theme.name}</h3>
+        <h3>Colours in {theme.name}</h3>
         <div className="flex gap-1">
-          <button className="text-btn" onClick={duplicate}><Icon glyph={Copy} size={13} />Duplicate</button>
-          {theme.custom && <button className="text-btn danger" onClick={removeCustom}><Icon glyph={Trash2} size={13} />Delete theme</button>}
+          {theme.custom && <><button className="text-btn" onClick={() => setMaking({ edit: theme })}><Icon glyph={Pencil} size={13} />Edit</button>
+            <button className="text-btn danger" onClick={() => setDeleting(theme)}><Icon glyph={Trash2} size={13} />Delete</button></>}
+          <button className="text-btn" onClick={() => setMaking({})}><Icon glyph={Plus} size={13} />Add custom theme</button>
         </div>
       </div>
-      <p className="help mb-3">{theme.custom
-        ? <>{base ? <>Your version of {base.name}{changed.length ? <> · {changed.length} {changed.length === 1 ? 'colour' : 'colours'} changed · <button className="link-btn" onClick={() => resetColors(changed)}>Reset all</button></> : ' · nothing changed yet'}. </> : null}Changes apply at once and are saved with your settings.</>
-        : 'Editing a colour carries on in your own copy of this theme (made the first time, reused after); the preset stays as it is.'}</p>
-      {theme.custom && <div className="grid grid-cols-[1fr_auto] gap-3 mb-4 items-end">
-        <ThemeName key={theme.id} name={theme.name} onRename={rename} />
-        <Segmented label="Theme kind" value={theme.kind} onChange={kind => patchCustom({ kind })} options={[{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }]} />
-      </div>}
+      <p className="help mb-3">{theme.custom ? 'Your theme' + (base ? ', based on ' + base.name : '') + '.' : 'These come with the theme. To change them, add a custom theme based on it.'}</p>
       {(['Interface', 'Syntax', 'Status'] as const).map(group => <div key={group} className="mb-4">
         <p className="settings-caption">{group}</p>
         <div className="color-grid">
-          {editableColors.filter(item => item.group === group).map(item => <ColorField key={item.key} label={item.label} value={resolved[item.key]} onChange={value => editColor(item.key, value)}
-            onReset={changed.includes(item.key) && baseColors ? () => resetColors([item.key]) : undefined} resetTo={baseColors?.[item.key]} />)}
+          {editableColors.filter(item => item.group === group).map(item => <div key={item.key} className="color-value"><i style={{ background: resolved[item.key] }} /><span>{item.label}</span><code>{resolved[item.key]}</code></div>)}
         </div>
       </div>)}
-      {theme.custom && <Toggle label="Italic comments" checked={theme.italicComments !== false} onChange={value => patchCustom({ italicComments: value })} />}
     </section>
+    {making && <ThemeWindow edit={making.edit} onClose={() => setMaking(null)} />}
+    {deleting && <DeleteTheme theme={deleting} onClose={() => setDeleting(null)} />}
 
     <section className="settings-group">
       <h3>Text</h3>
       <div className="setting-row"><span className="setting-text"><span>Interface size</span><small>Sidebar, tabs and menus</small></span>
         <Segmented label="Interface size" value={settings.uiFontSize} onChange={value => update({ uiFontSize: value })} options={[12, 13, 14, 15].map(value => ({ value, label: value + 'px' }))} /></div>
       <div className="setting-row"><span className="setting-text"><span>Code font</span><small>Editor and terminal. Fonts other than JetBrains Mono must be installed.</small></span>
-        <select className="field w-52" value={settings.editorFont} onChange={event => update({ editorFont: event.target.value })}>
+        <select className="field w-52" aria-label="Code font" value={settings.editorFont} onChange={event => update({ editorFont: event.target.value })}>
           {editorFonts.map(font => <option key={font.value} value={font.value}>{font.label}</option>)}
           {!editorFonts.some(font => font.value === settings.editorFont) && <option value={settings.editorFont}>{settings.editorFont}</option>}
         </select></div>
@@ -381,28 +326,6 @@ function SyntaxSwatch({ theme, label, active, onClick, background }: { theme: Th
     </span>
     <span className="theme-name">{active && <Icon glyph={Check} size={12} />}{label}</span>
   </button>
-}
-
-function ColorField({ label, value, onChange, onReset, resetTo }: { label: string; value: string; onChange: (value: string) => void; onReset?: () => void; resetTo?: string }) {
-  const [text, setText] = useState(value)
-  useEffect(() => setText(value), [value])
-  const hex6 = value.length === 4 ? '#' + value.slice(1).split('').map(char => char + char).join('') : value.slice(0, 7)
-  return <label className={'color-field' + (onReset ? ' is-changed' : '')}>
-    <input type="color" value={hex6} onChange={event => onChange(event.target.value)} aria-label={label} />
-    <span className="truncate">{label}</span>
-    {onReset && <button type="button" className="color-reset" onClick={event => { event.preventDefault(); onReset() }} title={'Back to ' + (resetTo ?? 'the preset’s colour')} aria-label={'Reset ' + label}><Icon glyph={RotateCcw} size={11} /></button>}
-    <input className="color-hex" value={text} spellCheck={false} aria-label={label + ' hex value'}
-      onChange={event => { setText(event.target.value); if (isHex(event.target.value)) onChange(event.target.value.toLowerCase()) }}
-      onBlur={() => setText(value)} />
-  </label>
-}
-
-/** A custom theme's name: edited freely, tidied when you leave the field (never empty, never a duplicate). */
-function ThemeName({ name, onRename }: { name: string; onRename: (name: string) => void }) {
-  const [text, setText] = useState(name)
-  useEffect(() => setText(name), [name])
-  return <label className="field-label">Name<input className="field mt-1" value={text} onChange={event => setText(event.target.value)}
-    onBlur={() => { if (text !== name) onRename(text) }} onKeyDown={event => { if (event.key === 'Enter') (event.target as HTMLInputElement).blur() }} /></label>
 }
 
 function NumberRow({ label, value, min, max, step = 1, onChange, description }: { label: string; value: number; min: number; max: number; step?: number; onChange: (value: number) => void; description?: string }) {
@@ -625,7 +548,7 @@ function TerminalSettings() {
   return <section className="settings-group">
     <h3>Terminal</h3>
     <div className="setting-row"><span className="setting-text"><span>Shell</span><small>Default uses $SHELL on macOS and Linux, and Windows PowerShell on Windows.</small></span>
-      <select className="field w-56" value={settings.terminalShell} onChange={event => update({ terminalShell: event.target.value })}>
+      <select className="field w-56" aria-label="Shell" value={settings.terminalShell} onChange={event => update({ terminalShell: event.target.value })}>
         <option value="">Default</option>
         {shells.map(shell => <option key={shell.path} value={shell.path}>{shell.name} — {shell.path}</option>)}
       </select></div>
@@ -634,6 +557,7 @@ function TerminalSettings() {
       <Segmented label="Scrollback" value={String(settings.terminalScrollback)} onChange={value => update({ terminalScrollback: Number(value) })}
         options={[{ value: '1000', label: '1k' }, { value: '5000', label: '5k' }, { value: '10000', label: '10k' }, { value: '50000', label: '50k' }]} /></div>
     <Toggle label="Copy selected text automatically" description="Selecting text in the terminal copies it, as in many Linux terminals." checked={settings.terminalCopyOnSelect} onChange={value => update({ terminalCopyOnSelect: value })} />
+    <Toggle label="Screen reader support" description="Lets a screen reader read the terminal. Much output at once is drawn more slowly." checked={settings.terminalScreenReader} onChange={value => update({ terminalScreenReader: value })} />
     <div className="setting-row"><span className="setting-text"><span>Cursor</span></span>
       <Segmented label="Cursor" value={settings.terminalCursor} onChange={value => update({ terminalCursor: value })}
         options={[{ value: 'block', label: 'Block' }, { value: 'bar', label: 'Bar' }, { value: 'underline', label: 'Underline' }]} /></div>
@@ -641,7 +565,7 @@ function TerminalSettings() {
   </section>
 }
 
-function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
+function ProjectSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const [root, setRoot] = useState<string | null>(null)
   useEffect(() => { void home.state().then(state => setRoot(state.projectsRoot)).catch(() => {}) }, [])
@@ -649,15 +573,16 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
     try {
       const path = await pickFolder('Choose your projects folder')
       if (path) setRoot(await home.setRoot(path))
-    } catch (error) { notify(error) }
+    } catch (error) { notify.fail(error) }
   }
   return <>
+    <TrustedFolders notify={notify} />
     <section className="settings-group">
       <h3>Projects folder</h3>
       <p className="help mb-3">New projects are created here, and every folder inside it appears on Home. Individual projects can live anywhere else too; open them with {mod}+O or choose “Somewhere else” when creating one.</p>
       <div className="path-box">
         <Icon glyph={FolderOpen} size={14} /><span className="truncate flex-1">{root ?? 'Not chosen yet'}</span>
-        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify) }} />}
+        {root && desktop && <IconButton glyph={FolderSearch} label="Reveal in file manager" onClick={() => { void home.reveal(root).catch(notify.fail) }} />}
         <button className="text-btn" onClick={() => { void change() }} disabled={!desktop}>{root ? 'Change…' : 'Choose…'}</button>
       </div>
       <p className="help mt-2">Changing the folder never moves or deletes existing projects.</p>
@@ -665,7 +590,7 @@ function ProjectSettings({ notify }: { notify: (message: unknown) => void }) {
     <section className="settings-group">
       <h3>New projects</h3>
       <div className="setting-row"><span className="setting-text"><span>Default template</span></span>
-        <select className="field w-44" value={settings.newProjectTemplate} onChange={event => update({ newProjectTemplate: event.target.value })}>
+        <select className="field w-44" aria-label="Default template" value={settings.newProjectTemplate} onChange={event => update({ newProjectTemplate: event.target.value })}>
           <option value="python">Python</option><option value="java">Java</option><option value="node">JavaScript</option><option value="empty">Empty</option><option value="sample">Orbit Lab sample</option>
         </select></div>
       <Toggle label="Add a README" checked={settings.newProjectReadme} onChange={value => update({ newProjectReadme: value })} />
@@ -699,17 +624,17 @@ const copyReasons: Record<string, string> = {
 
 /** Old copies of files that may hold secrets, kept by earlier versions of Still (local history and
  *  unsaved-change backups): moved to a quarantine folder automatically, the rest listed for review. */
-function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
+function ProtectedCopies({ notify }: { notify: Notify }) {
   const [status, setStatus] = useState<ProtectedStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [deleting, setDeleting] = useState(false)
   const [confirm, setConfirm] = useState('')
-  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify) }
+  const refresh = () => { void protectedCopies.status().then(next => { setStatus(next); setPicked(list => list.filter(id => next.others.some(item => item.id === id))) }).catch(notify.fail) }
   useEffect(refresh, [])
   async function job(work: () => Promise<string>) {
     setBusy(true)
-    try { notify(await work()) } catch (error) { notify(error) } finally { setBusy(false); refresh() }
+    try { notify(await work()) } catch (error) { notify.fail(error) } finally { setBusy(false); refresh() }
   }
   const last = status?.last
   const name = (id: string) => id.split('/').pop() ?? id
@@ -753,31 +678,31 @@ function ProtectedCopies({ notify }: { notify: (message: unknown) => void }) {
 }
 
 /** The `still` command, Open with Still in Explorer, and settings as a file. */
-function LaunchSettings({ notify }: { notify: (message: unknown) => void }) {
+function LaunchSettings({ notify }: { notify: Notify }) {
   const { settings, update } = useSettings()
   const windows = navigator.userAgent.includes('Windows')
   async function exportSettings() {
-    if (await exportSettingsFile(settings)) notify('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
+    if (await exportSettingsFile(settings)) notify.done('Saved your settings, themes, snippets and shortcuts. API keys are not included.')
   }
   async function importSettings() {
-    const count = await importSettingsFile(settings, update)
-    if (count !== null) notify('Imported ' + count + ' settings.')
+    const message = await importSettingsFile(update)
+    if (message) notify(message)
   }
   return <section className="settings-group">
     <h3>Command line and backups</h3>
     {windows ? <Toggle label="Still in File Explorer and the terminal" description="Right-click a folder (on Windows 11: Show more options) and choose Open with Still; code and text files list Still under Open with; and still . in a new terminal opens the folder you're in. Kept up to date each time Still starts."
-        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify) }} />
+        checked={settings.shellIntegration} onChange={value => { update({ shellIntegration: value }); void launcher.shellIntegration(value).then(notify).catch(notify.fail) }} />
       : <div className="setting-row"><span className="setting-text"><span>The still command</span><small>Type still . in a terminal to open the folder you're in, or still notes.md to open a file.</small></span>
-        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify) }}>Add command</button></div>}
+        <button className="text-btn" disabled={!desktop} onClick={() => { void launcher.installCli().then(notify).catch(notify.fail) }}>Add command</button></div>}
     <div className="setting-row"><span className="setting-text"><span>Settings file</span><small>Your settings, themes, snippets and shortcuts in one file, to move them to another computer or keep a copy.</small></span>
-      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify) }}>Import…</button></span></div>
+      <span className="setting-actions"><button className="text-btn" disabled={!desktop} onClick={() => { void exportSettings().catch(notify.fail) }}>Export…</button><button className="text-btn" disabled={!desktop} onClick={() => { void importSettings().catch(notify.fail) }}>Import…</button></span></div>
   </section>
 }
 
-function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
+function ServerSettings({ notify }: { notify: Notify }) {
   const [overview, setOverview] = useState<SshOverview | null>(null)
   const [editing, setEditing] = useState<typeof blankHost | null>(null)
-  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify) }
+  const refresh = () => { void ssh.hosts().then(setOverview).catch(notify.fail) }
   useEffect(refresh, [])
   return <section className="settings-group">
     <div className="settings-group-head"><h3>Saved servers</h3><button className="text-btn" onClick={() => setEditing(blankHost)} disabled={!desktop}><Icon glyph={Plus} size={13} />Add server</button></div>
@@ -786,7 +711,7 @@ function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
       <span className="setting-text"><span>{host.name}</span><small>{hostLabel(host)}{host.jump ? ' · via ' + host.jump : ''}{host.forwards.length ? ' · forwards ' + host.forwards.join(', ') : ''}</small></span>
       <span className="flex gap-1">
         <IconButton glyph={Pencil} label={'Edit ' + host.name} onClick={() => setEditing(host)} />
-        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify) }} />
+        <IconButton glyph={Trash2} label={'Remove ' + host.name} onClick={() => { void ssh.remove(host.id).then(refresh).catch(notify.fail) }} />
       </span>
     </div>)}
     {overview && !overview.saved.length && <p className="help">No saved servers.</p>}
@@ -801,7 +726,7 @@ function ServerSettings({ notify }: { notify: (message: unknown) => void }) {
 
 const shortcutGroups: { title: string; items: [string, string][] }[] = [
   { title: 'General', items: [['Command palette and file finder', 'K / P'], ['Commands only', 'Shift+K'], ['Settings', ','], ['Go to Home', 'Shift+H'], ['Open folder', 'O'], ['New project (Home)', 'N'], ['Zoom code in / out / reset', '= / - / 0']] },
-  { title: 'Editor', items: [['Save / save all', 'S / Shift+S'], ['Close tab', 'W'], ['Next / previous tab', 'Tab / Shift+Tab'], ['Find in file', 'F'], ['Find in all files', 'Shift+F'], ['Go to line', 'Alt+G'], ['Toggle comment', '/'], ['Select next match', 'D'], ['Duplicate line', 'Shift+D'], ['Go to definition', '!F12 / Click'], ['Rename in this file', '!F2'], ['Refactor (extract variable or function)', 'Shift+R'], ['Quick fix', '!Alt+Enter'], ['Add a cursor', '!Alt+Click'], ['Next problem', '!F8']] },
+  { title: 'Editor', items: [['Save / save all', 'S / Shift+S'], ['Close tab', 'W'], ['Next / previous tab', 'Tab / Shift+Tab'], ['Move the tab left / right', 'Shift+PageUp / Shift+PageDown'], ['Find in file', 'F'], ['Replace in file', /Mac/.test(navigator.platform) ? 'Alt+F' : 'H'], ['Find in all files', 'Shift+F'], ['Go to line', 'Alt+G'], ['Toggle comment', '/'], ['Select next match', 'D'], ['Duplicate line', 'Shift+D'], ['Go to definition', '!F12 / Click'], ['Rename in this file', '!F2'], ['Refactor (extract variable or function)', 'Shift+R'], ['Quick fix', '!Alt+Enter'], ['Add a cursor', '!Alt+Click'], ['Next problem', '!F8'], ['Leave the editor with the keyboard', '!Esc, then Tab'], ['Make Tab move on instead of indenting, or back', mod === '⌘' ? '!Shift+Option+M' : '!Ctrl+M']] },
   { title: 'Run', items: [['Run active file', 'Enter'], ['Check or compile only', 'Shift+Enter']] },
   { title: 'Layout', items: [['Overview of everything', 'Alt+O'], ['Show or hide the minimap', 'Shift+Y'], ['Focus mode', '.'], ['Show or hide the sidebar', 'B'], ['Files', 'Shift+E'], ['Search', 'Shift+F'], ['Git', 'Shift+G'], ['Packages', 'Shift+U'], ['Servers (outside the editor)', 'Shift+R'], ['Canvas', 'Shift+D'], ['Chat', 'Shift+A'], ['Terminal', 'J'], ['New terminal', 'Shift+`'], ['Fullscreen the focused island', 'Shift+M']] },
 ]
@@ -872,7 +797,7 @@ function AiSettingsView() {
   return <>
     <section className="settings-group">
       <h3>Assistant</h3>
-      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude, OpenAI, Gemini, DeepSeek and Kimi run on their makers' servers with your API key. GitHub Models gives your GitHub account access to GPT, Llama, DeepSeek and others. Ollama runs a model on this computer.</small></span>
+      <div className="setting-row"><span className="setting-text"><span>Provider</span><small>Claude, OpenAI, Gemini, DeepSeek and Kimi run on their makers' servers with your API key. Ollama runs a model on this computer.</small></span>
         <select className="field" style={{ width: 200 }} aria-label="Provider" value={settings.aiProvider} onChange={event => update({ aiProvider: event.target.value as typeof settings.aiProvider })}>
           {providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
         </select></div>
@@ -896,13 +821,12 @@ function AiSettingsView() {
         </div>
       </form>
       <div className="setting-row"><span className="setting-text"><span>Model</span><small>Opus is the most capable; Sonnet is faster; Haiku is quickest and cheapest.</small></span>
-        <select className="field" style={{ width: 200 }} value={settings.aiModel} onChange={event => update({ aiModel: event.target.value })}>{claudeModels.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}</select></div>
+        <select className="field" style={{ width: 200 }} aria-label="Model" value={settings.aiModel} onChange={event => update({ aiModel: event.target.value })}>{claudeModels.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}</select></div>
       <div className="setting-row"><span className="setting-text"><span>Effort</span><small>How long Claude thinks before answering. Higher is slower and uses more tokens.</small></span>
         <Segmented label="Effort" value={settings.aiEffort} onChange={value => update({ aiEffort: value })} options={[{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }]} /></div>
       <p className="help">Requests go straight from Still to Anthropic with your key and are billed to your account. The key is kept in your system's keychain, not in Still's settings file.</p>
     </section>}
-    {settings.aiProvider === 'github' && <GithubSettings />}
-    {isCompatible(settings.aiProvider) && settings.aiProvider !== 'github' && <CompatibleSettings key={settings.aiProvider} provider={settings.aiProvider} />}
+    {isCompatible(settings.aiProvider) && <CompatibleSettings key={settings.aiProvider} provider={settings.aiProvider} />}
     <InlineSuggestionSettings ollama={models} />
     {settings.aiProvider === 'ollama' && <section className="settings-group">
       <h3>Ollama</h3>
@@ -910,7 +834,7 @@ function AiSettingsView() {
         <label>Server address<input className="field" value={settings.ollamaUrl} onChange={event => update({ ollamaUrl: event.target.value })} spellCheck={false} /></label>
       </div>
       <div className="setting-row"><span className="setting-text"><span>Model</span><small>Pick a model that supports tools (for example qwen3, llama3.1 or mistral-nemo) for the agent.</small></span>
-        {models?.length ? <select className="field" style={{ width: 200 }} value={settings.ollamaModel} onChange={event => update({ ollamaModel: event.target.value })}>{models.map(model => <option key={model}>{model}</option>)}</select>
+        {models?.length ? <select className="field" style={{ width: 200 }} aria-label="Model" value={settings.ollamaModel} onChange={event => update({ ollamaModel: event.target.value })}>{models.map(model => <option key={model}>{model}</option>)}</select>
           : <button className="text-btn" onClick={loadModels}>Look for models</button>}</div>
       {ollamaError && <p className="form-error">{ollamaError}</p>}
       {models && !models.length && <p className="help">Ollama is running but has no models. Run <code>ollama pull qwen3</code> in a terminal.</p>}
@@ -918,50 +842,18 @@ function AiSettingsView() {
   </>
 }
 
-function GithubSettings() {
-  const { settings, update } = useSettings()
-  const [hasToken, setHasToken] = useState<boolean | null>(null)
-  const [draft, setDraft] = useState('')
-  const [message, setMessage] = useState('')
-  const [models, setModels] = useState<GithubModel[]>(githubFallbackModels)
-  const load = () => { void keys.status('github').then(saved => saved ? githubModels().then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
-  useEffect(() => { void keys.status('github').then(value => { setHasToken(value); if (value) load() }).catch(() => setHasToken(false)) }, [])
-  return <section className="settings-group">
-    <h3>GitHub Models</h3>
-    <form className="form-grid" onSubmit={event => {
-      event.preventDefault()
-      const token = draft
-      setDraft('')
-      void keys.set(token, 'github').then(() => { setHasToken(true); setMessage('Saved in the system keychain.'); load() })
-        .catch(error => { setMessage(notSaved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) })
-    }}>
-      <label>GitHub token<SecretInput className="field" value={draft} onChange={event => setDraft(event.target.value)} placeholder={hasToken ? 'A token is saved. Paste a new one to replace it.' : 'github_pat_…'} autoComplete="off" spellCheck={false} /></label>
-      <div className="flex items-center gap-2">
-        <button className="text-btn primary" type="submit" disabled={!draft.trim()}>Save token</button>
-        {hasToken && <button className="text-btn" type="button" onClick={() => { void keys.set(null, 'github').then(() => { setHasToken(false); setMessage('Token removed.') }).catch(error => { setMessage(notRemoved(error)); void keys.status('github').then(setHasToken).catch(() => setHasToken(false)) }) }}>Remove token</button>}
-        <span className="help">{message || (hasToken ? 'A token is saved.' : 'github.com → Settings → Developer settings → Fine-grained tokens, with the “Models: read” permission.')}</span>
-      </div>
-    </form>
-    <div className="setting-row"><span className="setting-text"><span>Model</span><small>Models marked “tools” can act as the agent (edit files, run commands); others answer questions. Copilot plans get higher limits.</small></span>
-      <select className="field" style={{ width: 240 }} value={settings.githubModel} onChange={event => update({ githubModel: event.target.value })}>
-        {!models.some(model => model.id === settings.githubModel) && <option value={settings.githubModel}>{settings.githubModel}</option>}
-        {models.map(model => <option key={model.id} value={model.id}>{model.name}{model.publisher ? ' · ' + model.publisher : ''}{model.tools ? ' · tools' : ''}</option>)}
-      </select></div>
-  </section>
-}
-
 const providerChoices = [{ value: 'anthropic', label: 'Claude (Anthropic)' }, { value: 'openai', label: 'OpenAI' }, { value: 'gemini', label: 'Gemini (Google)' }, { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'kimi', label: 'Kimi (Moonshot)' }, { value: 'github', label: 'GitHub Models' }, { value: 'ollama', label: 'Ollama (this computer)' }] as const
+  { value: 'kimi', label: 'Kimi (Moonshot)' }, { value: 'ollama', label: 'Ollama (this computer)' }] as const
 
 /** A key and a model for OpenAI, Gemini, DeepSeek or Kimi (all speak the same chat API). */
-function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider, 'github'> }) {
+function CompatibleSettings({ provider }: { provider: CompatibleProvider }) {
   const { settings, update } = useSettings()
   const info = compatible[provider]
   const [hasKey, setHasKey] = useState<boolean | null>(null)
   const [draft, setDraft] = useState('')
   const [message, setMessage] = useState('')
   const [models, setModels] = useState<string[]>(info.models)
-  const model = settings.compatModels[provider] || info.models[0]
+  const model = currentModel(provider, settings.compatModels[provider]) || info.models[0]
   const load = () => { void keys.status(provider).then(saved => saved ? compatModels(provider).then(list => { if (list.length) setModels(list) }) : undefined).catch(error => setMessage(String(error instanceof Error ? error.message : error))) }
   useEffect(() => { void keys.status(provider).then(value => { setHasKey(value); if (value) load() }).catch(() => setHasKey(false)) }, [provider])
   return <section className="settings-group">
@@ -981,7 +873,7 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
       </div>
     </form>
     <div className="setting-row"><span className="setting-text"><span>Model</span><small>{hasKey ? 'The models this key can use.' : 'Save a key to see every model it can use.'}</small></span>
-      <select className="field" style={{ width: 240 }} value={model} onChange={event => update({ compatModels: { ...settings.compatModels, [provider]: event.target.value } })}>
+      <select className="field" style={{ width: 240 }} aria-label="Model" value={model} onChange={event => update({ compatModels: { ...settings.compatModels, [provider]: event.target.value } })}>
         {!models.includes(model) && <option value={model}>{model}</option>}
         {models.map(item => <option key={item} value={item}>{item}</option>)}
       </select></div>
@@ -992,29 +884,29 @@ function CompatibleSettings({ provider }: { provider: Exclude<CompatibleProvider
 function InlineSuggestionSettings({ ollama }: { ollama: string[] | null }) {
   const { settings, update } = useSettings()
   const provider = settings.aiCompleteProvider
+  const model = currentModel(provider, settings.aiCompleteModel)
   // With a key saved for OpenAI, Gemini, DeepSeek or Kimi, list the models that key can use.
   const [fetched, setFetched] = useState<{ provider: string; models: string[] } | null>(null)
   useEffect(() => {
-    if (!isCompatible(provider) || provider === 'github') return
+    if (!isCompatible(provider)) return
     let live = true
     void keys.status(provider).then(saved => saved ? compatModels(provider) : []).then(models => { if (live && models.length) setFetched({ provider, models }) }).catch(() => {})
     return () => { live = false }
   }, [provider])
   const choices = provider === 'anthropic' ? claudeModels.map(model => ({ id: model.id, label: model.label + (model.id.includes('haiku') ? ' (fastest)' : '') }))
-    : provider === 'github' ? githubFallbackModels.map(model => ({ id: model.id, label: model.name + ' · ' + model.publisher }))
     : isCompatible(provider) ? (fetched?.provider === provider ? fetched.models : compatible[provider].models).map(name => ({ id: name, label: name + (name === compatible[provider].fast ? ' (fast)' : '') }))
     : (ollama ?? []).map(name => ({ id: name, label: name }))
   return <section className="settings-group">
     <h3>Inline suggestions</h3>
     <Toggle label="Suggest code as you type (AI)" description="Grey text appears after the caret, from a whole line to a whole function. Tab accepts it, Esc dismisses it. Word suggestions work without this." checked={settings.aiComplete} onChange={value => update({ aiComplete: value })} />
-    <div className="setting-row"><span className="setting-text"><span>Suggestions come from</span><small>Uses the key or token saved above. Ollama works offline; coding models such as qwen2.5-coder fill in the middle of code best.</small></span>
+    <div className="setting-row"><span className="setting-text"><span>Suggestions come from</span><small>Uses the key saved above. Ollama works offline; coding models such as qwen2.5-coder fill in the middle of code best.</small></span>
       <select className="field" style={{ width: 200 }} aria-label="Suggestion provider" value={provider} onChange={event => {
         const value = event.target.value as typeof provider
-        update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : value === 'github' ? 'openai/gpt-4.1-mini' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
+        update({ aiCompleteProvider: value, aiCompleteModel: value === 'anthropic' ? 'claude-haiku-5-5' : isCompatible(value) ? compatible[value].fast : (ollama?.[0] ?? '') })
       }}>{providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></div>
     <div className="setting-row"><span className="setting-text"><span>Suggestion model</span><small>Smaller models answer faster, which matters more here than in chat.</small></span>
-      <select className="field" style={{ width: 240 }} value={settings.aiCompleteModel} onChange={event => update({ aiCompleteModel: event.target.value })}>
-        {!choices.some(choice => choice.id === settings.aiCompleteModel) && <option value={settings.aiCompleteModel}>{settings.aiCompleteModel || 'Choose a model'}</option>}
+      <select className="field" style={{ width: 240 }} aria-label="Suggestion model" value={model} onChange={event => update({ aiCompleteModel: event.target.value })}>
+        {!choices.some(choice => choice.id === model) && <option value={model}>{model || 'Choose a model'}</option>}
         {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
       </select></div>
   </section>
@@ -1043,19 +935,50 @@ function GitSettings() {
 /** A Client ID built into Still for browser sign-in (empty: set your own under Settings → Git and GitHub). */
 const builtInGithubClientId = ''
 
+type Account = { login: string; name: string; email: string }
+/** Where Still keeps the sign-in when git has no password store: until it closes, or in a plain text file. */
+type Keep = 'session' | 'file'
+
+const accountKey = 'still.githubAccount'
+/** Who is signed in, for the settings page. One kept only until Still closes is forgotten with it. */
+function savedAccount(): Account | null {
+  try { return JSON.parse(sessionStorage.getItem(accountKey) || localStorage.getItem(accountKey) || 'null') } catch { return null }
+}
+function saveAccount(account: Account | null, keep: Keep | null) {
+  try {
+    sessionStorage.removeItem(accountKey); localStorage.removeItem(accountKey)
+    if (account) (keep === 'session' ? sessionStorage : localStorage).setItem(accountKey, JSON.stringify(account))
+  } catch { /* storage unavailable */ }
+}
+
 export function GithubAccount() {
-  const [identity, setIdentity] = useState<{ name: string; email: string; helper: string } | null>(null)
+  const [identity, setIdentity] = useState<{ name: string; email: string; everywhere: boolean } | null>(null)
+  const [signs, setSigns] = useState(false)
+  /** The question where to keep the sign-in, while it's open. */
+  const [asking, setAsking] = useState<((keep: Keep | null) => void) | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessageState] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const setMessage = (text: string, tone: 'ok' | 'error' = 'ok') => setMessageState(text ? { tone, text } : null)
-  const [account, setAccount] = useState<{ login: string; name: string; email: string } | null>(() => { try { return JSON.parse(localStorage.getItem('still.githubAccount') || 'null') } catch { return null } })
-  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; helper: string }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
+  const [account, setAccount] = useState(savedAccount)
+  const refresh = () => { if (desktop) void invoke<{ name: string; email: string; everywhere: boolean }>('git_identity').then(setIdentity).catch(() => setIdentity(null)) }
   useEffect(refresh, [])
   const { settings, update } = useSettings()
   const [device, setDevice] = useState<{ code: string; url: string } | null>(null)
   const cancelled = useRef(false)
   useEffect(() => () => { cancelled.current = true }, [])
+  /** Asks where to keep the sign-in if git has no password store. Null: git keeps it; false: they cancelled. */
+  async function whereToKeep(): Promise<Keep | null | false> {
+    if (!await invoke<boolean>('github_sign_in_asks')) return null
+    const keep = await new Promise<Keep | null>(resolve => setAsking(() => resolve))
+    setAsking(null)
+    return keep ?? false
+  }
+  async function useEverywhere(everywhere: boolean) {
+    if (busy || everywhere === identity?.everywhere) return
+    setBusy(true); setMessage('')
+    try { await invoke('git_identity_everywhere', { everywhere }) } catch (error) { setMessage(String(error), 'error') } finally { setBusy(false); refresh() }
+  }
   /** Signs in through the browser (GitHub's device flow): a short code to approve at github.com/login/device.
    *  On desktop the exchange happens in Rust: the device code and the access token never reach this page. */
   async function browserSignIn() {
@@ -1064,6 +987,8 @@ export function GithubAccount() {
     setBusy(true); setMessage(''); cancelled.current = false
     let flow = ''
     try {
+      const keep = await whereToKeep()
+      if (keep === false || cancelled.current) return
       const start = await invoke<{ id: string; userCode: string; verificationUri: string; interval: number; expiresIn: number }>('github_device_start', { clientId })
       flow = start.id
       setDevice({ code: start.userCode, url: start.verificationUri })
@@ -1074,8 +999,8 @@ export function GithubAccount() {
       while (!cancelled.current && Date.now() < until) {
         await new Promise(done => setTimeout(done, wait * 1000))
         if (cancelled.current) return
-        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: { login: string; name: string; email: string } }>('github_device_poll', { id: flow })
-        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account); return }
+        const answer = await invoke<{ state: 'pending' | 'slow_down' | 'done' | 'denied' | 'expired'; interval?: number; account?: Account }>('github_device_poll', { id: flow, keep })
+        if (answer.state === 'done' && answer.account) { flow = ''; setDevice(null); signedIn(answer.account, keep); return }
         if (answer.state === 'pending') continue
         if (answer.state === 'slow_down') { wait = (answer.interval ?? wait) + 5; continue }
         flow = ''
@@ -1088,10 +1013,10 @@ export function GithubAccount() {
     }
   }
   /** After either sign-in: remember who is signed in (not the token, which git keeps). */
-  function signedIn(signed: { login: string; name: string; email: string }) {
+  function signedIn(signed: Account, keep: Keep | null) {
     setAccount(signed)
-    try { localStorage.setItem('still.githubAccount', JSON.stringify(signed)) } catch { /* storage unavailable */ }
-    setMessage('Signed in. New commits are made as ' + signed.name + ' <' + signed.email + '>, and pushes to GitHub use this token.')
+    saveAccount(signed, keep)
+    setMessage(keep === 'session' ? 'Signed in until you close Still.' : 'Signed in.')
     refresh()
   }
   /** Signs in with a pasted token: checked with GitHub in Rust and kept by git; it isn't sent back here. */
@@ -1100,7 +1025,9 @@ export function GithubAccount() {
     if (!token) return
     setBusy(true); setMessage('')
     try {
-      signedIn(await invoke<{ login: string; name: string; email: string }>('github_sign_in_token', { token }))
+      const keep = await whereToKeep()
+      if (keep === false) return
+      signedIn(await invoke<Account>('github_sign_in_token', { token, keep }), keep)
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error), 'error'); throw error } finally {
       // Cleared on every outcome: a rejected or failed token doesn't stay in the form.
       setDraft(''); setBusy(false)
@@ -1108,15 +1035,15 @@ export function GithubAccount() {
   }
   async function signOut() {
     setBusy(true)
-    try { await invoke('github_account_clear'); setAccount(null); localStorage.removeItem('still.githubAccount'); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
+    try { await invoke('github_account_clear'); setAccount(null); saveAccount(null, null); setMessage('Signed out. Git no longer keeps the token; your commit name and email are unchanged.') }
     catch (error) { setMessage(String(error), 'error') } finally { setBusy(false) }
   }
   return <section className="settings-group">
     <h3>GitHub account</h3>
-    <p className="help mb-3">Sign git in to your GitHub account so commits show up as yours on GitHub, pushes don't ask for a password, and Pull requests can read private repositories and post replies.
-      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>
+    {!account && <p className="help mb-3">Sign in so commits show up as yours on GitHub, pushes don’t ask for a password, and Pull requests can read private repositories and post replies.
+      {identity && (identity.name || identity.email) ? <> Commits are made as <b>{identity.name || '(no name)'}</b> &lt;{identity.email || 'no email'}&gt;.</> : desktop ? ' Git has no name or email set yet.' : ''}</p>}
     {account ? <div className="setting-row">
-      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;</small></span>
+      <span className="setting-text"><span>Signed in as {account.login}</span><small>{account.name} &lt;{account.email}&gt;. Pushes to GitHub don’t ask for a password.</small></span>
       <button className="text-btn" disabled={busy} onClick={() => { void signOut() }}>Sign out</button>
     </div> : <>
       <div className="setting-row">
@@ -1151,14 +1078,44 @@ export function GithubAccount() {
       </form>
     </>}
     {account && message && <p className={message.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={message.tone === 'error' ? 'alert' : 'status'}>{message.text}</p>}
-    {desktop && <SignedCommits login={account?.login ?? null} />}
+    {desktop && <SignedCommits login={account?.login ?? null} onSigns={setSigns} />}
+    {identity && (account || signs || identity.everywhere) && <div className="setting-row">
+      <span className="setting-text"><span>Use this name and signing for</span><small>{identity.everywhere
+        ? 'Every commit made with Git on this computer, also outside Still. Switching back puts your earlier Git settings back.'
+        : 'Only commits you make in Still, also in its terminal. Git in other programs keeps its own settings.'}</small></span>
+      <Segmented label="Use this name and signing for" value={identity.everywhere ? 'all' : 'still'} onChange={value => { void useEverywhere(value === 'all') }}
+        options={[{ value: 'still', label: 'Commits in Still' }, { value: 'all', label: 'All commits' }]} /></div>}
+    {asking && <KeepDialog onAnswer={asking} />}
   </section>
+}
+
+/** Asked on a computer where git has no password store (Linux without one): where the sign-in may be kept. */
+function KeepDialog({ onAnswer }: { onAnswer: (keep: Keep | null) => void }) {
+  const [keep, setKeep] = useState<Keep>('session')
+  const choices: { value: Keep; label: string; help: string }[] = [
+    { value: 'session', label: 'Until I close Still', help: 'You sign in again next time.' },
+    { value: 'file', label: 'In a plain text file', help: 'You stay signed in, but any program you run can read the token in ~/.git-credentials.' },
+  ]
+  return createPortal(<Modal title="Where should Still keep your sign-in?" className="keep-dialog" onClose={() => onAnswer(null)}>
+    <div className="sheet-body"><p className="help">This computer has no password store for Git to use, so Still can’t keep your GitHub token safely.</p>
+    <div role="radiogroup" aria-label="Where to keep the sign-in" onKeyDown={event => {
+      if (!event.key.startsWith('Arrow')) return
+      event.preventDefault()
+      const other = keep === 'session' ? 'file' : 'session'
+      setKeep(other)
+      event.currentTarget.querySelector<HTMLElement>(`[data-keep="${other}"]`)?.focus()
+    }}>
+      {choices.map(choice => <button key={choice.value} type="button" role="radio" aria-checked={keep === choice.value} tabIndex={keep === choice.value ? 0 : -1}
+        data-keep={choice.value} className="pick-row" onClick={() => setKeep(choice.value)}><i /><span><b>{choice.label}</b><small>{choice.help}</small></span></button>)}
+    </div>
+    <div className="sheet-actions"><button className="text-btn" onClick={() => onAnswer(null)}>Cancel</button><button className="text-btn primary" onClick={() => onAnswer(keep)}>Continue</button></div></div>
+  </Modal>, document.body)
 }
 
 /** Signs commits with an SSH key of Still's, so GitHub shows them as Verified. Each step is reported
  *  separately (key on this computer, added to GitHub, confirmed by GitHub's own list); "ready" only
  *  when GitHub confirms it. Only the public key is ever shown or copied. */
-function SignedCommits({ login }: { login: string | null }) {
+function SignedCommits({ login, onSigns }: { login: string | null; onSigns: (signs: boolean) => void }) {
   const [signing, setSigning] = useState<Signing | null>(null)
   const [busy, setBusy] = useState<'' | 'turning' | 'adding' | 'checking' | 'protecting'>('')
   const [error, setError] = useState('')
@@ -1183,16 +1140,17 @@ function SignedCommits({ login }: { login: string | null }) {
     const wasOn = Boolean(signing?.enabled)
     const result = await run('turning', () => invoke<Signing>('git_signing_set', { enable, title: 'Still', login }))
     // Only when Rust reports signing really on with a public key (an error returns null).
-    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: git now signs new commits with it.' })
+    if (enable && !wasOn && result?.enabled && result.publicKey.startsWith('ssh-')) setAction({ tone: 'ok', text: 'Signing key ready on this computer: new commits are signed with it.' })
   }
+  useEffect(() => onSigns(Boolean(signing?.enabled)), [signing?.enabled, onSigns])
   const view = describeSigning(signing, login)
   const protection = signing?.protection ?? ''
   const stepMark = { done: '✓', failed: '✗', 'not-yet': '○', unknown: '?' } as const
   const stepWord = { done: 'done', failed: 'not done', 'not-yet': 'not yet', unknown: 'not known' } as const
   return <>
-    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key (~/.ssh/still_signing), has git sign with it' + (login ? ', and adds it to your GitHub account.' : '; add it to your GitHub account as a signing key.')}
+    <Toggle label="Sign my commits" description={'Commits show as Verified on GitHub. Still makes a signing key for this' + (login ? ' and adds it to your account.' : '; add it to your GitHub account as a signing key.')}
       checked={Boolean(signing?.enabled)} onChange={value => { if (!busy) void turn(value) }} />
-    <p className="help">The key has no passphrase. It can sign commits but can't sign in or push.</p>
+    <p className="help">The key (~/.ssh/still_signing) has no passphrase. It can sign commits but can't sign in or push.</p>
     {busy && <p className="help" role="status">{busy === 'adding' ? 'Adding the key to GitHub, then checking…' : busy === 'checking' ? 'Checking GitHub…' : busy === 'turning' ? 'Working…' : 'Protecting the key file…'}</p>}
     {action && <p className={action.tone === 'error' ? 'form-notice is-error' : 'form-notice'} role={action.tone === 'error' ? 'alert' : 'status'}>{action.text}</p>}
     {signing?.enabled && protection === 'protected' && <p className="help" role="status">Only your account can read the key file.</p>}
@@ -1235,13 +1193,25 @@ function CopyButton({ text, onCopied, onFailed }: { text: string; onCopied?: () 
       .finally(() => { timer.current = window.setTimeout(() => setState('idle'), 1800) })
   }
   return <button className={'text-btn copy-btn' + (state === 'copied' ? ' is-copied' : state === 'failed' ? ' is-failed' : '')} onClick={copy} aria-live="polite">
-    {state === 'copied' ? <><Icon glyph={Check} size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><Icon glyph={Copy} size={13} /> Copy</>}
+    {state === 'copied' ? <><CopyIcon copied size={13} /> Copied</> : state === 'failed' ? 'Couldn’t copy' : <><CopyIcon copied={false} size={13} /> Copy</>}
   </button>
+}
+
+/** The same for a path, as an icon: a tick for a moment. */
+function CopyPath({ path }: { path: string }) {
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 1400)
+    return () => clearTimeout(timer)
+  }, [copied])
+  return <button type="button" className="icon-btn" title={copied ? 'Copied' : 'Copy path'} aria-label="Copy path" onClick={() => { void clipboard.write(path).then(() => setCopied(true)).catch(() => {}) }}><CopyIcon copied={copied} /></button>
 }
 
 function UpdateCheck() {
   const { settings, update } = useSettings()
   const [state, setState] = useState<'idle' | 'checking' | 'current' | 'error'>('idle')
+  const [problem, setProblem] = useState('')
   return <div className="mt-3">
     <div className="flex items-center gap-3">
       <button className="text-btn" disabled={state === 'checking'} onClick={() => {
@@ -1249,9 +1219,9 @@ function UpdateCheck() {
         void findUpdate().then(found => {
           if (found) { dispatchEvent(new CustomEvent('still-update', { detail: found })); setState('idle') }
           else setState('current')
-        }).catch(() => setState('error'))
+        }).catch(error => { setProblem(updateProblem(error)); setState('error') })
       }}>{state === 'checking' ? 'Checking…' : 'Check for updates'}</button>
-      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? "Couldn't reach GitHub. The repository needs to be public for updates." : ''}</span>
+      <span className="help">{state === 'current' ? 'You have the newest build.' : state === 'error' ? problem : ''}</span>
     </div>
     <Toggle label="Check for updates automatically" description="Looks for a newer build when Still starts and every few hours. Updates install only when you choose Restart to update." checked={settings.autoUpdate} onChange={value => update({ autoUpdate: value })} />
   </div>
@@ -1259,12 +1229,12 @@ function UpdateCheck() {
 
 const repository = 'https://github.com/Yuyao24/still-ide'
 
-function About({ notify }: { notify: (message: unknown) => void }) {
+function About({ notify }: { notify: Notify }) {
   const [paths, setPaths] = useState<AppPaths | null>(null)
   const [plan, setPlan] = useState<PlanItem[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [confirm, setConfirm] = useState('')
-  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify) }, [])
+  useEffect(() => { if (desktop) void home.paths().then(setPaths).catch(notify.fail) }, [])
   const grouped = useMemo(() => ({
     remove: plan?.filter(item => item.action === 'remove' || item.action === 'package') ?? [],
     keep: plan?.filter(item => item.action === 'keep') ?? [],
@@ -1272,7 +1242,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
   }), [plan])
   async function inspect() {
     setLoading(true)
-    try { setPlan(await home.uninstallPlan()) } catch (error) { notify(error) } finally { setLoading(false) }
+    try { setPlan(await home.uninstallPlan()) } catch (error) { notify.fail(error) } finally { setLoading(false) }
   }
   return <>
     <section className="settings-group">
@@ -1280,19 +1250,19 @@ function About({ notify }: { notify: (message: unknown) => void }) {
       <p className="help">A keyboard-centric editor for Python, Java and more, built with Tauri, Rust and React.</p>
       <p className="help mt-2"><a className="about-link" href={repository} onClick={event => {
         event.preventDefault()
-        if (desktop) void invoke('open_external', { url: repository }).catch(notify)
+        if (desktop) void invoke('open_external', { url: repository }).catch(notify.fail)
         else window.open(repository, '_blank', 'noopener')
       }}>Still on GitHub ↗</a> · source code, releases and issues</p>
       {desktop && <UpdateCheck />}
       {paths && <>
         <p className="settings-caption mt-4">Still keeps its own data here</p>
         {paths.directories.map(dir => <div key={dir} className="path-box mb-1"><span className="truncate flex-1 font-mono text-[11px]">{dir}</span>
-          <IconButton glyph={Copy} label="Copy path" onClick={() => { void navigator.clipboard.writeText(dir) }} /></div>)}
+          <CopyPath path={dir} /></div>)}
       </>}
     </section>
     <section className="settings-group danger-zone">
       <h3>Uninstall Still</h3>
-      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
+      <p className="help mb-3">Removes the app and everything it stored on this computer: settings, saved passwords and API keys, themes, saved servers, caches, web view storage, shortcuts and installer entries. Your projects folder and every project are left exactly where they are. Your SSH keys and ~/.ssh files are never touched.</p>
       {!desktop && <p className="help">Uninstalling is available in the desktop app. You can also run the scripts in the uninstall folder of the source code.</p>}
       {desktop && !plan && <button className="text-btn danger" onClick={() => { void inspect() }} disabled={loading}><Icon glyph={Trash2} size={13} />{loading ? 'Checking this computer…' : 'Review what will be removed…'}</button>}
       {plan && <div className="uninstall-plan">
@@ -1308,7 +1278,7 @@ function About({ notify }: { notify: (message: unknown) => void }) {
         <div className="flex gap-2 mt-2">
           <button className="text-btn" onClick={() => { setPlan(null); setConfirm('') }}>Cancel</button>
           <button className="text-btn primary danger" disabled={confirm.trim().toLowerCase() !== 'uninstall'}
-            onClick={() => { void home.uninstall(confirm).catch(notify) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
+            onClick={() => { void home.uninstall(confirm).catch(notify.fail) }}><Icon glyph={Trash2} size={13} />Quit and uninstall</button>
         </div>
         <p className="help mt-2">Still closes, finishes removing itself in the background, and shows a notification when done.</p>
       </div>}

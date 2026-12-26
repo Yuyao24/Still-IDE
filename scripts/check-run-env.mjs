@@ -114,6 +114,25 @@ await check('resolving sends the old settings read fresh, and records the revisi
   const unread = new Store(); unread.throwReads = true
   assert(m.evidence(unread).highWater === null && m.evidence(unread).keys.length === 0, 'an unreadable mark is no evidence')
   assert(!m.evidence(new Store()).priorUse, 'fresh install')
+  assert(m.evidence(new Store({ [m.HW_PREFIX + 'w']: '{broken' })).priorUse, 'a mark that can’t be read may have been about a real record')
+})
+
+await check('a new installation that never saved variables has no evidence of earlier use (F-133)', () => {
+  const storage = new Store()
+  // Opening any project writes its (empty) program arguments, and Rust's first answer is about a record
+  // that is only in memory.
+  m.writeArgs(storage, local, {})
+  m.rememberRevision(storage, { lineage: 'L0', seq: 0, sum: 'e', predecessors: [] })
+  let ev = m.evidence(storage)
+  assert(!ev.priorUse && ev.keys.length === 0 && ev.highWater === null, 'nothing remembered: ' + JSON.stringify(ev))
+  // What versions up to 0.9.46 left behind.
+  storage.setItem(m.HW_PREFIX + 'old', JSON.stringify({ lineage: 'L0', seq: 0, sum: 'e', retired: [], at: 1 }))
+  ev = m.evidence(storage)
+  assert(!ev.priorUse && ev.keys.length === 0, 'an old key for an unwritten record is ignored: ' + JSON.stringify(ev))
+  // A record that was written still counts.
+  m.rememberRevision(storage, { lineage: 'L1', seq: 1, sum: 's', predecessors: [] })
+  ev = m.evidence(storage)
+  assert(ev.priorUse && ev.keys.length === 1 && ev.keys[0].lineage === 'L1', 'a written record is evidence')
 })
 
 await check('the shared revision vectors: remembered revisions give exactly the expected key', () => {

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import {
   ArrowDownToLine, ArrowUpFromLine, Box, Braces, ChevronDown, ChevronRight, CircleAlert, CodeXml, FilePlus2, Folder, FolderOpen, FolderPlus,
   GitBranch, GitCommitHorizontal, GitPullRequestArrow, History, Minus, Package, Plus, RefreshCw, Search, Server, Undo2, type LucideIcon,
 } from 'lucide-react'
-import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, desktop, fileName, history as gitHistory, parentPath } from './bridge'
+import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, count, desktop, fileName, history as gitHistory, parentPath } from './bridge'
 import { FileIcon, Icon, IconButton, SpinButton, useExitAnimation } from './ui'
+import { bestFiles, score, type Finder } from './fileFinder'
 import { stillFileHint } from './sensitive'
 import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
 
@@ -112,8 +113,45 @@ export function Explorer(props: ExplorerProps) {
     window.addEventListener('pointerup', up)
     window.addEventListener('keydown', key, true)
   }
+  // ---- The keyboard: one Tab stop, the arrow keys move and open, letters go to a name ----
+  const tree = useRef<HTMLDivElement>(null)
+  const [stop, setStop] = useState<string | null>(null)
+  /** The row with the focus, so the next one can take over if its file goes away. */
+  const held = useRef<{ row: HTMLElement; at: number } | null>(null)
+  const typed = useRef({ text: '', at: 0 })
+  const treeRows = () => [...tree.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []]
+  const shows = (path: string) => { for (let folder = parentPath(path); folder; folder = parentPath(folder)) if (!props.expanded.has(folder)) return false; return rootOpen && Boolean(props.directories[parentPath(path)]?.some(item => item.path === path)) }
+  const tabStop = stop !== null && (stop === '' || shows(stop)) ? stop : props.active && shows(props.active) ? props.active : ''
+  useLayoutEffect(() => {
+    if (!held.current || held.current.row.isConnected || document.activeElement !== document.body) return
+    const list = treeRows()
+    list[Math.min(held.current.at, list.length - 1)]?.focus()
+  }, [props.directories, props.expanded])
+  function treeKey(event: React.KeyboardEvent) {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+    const list = treeRows()
+    const at = list.indexOf((event.target as Element).closest('[role="treeitem"]') as HTMLElement)
+    if (at < 0) return
+    const row = list[at], open = row.getAttribute('aria-expanded'), level = (item?: HTMLElement) => Number(item?.getAttribute('aria-level') ?? 0)
+    const go = (item?: HTMLElement) => { event.preventDefault(); item?.focus() }
+    if (event.key === 'ArrowDown') go(list[at + 1])
+    else if (event.key === 'ArrowUp') go(list[at - 1])
+    else if (event.key === 'Home') go(list[0])
+    else if (event.key === 'End') go(list.at(-1))
+    else if (event.key === 'ArrowRight') { if (open === 'false') { event.preventDefault(); row.click() } else go(level(list[at + 1]) > level(row) ? list[at + 1] : undefined) }
+    else if (event.key === 'ArrowLeft') { if (open === 'true') { event.preventDefault(); row.click() } else go(list.slice(0, at).filter(item => level(item) < level(row)).at(-1)) }
+    else if (event.key.length === 1 && event.key !== ' ') {
+      const now = Date.now(), before = now - typed.current.at < 700 ? typed.current.text : ''
+      const text = before + event.key.toLowerCase()
+      typed.current = { text, at: now }
+      // The same letter again goes on to the next name that starts with it.
+      const same = [...text].every(letter => letter === text[0]), word = same ? text[0] : text
+      const from = same ? at + 1 : at
+      go([...list.slice(from), ...list.slice(0, from)].find(item => item.dataset.name?.toLowerCase().startsWith(word)))
+    }
+  }
   function rows(path: string, depth: number) {
-    return props.directories[path]?.map((item): React.ReactNode => {
+    return props.directories[path]?.map((item, index, all): React.ReactNode => {
       const expanded = props.expanded.has(item.path)
       const change = changes.get(item.path)
       const mark = change?.worktree === '?' ? 'U' : (change?.worktree.trim() || change?.index.trim())
@@ -123,8 +161,10 @@ export function Explorer(props: ExplorerProps) {
           data-folder={item.directory ? item.path : parentPath(item.path)} data-folder-row={item.directory ? item.path : undefined}
           onPointerDown={event => rowPointerDown(event, item)}
           onClickCapture={event => { if (suppressClick.current) { event.preventDefault(); event.stopPropagation() } }}
+          role="treeitem" aria-level={depth + 2} aria-posinset={index + 1} aria-setsize={all.length} tabIndex={tabStop === item.path ? 0 : -1} data-name={item.name}
           aria-expanded={item.directory ? expanded : undefined}
-          aria-current={props.active === item.path ? 'true' : undefined}
+          aria-selected={props.active === item.path}
+          onFocus={event => { setStop(item.path); held.current = { row: event.currentTarget, at: treeRows().indexOf(event.currentTarget) } }} onBlur={() => { held.current = null }}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, item) }}
           onKeyDown={event => props.onKey(event, item)}
           onClick={() => item.directory ? props.onExpand(item.path) : props.onOpen(item.path)}>
@@ -142,7 +182,7 @@ export function Explorer(props: ExplorerProps) {
 
   return <>
     <div className="side-head">
-      <h2 className="section-label">Explorer</h2>
+      <h2 className="section-label">Files</h2>
       <div className="flex items-center gap-0.5">
         <IconButton glyph={FilePlus2} label="New file" onClick={props.onNew} disabled={!props.workspace} />
         <IconButton glyph={FolderPlus} label="New folder" onClick={props.onNewFolder} disabled={!props.workspace || (!desktop && !props.workspace.remote)} />
@@ -152,12 +192,14 @@ export function Explorer(props: ExplorerProps) {
     </div>
     <div className="tree-scroll" onContextMenu={event => { if (event.target === event.currentTarget) { event.preventDefault(); props.onContext(event, null) } }}>
       {props.workspace && <>
-        <button className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => setRootOpen(open => !open)} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
+        <div ref={tree} role="tree" aria-label="Files" onKeyDown={treeKey}>
+        <button role="treeitem" aria-level={1} aria-posinset={1} aria-setsize={1} aria-selected={false} tabIndex={tabStop === '' ? 0 : -1} data-name={props.workspace.name} onFocus={() => setStop('')} className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => setRootOpen(open => !open)} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, null) }}>
           <Icon glyph={rootOpen ? ChevronDown : ChevronRight} size={12} /><Icon glyph={props.workspace.remote ? Server : Folder} className="project-folder" />
           <span className="truncate">{props.workspace.name}</span>
         </button>
         {rootOpen && rows('', 0)}
+        </div>
         {drag && <div className="tree-drag-ghost" style={{ left: drag.x + 12, top: drag.y + 10 }}>
           {drag.entry.name}{drag.folder !== null ? <span> → {drag.folder ? drag.folder.split('/').at(-1) : props.workspace.name}</span> : null}
         </div>}
@@ -186,6 +228,8 @@ interface GitProps {
   onStage: (change: Change, index: boolean) => void
   onStageAll: (unstage: boolean) => void
   onDiscard: (change: Change) => void
+  /** Right-click on a changed file. */
+  onContext: (event: MouseEvent, change: Change, index: boolean) => void
   onAction: (action: 'commit' | 'pull' | 'push' | 'fetch') => void
   onBranch: (event: MouseEvent) => void
   onInit: () => void
@@ -218,7 +262,7 @@ export function SourceControl(props: GitProps) {
         label={index ? 'Unstage all' : 'Stage all'} disabled={props.busy} onClick={() => props.onStageAll(index)} />}{changes.length}</span></h3>
       {changes.length ? changes.map(change => {
         const code = (index ? change.index : change.worktree).trim()
-        return <div className="panel-row" key={change.path}>
+        return <div className="panel-row" key={change.path} onContextMenu={event => { event.preventDefault(); props.onContext(event, change, index) }}>
           <button className="panel-row-main" onClick={() => props.onDiff(change, index)} title={'View diff for ' + change.path}>
             <FileIcon path={change.path} size={13} /><span>{fileName(change.path)}</span>
             <span className="help">{parentPath(change.path)}</span>
@@ -233,7 +277,7 @@ export function SourceControl(props: GitProps) {
     </section>
   }
   return <>
-    <div className="side-head"><h2 className="section-label">Source Control</h2>
+    <div className="side-head"><h2 className="section-label">Git</h2>
       <div className="flex items-center gap-0.5">
         {props.status.branch && <IconButton glyph={GitPullRequestArrow} label="Fetch from remotes" disabled={props.busy} onClick={() => props.onAction('fetch')} />}
         <SpinButton glyph={RefreshCw} label="Refresh Git status" onClick={props.onRefresh} />
@@ -373,22 +417,24 @@ export interface PaletteItem {
   action: () => void
 }
 
-function score(term: string, candidate: string) {
-  const text = candidate.toLowerCase()
-  if (!term) return 0
-  const exact = text.indexOf(term)
-  if (exact >= 0) return exact
-  let offset = 0
-  for (const character of term) {
-    offset = text.indexOf(character, offset) + 1
-    if (!offset) return Infinity
-  }
-  return 100 + offset
+interface PaletteProps {
+  commands: PaletteItem[]
+  files: Entry[]
+  /** What Quick open finds beyond `files`, in a large project. */
+  finder: Finder
+  onMore: () => void
+  onOpen: (path: string) => void
+  start: string
+  onClose: () => void
+  symbols?: (query: string) => Promise<PaletteItem[]>
 }
 
-export function Palette({ commands, files, start, onClose, symbols }: { commands: PaletteItem[]; files: PaletteItem[]; start: string; onClose: () => void; symbols?: (query: string) => Promise<PaletteItem[]> }) {
+export function Palette({ commands, files, finder, onMore, onOpen, start, onClose, symbols }: PaletteProps) {
   const [query, setQuery] = useState(start)
-  const [index, setIndex] = useState(0)
+  // The chosen row, by name: files that join the list later must not move the choice to another one.
+  const [picked, setPicked] = useState<string | null>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const more = useRef<HTMLButtonElement>(null)
   const active = useRef<HTMLButtonElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   useExitAnimation(backdrop, 140)
@@ -408,8 +454,13 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
     .filter(item => item.score < Infinity).sort((a, b) => a.score - b.score).slice(0, 70).map(({ item }) => item)
   const symbolMatches = onlySymbols ? found?.items ?? [] : []
   const commandMatches = onlySymbols ? [] : filtered(commands)
-  const fileMatches = onlyCommands || onlySymbols ? [] : filtered(files)
+  const onlyFiles = !onlyCommands && !onlySymbols
+  const paths = useMemo(() => files.map(file => file.path).concat(finder.files), [files, finder.files])
+  const best = useMemo(() => onlyFiles ? bestFiles(paths, term, 70) : [], [paths, term, onlyFiles])
+  const fileMatches: PaletteItem[] = best.map(path => ({ id: path, label: fileName(path), detail: parentPath(path), path, action: () => onOpen(path) }))
   const items = onlySymbols ? symbolMatches : onlyCommands ? commandMatches : fileMatches.concat(commandMatches)
+  const nameOf = (item: PaletteItem) => (item.path ? 'file ' : 'command ') + item.id
+  const index = Math.max(0, items.findIndex(item => nameOf(item) === picked))
   useEffect(() => { active.current?.scrollIntoView({ block: 'nearest' }) }, [index])
   function choose(item: PaletteItem) {
     onClose()
@@ -421,7 +472,7 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
       {values.map((item, number) => {
         const selected = offset + number === index
         return <button id={'palette-option-' + (offset + number)} key={item.id} ref={selected ? active : undefined} className={'palette-result' + (selected ? ' is-selected' : '')}
-          onMouseMove={() => setIndex(offset + number)} onClick={() => choose(item)} role="option" aria-selected={selected} tabIndex={-1}>
+          onMouseMove={() => setPicked(nameOf(item))} onClick={() => choose(item)} role="option" aria-selected={selected} tabIndex={-1}>
           {item.path ? <FileIcon path={item.path} /> : item.icon && <Icon glyph={item.icon} />}
           <span className="shrink-0">{item.label}</span>
           {item.detail && <small>{item.detail}</small>}
@@ -434,24 +485,34 @@ export function Palette({ commands, files, start, onClose, symbols }: { commands
     <section className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
       <div className="palette-input">
         <Icon glyph={Search} size={17} />
-        <input autoFocus spellCheck={false} placeholder="Type a file name or command…" value={query} onChange={event => { setQuery(event.target.value); setIndex(0) }}
+        <input ref={input} autoFocus spellCheck={false} placeholder="Type a file name or command…" value={query} onChange={event => { setQuery(event.target.value); setPicked(null) }}
           role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="palette-results" aria-label="Search files and commands"
           aria-activedescendant={items[index] ? 'palette-option-' + index : undefined}
           onKeyDown={event => {
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-              event.preventDefault(); if (items.length) setIndex(value => (value + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length)
+              event.preventDefault(); if (items.length) setPicked(nameOf(items[(index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]))
             } else if (event.key === 'Enter' && items[index]) {
               event.preventDefault(); choose(items[index])
             } else if (event.key === 'Escape') onClose()
-            else if (event.key === 'Tab') event.preventDefault()
+            else if (event.key === 'Tab') { event.preventDefault(); more.current?.focus() }
           }} />
         <button onClick={onClose} title="Close palette" tabIndex={-1}><kbd>Esc</kbd></button>
       </div>
-      <div id="palette-results" className="palette-results" role="listbox">
-        {rows(symbolMatches, 'Symbols', 0)}
-        {rows(fileMatches, 'Files', 0)}
-        {rows(commandMatches, 'Commands', fileMatches.length)}
-        {!items.length && <p className="help p-3">{onlySymbols ? (!term ? 'Type the name of a function, class or variable.' : found?.query === term ? 'No symbols match.' : 'Searching…') : 'No matching files or commands.'}</p>}
+      <div className="palette-results">
+        <div id="palette-results" role="listbox" aria-label="Results">
+          {rows(symbolMatches, 'Symbols', 0)}
+          {rows(fileMatches, 'Files', 0)}
+          {rows(commandMatches, 'Commands', fileMatches.length)}
+        </div>
+        {!items.length && !(onlyFiles && finder.state === 'looking') && <p className="help p-3">{onlySymbols ? (!term ? 'Type the name of a function, class or variable.' : found?.query === term ? 'No symbols match.' : 'Searching…') : 'No matching files or commands.'}</p>}
+        {onlyFiles && finder.state !== 'done' && <p className="more-note" role="status">
+          {finder.state === 'looking' ? 'Looking through the rest of this project…' : <>
+            {finder.state === 'stopped' ? `Looked through the first ${count(finder.looked)} files.` : 'Couldn’t look through the rest of this project.'}
+            <button ref={more} type="button" className="more-link" onClick={() => { input.current?.focus(); onMore() }}
+              onKeyDown={event => { if (event.key === 'Tab') { event.preventDefault(); input.current?.focus() } else if (event.key === 'Escape') onClose() }}>
+              {finder.state === 'stopped' ? 'Keep looking' : 'Try again'}</button>
+          </>}
+        </p>}
       </div>
       <div className="palette-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> Navigate <kbd className="ml-2">↵</kbd> Open</span><span><kbd>&gt;</kbd> Commands <kbd className="ml-2">#</kbd> Symbols</span></div>
     </section>

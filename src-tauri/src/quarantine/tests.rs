@@ -96,12 +96,12 @@ fn history_skips_protected_files() {
     for name in [".env", "config/.env.local", "id_rsa", "certs/server.pem", ".ssh/config", ".still-backup-app.py", "app.py.still-123"] {
         s.file(name, "secret");
         assert!(!history::save_in(&base, &s.root(), name, "secret", false).unwrap(), "{name} is protected by name");
-        assert!(!exists(&s.history_dir(&history::mangle(name))), "{name}: no history folder");
+        assert!(!exists(&s.history_dir(&history::key(name))) && !exists(&s.history_dir(&history::mangle(name))), "{name}: no history folder");
     }
     // The tab was judged protected at some point: nothing kept, whatever the file is called now.
     s.file("notes.txt", "hello");
     assert!(!history::save_in(&base, &s.root(), "notes.txt", "hello", true).unwrap());
-    assert!(!exists(&s.history_dir("notes.txt")));
+    assert!(!exists(&s.history_dir(&history::key("notes.txt"))));
     // A project folder that can't be found: the check fails, so nothing is kept.
     assert!(!history::save_in(&base, &s.dir.join("missing").to_string_lossy(), "notes.txt", "hello", false).unwrap());
 }
@@ -120,21 +120,40 @@ fn history_skips_links_to_protected_files() {
 }
 
 #[test]
+fn history_copies_saved_in_the_same_millisecond_are_all_kept_newest_first() {
+    let s = Scratch::new("hist-burst");
+    let base = s.data().join("history");
+    s.file("n.ipynb", "0");
+    // Far faster than one per millisecond: each copy must still get its own file.
+    let texts: Vec<String> = (0..20).map(|index| format!("version {index}")).collect();
+    for text in &texts {
+        assert!(history::save_in(&base, &s.root(), "n.ipynb", text, false).unwrap());
+    }
+    let listed = history::list_in(&base, &s.root(), "n.ipynb").unwrap();
+    assert_eq!(listed.len(), texts.len());
+    let newest: Vec<String> = listed.iter().map(|version| {
+        let id = serde_json::to_value(version).unwrap()["id"].as_str().unwrap().to_owned();
+        history::read_in(&base, &s.root(), "n.ipynb", &id).unwrap()
+    }).collect();
+    let expected: Vec<String> = texts.iter().rev().cloned().collect();
+    assert_eq!(newest, expected, "newest first, none replaced");
+}
+
+#[test]
 fn history_keeps_ordinary_files_privately_with_meta() {
     let s = Scratch::new("hist-ok");
     let base = s.data().join("history");
     s.file("src/app.py", "print(1)");
     assert!(history::save_in(&base, &s.root(), "src/app.py", "print(1)", false).unwrap());
     assert!(!history::save_in(&base, &s.root(), "src/app.py", "print(1)", false).unwrap(), "same as the newest copy");
-    let dir = s.history_dir("src~app.py");
+    let dir = s.history_dir(&history::key("src/app.py"));
     assert_eq!(version_texts(&dir), vec!["print(1)"]);
     assert_eq!(read_meta(&dir), Some((s.root(), vec!["src/app.py".to_owned()])));
-    // A file literally called src~app.py shares the folder; the meta records both.
+    // A file literally called src~app.py has its own folder.
     s.file("src~app.py", "other");
     assert!(history::save_in(&base, &s.root(), "src~app.py", "other", false).unwrap());
-    assert_eq!(read_meta(&dir).unwrap().1, vec!["src/app.py".to_owned(), "src~app.py".to_owned()]);
-    let listed = history::list_in(&base, &s.root(), "src/app.py").unwrap();
-    assert_eq!(listed.len(), 2);
+    assert_eq!(read_meta(&dir).unwrap().1, vec!["src/app.py".to_owned()]);
+    assert_eq!(version_texts(&dir), vec!["print(1)"]);
     #[cfg(unix)]
     {
         assert_eq!(mode(&base), 0o700);
@@ -142,6 +161,427 @@ fn history_keeps_ordinary_files_privately_with_meta() {
         assert_eq!(mode(&dir), 0o700);
         for entry in fs::read_dir(&dir).unwrap().flatten() { assert_eq!(mode(&entry.path()), 0o600, "{:?}", entry.path()) }
     }
+}
+
+/// The texts local history offers for a file, newest first.
+fn offered(s: &Scratch, path: &str) -> Vec<String> {
+    let base = s.data().join("history");
+    history::list_in(&base, &s.root(), path).unwrap().iter().map(|version| {
+        let id = serde_json::to_value(version).unwrap()["id"].as_str().unwrap().to_owned();
+        history::read_in(&base, &s.root(), path, &id).unwrap()
+    }).collect()
+}
+
+#[test]
+fn history_never_mixes_files_with_similar_names() {
+    let s = Scratch::new("hist-mix");
+    let base = s.data().join("history");
+    // Names like these used to share a folder.
+    let names = ["报告甲.md", "报告乙.md", "笔记.md", "日记.md", "a b.txt", "a~b.txt", "a@b.txt", "src/app.py", "src~app.py", "src app.py", "é.txt", "è.txt"];
+    for name in names { s.file(name, "x") }
+    for round in ["first", "second"] {
+        for name in names { assert!(history::save_in(&base, &s.root(), name, &format!("{round} {name}"), false).unwrap(), "{name}") }
+    }
+    for name in names { assert_eq!(offered(&s, name), [format!("second {name}"), format!("first {name}")]) }
+    // A version of one file can't be read through another (both may have one from the same millisecond).
+    let id = serde_json::to_value(&history::list_in(&base, &s.root(), "报告甲.md").unwrap()[0]).unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(history::read_in(&base, &s.root(), "报告乙.md", &id).map_or(true, |text| text.ends_with("报告乙.md")));
+}
+
+#[test]
+fn history_is_kept_for_long_paths() {
+    // Together longer than a folder name may be, and the same at the end.
+    let s = Scratch::new("hist-long");
+    let base = s.data().join("history");
+    let deep = format!("{0}/{0}/app.py", "d".repeat(130));
+    let names = [format!("one/{deep}"), format!("two/{deep}")];
+    for name in &names {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, name, false).unwrap());
+    }
+    for name in &names { assert_eq!(offered(&s, name), [name.as_str()]) }
+}
+
+#[test]
+fn history_saves_at_the_same_moment_are_all_kept() {
+    let s = Scratch::new("hist-race");
+    let base = s.data().join("history");
+    // The first saves of a file also make its folder and record.
+    for round in 0..20 {
+        let name = format!("f{round}.txt");
+        s.file(&name, "x");
+        std::thread::scope(|scope| {
+            for text in ["a", "b", "c", "d"] {
+                let (s, base, name) = (&s, &base, &name);
+                scope.spawn(move || assert!(history::save_in(base, &s.root(), name, text, false).unwrap()));
+            }
+        });
+        let mut texts = offered(&s, &name);
+        texts.sort();
+        assert_eq!(texts, ["a", "b", "c", "d"], "{name}");
+    }
+}
+
+#[test]
+fn one_file_opened_in_different_case_has_one_history() {
+    let s = Scratch::new("hist-case");
+    let base = s.data().join("history");
+    let now = now_ms();
+    s.file("docs/README.md", "x");
+    // Windows and macOS disks ignore case; elsewhere a link leads to the same file the same way.
+    #[cfg(unix)]
+    if !s.project().join("docs/readme.md").exists() { link(Path::new("README.md"), &s.project().join("docs/readme.md")) }
+    assert!(s.project().join("docs/readme.md").exists());
+    shared_history(&s, "docs~README.md", &[(now - 1000, "older")], Some((now - 2000, &["docs/readme.md", "docs/README.md"])));
+    assert!(history::save_in(&base, &s.root(), "docs/readme.md", "one", false).unwrap());
+    assert!(history::save_in(&base, &s.root(), "docs/README.md", "two", false).unwrap());
+    for name in ["docs/README.md", "docs/readme.md"] { assert_eq!(offered(&s, name), ["two", "one", "older"], "{name}") }
+}
+
+/// A folder as Still kept it before every path had its own: copies by time, and which paths were
+/// recorded (from `since` on; None for versions of Still that recorded nothing).
+fn shared_history(s: &Scratch, folder: &str, copies: &[(u64, &str)], recorded: Option<(u64, &[&str])>) -> PathBuf {
+    let dir = s.history_dir(folder);
+    fs::create_dir_all(&dir).unwrap();
+    for (stamp, text) in copies { fs::write(dir.join(format!("{stamp}.txt")), text).unwrap() }
+    if let Some((since, paths)) = recorded {
+        let file = fs::File::create(dir.join(history::META)).unwrap();
+        serde_json::to_writer(&file, &json!({ "root": s.root(), "paths": paths })).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(since)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn older_history_recorded_for_one_file_is_kept() {
+    let s = Scratch::new("hist-old-one");
+    let base = s.data().join("history");
+    let now = now_ms();
+    s.file("报告甲.md", "x");
+    s.file("报告乙.md", "x");
+    // The newest copy's time is still ahead (the clock went back): the next copy must sort first.
+    shared_history(&s, "~~~.md", &[(now - 3000, "unknown"), (now - 2000, "one"), (now + 60_000, "two")], Some((now - 2000, &["报告甲.md"])));
+    assert_eq!(offered(&s, "报告甲.md"), ["two", "one"], "not the copy from before paths were recorded");
+    assert!(offered(&s, "报告乙.md").is_empty());
+    assert!(!history::save_in(&base, &s.root(), "报告甲.md", "two", false).unwrap(), "same as the newest older copy");
+    assert!(history::save_in(&base, &s.root(), "报告甲.md", "three", false).unwrap());
+    assert!(history::save_in(&base, &s.root(), "报告乙.md", "other", false).unwrap());
+    assert_eq!(offered(&s, "报告甲.md"), ["three", "two", "one"]);
+    assert_eq!(offered(&s, "报告乙.md"), ["other"]);
+}
+
+#[test]
+fn older_history_that_may_be_another_files_is_not_offered() {
+    let s = Scratch::new("hist-old-mixed");
+    let base = s.data().join("history");
+    let now = now_ms();
+    for name in ["报告甲.md", "报告乙.md", "日记.md", "a b.txt", "a~b.txt", "x.y/z.py"] { s.file(name, "x") }
+    // Two files recorded: nothing tells their copies apart.
+    let mixed = shared_history(&s, "~~~.md", &[(1_700_000_000_000, "expired"), (now - 1000, "either")], Some((1, &["报告甲.md", "报告乙.md"])));
+    // Nothing recorded: characters that all became `~` can't be told apart, even with one such file left.
+    shared_history(&s, "~~.md", &[(now - 1000, "either")], None);
+    // Nothing recorded, and two current files that could have saved it.
+    shared_history(&s, "a~b.txt", &[(now - 1000, "either")], None);
+    // A record that can't be read might have named another file.
+    let broken = shared_history(&s, "x.y~z.py", &[(now - 1000, "either")], None);
+    fs::write(broken.join(history::META), "{").unwrap();
+    for name in ["报告甲.md", "报告乙.md", "日记.md", "a b.txt", "a~b.txt", "x.y/z.py"] {
+        assert!(offered(&s, name).is_empty(), "{name}");
+        assert!(history::read_in(&base, &s.root(), name, &(now - 1000).to_string()).is_err(), "{name}");
+    }
+    // Saving starts a clean history. The old copies stay on disk until they are a week old, as before.
+    assert!(history::save_in(&base, &s.root(), "报告甲.md", "mine", false).unwrap());
+    assert_eq!(offered(&s, "报告甲.md"), ["mine"]);
+    assert_eq!(version_texts(&mixed), ["either"]);
+}
+
+#[test]
+fn older_history_without_a_record_is_kept_when_only_one_file_fits() {
+    let s = Scratch::new("hist-old-plain");
+    let now = now_ms();
+    for name in ["src/app.py", "src/app~py", "src app.pyc", "notes.txt", "other/src/app.py"] { s.file(name, "x") }
+    shared_history(&s, "src~app.py", &[(now - 1000, "app")], None);
+    shared_history(&s, "notes.txt", &[(now - 1000, "notes")], None);
+    assert_eq!(offered(&s, "src/app.py"), ["app"]);
+    assert_eq!(offered(&s, "notes.txt"), ["notes"]);
+    s.file("src app.py", "x");
+    assert!(offered(&s, "src/app.py").is_empty(), "now two files fit");
+}
+
+fn rename(s: &Scratch, from: &str, to: &str) -> Result<()> {
+    history::rename_in(&s.data().join("history"), &s.root(), from, to, || crate::workspace::rename_item(&s.root(), from, to))
+}
+
+#[test]
+fn history_follows_a_renamed_or_moved_file() {
+    let s = Scratch::new("hist-rename");
+    let base = s.data().join("history");
+    let now = now_ms();
+    s.file("笔记.md", "x");
+    fs::create_dir_all(s.project().join("sub")).unwrap();
+    shared_history(&s, "~~.md", &[(now - 1000, "older")], Some((now - 2000, &["笔记.md"])));
+    assert!(history::save_in(&base, &s.root(), "笔记.md", "one", false).unwrap());
+    rename(&s, "笔记.md", "日记.md").unwrap();
+    assert!(offered(&s, "笔记.md").is_empty());
+    assert_eq!(offered(&s, "日记.md"), ["one", "older"]);
+    assert!(!s.history_dir(&history::key("笔记.md")).exists(), "nothing left behind");
+    rename(&s, "日记.md", "sub/d.md").unwrap();
+    assert!(history::save_in(&base, &s.root(), "sub/d.md", "two", false).unwrap());
+    assert_eq!(offered(&s, "sub/d.md"), ["two", "one", "older"]);
+    assert_eq!(read_meta(&s.history_dir(&history::key("sub/d.md"))), Some((s.root(), vec!["sub/d.md".to_owned()])));
+    // Two files that swap names swap histories.
+    s.file("a.txt", "x");
+    s.file("b.txt", "x");
+    for name in ["a.txt", "b.txt"] { assert!(history::save_in(&base, &s.root(), name, name, false).unwrap()) }
+    for (from, to) in [("a.txt", "c.txt"), ("b.txt", "a.txt"), ("c.txt", "b.txt")] { rename(&s, from, to).unwrap() }
+    assert_eq!(offered(&s, "a.txt"), ["b.txt"]);
+    assert_eq!(offered(&s, "b.txt"), ["a.txt"]);
+}
+
+#[test]
+fn history_follows_files_in_a_renamed_folder() {
+    let s = Scratch::new("hist-rename-dir");
+    let base = s.data().join("history");
+    let names = ["src/app.py", "src/deep/é.py", "src2/app.py", "src.py"];
+    for name in names {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, name, false).unwrap());
+    }
+    let now = now_ms();
+    s.file("src/old.py", "x");
+    shared_history(&s, "src~old.py", &[(now - 1000, "older")], Some((now - 2000, &["src/old.py"])));
+    rename(&s, "src", "lib").unwrap();
+    assert_eq!(offered(&s, "lib/app.py"), ["src/app.py"]);
+    assert_eq!(offered(&s, "lib/deep/é.py"), ["src/deep/é.py"]);
+    assert_eq!(offered(&s, "lib/old.py"), ["older"]);
+    for name in ["src2/app.py", "src.py"] { assert_eq!(offered(&s, name), [name], "not in the folder") }
+}
+
+#[test]
+fn a_rename_leaves_history_alone_when_it_should() {
+    let s = Scratch::new("hist-rename-not");
+    let base = s.data().join("history");
+    for name in ["a.txt", "b.txt"] {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, name, false).unwrap());
+    }
+    // A rename that fails.
+    assert!(rename(&s, "a.txt", "b.txt").is_err());
+    assert_eq!(offered(&s, "a.txt"), ["a.txt"]);
+    assert_eq!(offered(&s, "b.txt"), ["b.txt"]);
+    // A new name that is protected: no history is kept for it.
+    rename(&s, "a.txt", ".env").unwrap();
+    assert!(offered(&s, ".env").is_empty());
+    assert!(!s.history_dir(&history::key(".env")).exists());
+}
+
+#[test]
+fn old_copies_of_protected_files_do_not_follow_a_rename() {
+    let s = Scratch::new("hist-rename-secret");
+    let now = now_ms();
+    for name in [".env", "id_rsa", ".ssh/config", "settings/a.txt"] { s.file(name, "x") }
+    #[cfg(unix)]
+    {
+        link(Path::new(".env"), &s.project().join("link.txt"));
+        shared_history(&s, "link.txt", &[(now - 1000, "SECRET")], None);
+    }
+    shared_history(&s, ".env", &[(now - 1000, "SECRET")], None);
+    shared_history(&s, "id_rsa", &[(now - 1000, "SECRET")], Some((now - 2000, &["id_rsa"])));
+    shared_history(&s, ".ssh~config", &[(now - 1000, "SECRET")], Some((now - 2000, &[".ssh/config"])));
+    #[cfg(unix)]
+    {
+        rename(&s, "link.txt", "plain.txt").unwrap();
+        assert!(offered(&s, "plain.txt").is_empty());
+        // Renaming a link renames what it leads to, so put .env back.
+        s.file(".env", "x");
+    }
+    for (from, to, file) in [(".env", "env.txt", "env.txt"), ("id_rsa", "key.txt", "key.txt"), (".ssh", "ssh", "ssh/config")] {
+        rename(&s, from, to).unwrap();
+        assert!(offered(&s, file).is_empty(), "{file}");
+    }
+    for folder in [".env", "id_rsa", ".ssh~config"] { assert_eq!(version_texts(&s.history_dir(folder)), ["SECRET"], "still where the clean-up looks") }
+    let plan = scan(&s.env()).unwrap();
+    assert_eq!(plan.exact.iter().chain(&plan.others).filter(|found| found.versions == 1 && !found.id.ends_with("link.txt")).count(), 3);
+}
+
+#[test]
+fn deleted_files_are_listed_with_their_versions() {
+    let s = Scratch::new("hist-deleted");
+    let base = s.data().join("history");
+    let now = now_ms();
+    let day = 86_400_000;
+    let listed = || history::deleted_in(&base, &s.root()).unwrap();
+    for name in ["src/a.py", "src/deep/b.py", "kept.py", "gone.py", "old.py", "late.py", ".env"] { s.file(name, "x") }
+    for text in ["one", "two"] { assert!(history::save_in(&base, &s.root(), "src/a.py", text, false).unwrap()) }
+    for name in ["src/deep/b.py", "kept.py", "gone.py"] { assert!(history::save_in(&base, &s.root(), name, name, false).unwrap()) }
+    shared_history(&s, "old.py", &[(now - 8 * day, "old")], Some((now - 9 * day, &["old.py"])));
+    shared_history(&s, "late.py", &[(now - 8 * day, "late")], Some((now - 9 * day, &["late.py"])));
+    shared_history(&s, ".env", &[(now - 1000, "SECRET")], Some((now - 2000, &[".env"])));
+    assert!(listed().is_empty(), "nothing is deleted yet");
+    // A folder and a file deleted in Still, the rest some other way.
+    let delete = |path: &str| {
+        let full = s.project().join(path);
+        history::delete_in(&base, &s.root(), path, || if full.is_dir() { fs::remove_dir_all(&full) } else { fs::remove_file(&full) }.map_err(err)).unwrap();
+    };
+    delete("src");
+    delete("late.py");
+    for name in ["gone.py", "old.py", ".env"] { fs::remove_file(s.project().join(name)).unwrap() }
+    let mut found: Vec<(String, bool, usize)> = listed().iter().map(|file| (file.path.clone(), file.deleted.is_some(), file.versions.len())).collect();
+    found.sort();
+    // old.py's only copy is past its week; late.py was deleted within it.
+    assert_eq!(found, [("gone.py".to_owned(), false, 1), ("late.py".to_owned(), true, 1), ("src/a.py".to_owned(), true, 2), ("src/deep/b.py".to_owned(), true, 1)]);
+    assert_eq!(offered(&s, "src/a.py"), ["two", "one"], "versions can be read while the file and its folder are gone");
+    // The same file back (Git, say): no longer deleted, whatever its line endings.
+    let a = || listed().into_iter().find(|file| file.path == "src/a.py").map(|file| (file.deleted.is_some(), file.versions.len()));
+    s.file("src/a.py", "two");
+    assert_eq!(a(), None);
+    // Another file with its name: still listed, with only the versions from before.
+    std::thread::sleep(Duration::from_millis(2));
+    s.file("src/a.py", "new");
+    assert!(history::save_in(&base, &s.root(), "src/a.py", "new", false).unwrap());
+    assert_eq!(a(), Some((true, 2)));
+    // That one gone some other way: the old note doesn't count.
+    fs::remove_file(s.project().join("src/a.py")).unwrap();
+    assert_eq!(a(), Some((false, 3)));
+}
+
+#[test]
+fn renames_and_deleted_files_keep_their_histories_apart() {
+    let s = Scratch::new("hist-deleted-renames");
+    let base = s.data().join("history");
+    let save = |path: &str, text: &str| { s.file(path, text); assert!(history::save_in(&base, &s.root(), path, text, false).unwrap()) };
+    let delete = |path: &str| history::delete_in(&base, &s.root(), path, || fs::remove_file(s.project().join(path)).map_err(err)).unwrap();
+    let listed = || {
+        let mut list: Vec<_> = history::deleted_in(&base, &s.root()).unwrap().into_iter().map(|file| {
+            let texts: Vec<_> = file.versions.iter().map(|version| history::read_in(&base, &s.root(), &file.path, &version.id).unwrap()).collect();
+            (file.path, file.deleted.is_some(), texts.join(" "))
+        }).collect();
+        list.sort();
+        list
+    };
+    let is = |list: &[(&str, bool, &str)]| assert_eq!(listed(), list.iter().map(|(path, deleted, texts)| (path.to_string(), *deleted, texts.to_string())).collect::<Vec<_>>());
+    // Another file takes a deleted one's name, is edited, and moves on.
+    save("a.py", "old a");
+    save("b.py", "b");
+    delete("a.py");
+    rename(&s, "b.py", "a.py").unwrap();
+    is(&[("a.py", true, "old a")]);
+    save("a.py", "b edited");
+    is(&[("a.py", true, "old a")]);
+    rename(&s, "a.py", "c.py").unwrap();
+    is(&[("a.py", true, "old a")]);
+    assert_eq!(offered(&s, "c.py"), ["b edited", "b"]);
+    // A deleted file in a renamed folder goes along, so it's restored in the folder's new place.
+    save("src/d.py", "d");
+    delete("src/d.py");
+    rename(&s, "src", "lib").unwrap();
+    is(&[("a.py", true, "old a"), ("lib/d.py", true, "d")]);
+    // A file renamed to a protected name isn't deleted, and what it held isn't listed later either.
+    save("keys.txt", "SECRET");
+    rename(&s, "keys.txt", ".env").unwrap();
+    is(&[("a.py", true, "old a"), ("lib/d.py", true, "d")]);
+    save("keys.txt", "plain");
+    delete("keys.txt");
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    // Back from the protected name, a file has its history again, deleted or not; so has a folder's.
+    save("m.txt", "m");
+    for (from, to) in [("m.txt", ".env.m"), (".env.m", "m.txt"), ("m.txt", "n.txt")] { rename(&s, from, to).unwrap() }
+    assert_eq!(offered(&s, "n.txt"), ["m"]);
+    for (from, to) in [("lib", ".ssh"), (".ssh", "lib2")] { rename(&s, from, to).unwrap() }
+    rename(&s, "lib2", ".ssh").unwrap();
+    rename(&s, ".ssh", "lib").unwrap();
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    // A deleted file that came back and was edited on is one file, with one history.
+    save("g.txt", "one");
+    save("g.txt", "two");
+    delete("g.txt");
+    s.file("g.txt", "one");
+    history::resume(&base, &s.root(), "g.txt", "one").unwrap();
+    save("g.txt", "three");
+    is(&[("a.py", true, "old a"), ("keys.txt", true, "plain"), ("lib/d.py", true, "d")]);
+    rename(&s, "g.txt", "h.txt").unwrap();
+    assert_eq!(offered(&s, "h.txt"), ["three", "two", "one"]);
+    // An empty new file isn't an old one back because that was once empty.
+    save("e.py", "");
+    save("e.py", "e");
+    delete("e.py");
+    s.file("e.py", "");
+    assert!(listed().contains(&("e.py".into(), true, "e ".into())));
+}
+
+#[test]
+fn a_deleted_file_is_put_back() {
+    let s = Scratch::new("hist-restore");
+    let base = s.data().join("history");
+    let text = |path: &str| fs::read_to_string(s.project().join(path)).unwrap();
+    let restore = |id: &str, to: &str, replace| history::restore_in(&base, &s.root(), "src/deep/a.py", id, to, replace, false);
+    s.file("src/deep/a.py", "two");
+    for text in ["one\n", "two\n"] { assert!(history::save_in(&base, &s.root(), "src/deep/a.py", text, false).unwrap()) }
+    history::delete_in(&base, &s.root(), "src", || fs::remove_dir_all(s.project().join("src")).map_err(err)).unwrap();
+    let versions = history::deleted_in(&base, &s.root()).unwrap().remove(0).versions;
+    let (last, first) = (&versions[0].id, &versions[1].id);
+    // An older version, with its folders; it's now the latest one, and nothing is listed as deleted.
+    assert!(restore(first, "src/deep/a.py", false).unwrap());
+    assert_eq!(text("src/deep/a.py"), "one\n");
+    assert_eq!(offered(&s, "src/deep/a.py"), ["one\n", "two\n", "one\n"]);
+    assert!(history::deleted_in(&base, &s.root()).unwrap().is_empty());
+    // A newer file in its place is left alone unless replacing, and then its text is kept first.
+    s.file("src/deep/a.py", "newer\r\n");
+    assert!(!restore(last, "src/deep/a.py", false).unwrap());
+    assert_eq!(text("src/deep/a.py"), "newer\r\n");
+    assert!(restore(last, "src/deep/a.py", true).unwrap());
+    assert_eq!(text("src/deep/a.py"), "two\r\n", "the file's line endings stay");
+    assert_eq!(offered(&s, "src/deep/a.py")[..2], ["two\n", "newer\n"]);
+    // A deleted file's line endings come back with it.
+    s.file("crlf.txt", "a\r\nb\r\n");
+    assert!(history::save_in(&base, &s.root(), "crlf.txt", "a\nb\n", false).unwrap());
+    history::delete_in(&base, &s.root(), "crlf.txt", || fs::remove_file(s.project().join("crlf.txt")).map_err(err)).unwrap();
+    let id = &history::deleted_in(&base, &s.root()).unwrap()[0].versions[0].id;
+    assert!(history::restore_in(&base, &s.root(), "crlf.txt", id, "crlf.txt", false, false).unwrap());
+    assert_eq!(text("crlf.txt"), "a\r\nb\r\n");
+    // Under another name, and never outside the project.
+    assert!(restore(first, "other/b.py", false).unwrap());
+    assert_eq!(text("other/b.py"), "one\n");
+    assert!(restore(first, "../b.py", false).is_err());
+    // A file whose text can't be kept isn't replaced.
+    s.file(".env", "SECRET");
+    assert!(restore(first, ".env", true).is_err());
+    assert_eq!(text(".env"), "SECRET");
+    assert!(history::restore_in(&base, &s.root(), "src/deep/a.py", first, "other/b.py", true, true).is_err());
+}
+
+#[test]
+fn history_is_the_same_however_the_project_is_written() {
+    let s = Scratch::new("hist-root");
+    let base = s.data().join("history");
+    let slash = format!("{}/", s.root());
+    s.file("a.txt", "x");
+    // Kept by an older version under the path with a slash.
+    let dir = base.join(history::hash_root(&slash)).join("a.txt");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{}.txt", now_ms() - 1000)), "older").unwrap();
+    assert!(history::save_in(&base, &slash, "a.txt", "one", false).unwrap());
+    assert!(history::save_in(&base, &s.root(), "a.txt", "two", false).unwrap());
+    assert_eq!(offered(&s, "a.txt"), ["two", "one"]);
+    assert_eq!(history::list_in(&base, &slash, "a.txt").unwrap().len(), 3);
+}
+
+#[test]
+fn the_clean_up_reads_new_history_folder_names() {
+    let s = Scratch::new("scan-key");
+    let base = s.data().join("history");
+    for name in ["config/app.txt", "src/app.py"] {
+        s.file(name, "x");
+        assert!(history::save_in(&base, &s.root(), name, "x", false).unwrap());
+    }
+    // One is no longer an ordinary file: its copies are found by its recorded path.
+    let dir = s.history_dir(&history::key("config/app.txt"));
+    fs::write(dir.join(history::META), json!({ "root": s.root(), "paths": ["config/.env"] }).to_string()).unwrap();
+    // A folder whose record is gone is still judged by the name in front of the hash.
+    s.old_history(&s.root(), &history::key("old/.env"), "X=1");
+    let plan = scan(&s.env()).unwrap();
+    assert_eq!(plan.exact.iter().map(|found| found.paths.clone()).collect::<Vec<_>>(), [["config/.env"]]);
+    assert_eq!(plan.others.iter().map(|found| (found.id.ends_with(&history::key("old/.env")), found.reason.as_str())).collect::<Vec<_>>(), [(true, "unmatched")]);
 }
 
 #[test]

@@ -9,6 +9,8 @@ mod container;
 mod db;
 mod debug;
 mod docs;
+mod encoding;
+mod env_file;
 mod history;
 mod key_protect;
 mod jdebug;
@@ -16,10 +18,15 @@ mod lsp;
 mod notebook;
 mod tests;
 mod tools;
+mod trust;
 mod config;
+#[cfg(any(windows, test))]
+mod first_window;
 mod git;
+mod git_account;
 mod packages;
 mod process;
+mod process_tree;
 mod profile;
 mod projects;
 mod quarantine;
@@ -29,8 +36,10 @@ mod terminal;
 mod uninstall;
 mod run_env;
 mod safe_fs;
+mod saved_secrets;
 mod sensitive;
 mod workspace;
+mod write_lock;
 
 use tauri::Manager;
 
@@ -39,6 +48,9 @@ fn main() {
         return;
     }
     run_env::keep_default_store();
+    if uninstall::before_uninstall_mode() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -55,6 +67,8 @@ fn main() {
         .manage(notebook::Kernels::default())
         .manage(ssh::Workers::default())
         .manage(ssh::Forwards::default())
+        .manage(db::Queries::default())
+        .manage(ssh::Sharing::default())
         .manage(agent::Ops::default())
         .manage(ai_http::Requests::default())
         .manage(ai_http::DeviceFlows::default())
@@ -62,6 +76,8 @@ fn main() {
         .manage(backup::LaunchTarget(std::sync::Mutex::new(backup::target_from_args())))
         .setup(|app| {
             let store = config::Store::load(app.handle());
+            trust::start(store.file());
+            git_account::start(store.file());
             app.manage(store);
             backup::ensure_shell_integration(app.handle());
             // Finish an interrupted clean-up of old copies of protected files; the first time, run one.
@@ -71,7 +87,10 @@ fn main() {
             // Windows 11 rounds the corners of borderless windows; Still's window is square, like the
             // rest of its interface (the startup screen and windowed mode included).
             #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("main") { square_corners(&window); }
+            if let Some(window) = app.get_webview_window("main") {
+                square_corners(&window);
+                first_window::fit(&window);
+            }
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
             let handle = app.handle().clone();
@@ -84,6 +103,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_snap_layouts,
             config::settings_get,
             check::git_head_text,
             check::check_python,
@@ -94,6 +114,8 @@ fn main() {
             tools::install_tool,
             history::history_save,
             history::history_list,
+            history::history_deleted,
+            history::history_restore,
             history::history_read,
             history::git_blame,
             history::git_file_log,
@@ -108,6 +130,9 @@ fn main() {
             notebook::notebook_interrupt,
             notebook::notebook_stop,
             config::settings_set,
+            config::settings_notice,
+            config::settings_reload,
+            config::settings_open_file,
             projects::home_state,
             projects::set_projects_root,
             projects::open_project,
@@ -122,6 +147,7 @@ fn main() {
             projects::save_png,
             ssh::ssh_set_password,
             ssh::ssh_command,
+            ssh::ssh_stop_command,
             ai::ai_key_status,
             ai::ai_key_set,
             ai_http::ai_fetch_start,
@@ -151,9 +177,11 @@ fn main() {
             run_env::launch::run_env_resolve,
             run_env::launch::run_env_release,
             ai::ai_run_command,
+            ai::ai_stop_command,
             workspace::workspace_info,
             workspace::list_directory,
             workspace::list_files,
+            workspace::find_files,
             sensitive::path_check,
             agent::agent_check,
             agent::agent_read,
@@ -168,9 +196,11 @@ fn main() {
             agent::ssh_read_checked,
             workspace::read_file,
             workspace::save_file,
+            workspace::file_stamps,
             workspace::create_file,
             workspace::create_folder,
             workspace::rename_path,
+            workspace::copy_path,
             workspace::delete_path,
             workspace::search_workspace,
             process::detect_runtimes,
@@ -182,6 +212,8 @@ fn main() {
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_stop,
+            terminal::terminal_drew,
+            terminal::terminal_running,
             git::git_status,
             git::git_diff,
             git::git_stage,
@@ -206,11 +238,13 @@ fn main() {
             ssh::ssh_resolve,
             ssh::ssh_browse,
             ssh::ssh_prompt_answer,
-            ssh::ssh_before_update,
+            stop_before_update,
             ssh::ssh_list,
             ssh::ssh_files,
+            ssh::ssh_find_files,
             ssh::ssh_read,
             ssh::ssh_write,
+            ssh::ssh_stamps,
             ssh::ssh_fs,
             ssh::ssh_search,
             ssh::ssh_run,
@@ -218,12 +252,23 @@ fn main() {
             profile::profile_start,
             container::container_status,
             projects::open_loose_file,
+            trust::trust_check,
+            trust::trust_answer,
+            trust::trust_list,
+            trust::trust_add,
+            trust::trust_remove,
             container::container_up,
             container::container_stop,
             container::container_run,
             container::container_tests,
             db::db_tables,
             db::db_query,
+            db::db_more,
+            db::db_stop,
+            db::db_release,
+            db::db_in_transaction,
+            db::db_open_transactions,
+            db::db_undo_open,
             db::db_save_password,
             db::db_forget_password,
             backup::backup_write,
@@ -241,6 +286,8 @@ fn main() {
             backup::shell_integration,
             git::git_graph,
             git::git_identity,
+            git::git_identity_everywhere,
+            git_account::github_sign_in_asks,
             git::git_signing,
             git::git_signing_set,
             git::git_signing_protect,
@@ -266,16 +313,97 @@ fn main() {
         .expect("could not initialize Still")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                let _ = app.state::<terminal::TerminalState>().stop(None);
-                let _ = app.state::<process::Jobs>().stop(None);
-                app.state::<lsp::Servers>().stop_all();
-                app.state::<notebook::Kernels>().stop_all();
-                app.state::<ssh::Forwards>().stop_all();
+                stop_programs(app);
                 ssh::shut_down(app);
                 ai_http::shut_down(app);
                 run_env::shutdown();
+                git_account::shut_down();
             }
         });
+}
+
+/// Stops everything started from Still.
+fn stop_programs(app: &tauri::AppHandle) {
+    let _ = app.state::<terminal::TerminalState>().stop(None);
+    app.state::<process::Jobs>().stop_for_quit();
+    ai::stop_commands();
+    app.state::<lsp::Servers>().stop_all();
+    app.state::<notebook::Kernels>().stop_all();
+    app.state::<ssh::Forwards>().stop_all();
+}
+
+/// Called by the page just before an update is installed. On Windows the updater closes Still
+/// straight away to run the installer, so `RunEvent::Exit` never comes; what runs is stopped here.
+/// Elsewhere Still restarts after installing, which runs the usual clean-up as well.
+#[tauri::command]
+async fn stop_before_update(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        stop_programs(&app);
+        ssh::before_update(&app);
+    }).await;
+}
+
+/// Shows Windows 11's Snap layouts for the window, as resting on the maximise button does in other
+/// programs. Windows does that by itself only for a button it draws; Still draws its own, so this presses
+/// the keys for it (Windows+Z). Nothing happens on other systems, when it is turned off in Windows, or
+/// while Still isn't the window in use or a key or mouse button is down.
+#[tauri::command]
+fn show_snap_layouts(window: tauri::WebviewWindow) {
+    #[cfg(windows)]
+    snap_layouts::show(&window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+#[cfg(windows)]
+mod snap_layouts {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN, VK_Z},
+        WindowsAndMessaging::GetForegroundWindow,
+    };
+
+    pub fn show(window: &tauri::WebviewWindow) {
+        let Ok(hwnd) = window.hwnd() else { return };
+        // SAFETY: plain calls without pointers. Key codes 1 to 254 cover the mouse buttons too.
+        let quiet = unsafe { GetForegroundWindow() as isize == hwnd.0 as isize && (1..255).all(|key| GetAsyncKeyState(key) >= 0) };
+        if !quiet || !available() { return }
+        let press = |key, flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        let keys = [press(VK_LWIN, 0), press(VK_Z, 0), press(VK_Z, KEYEVENTF_KEYUP), press(VK_LWIN, KEYEVENTF_KEYUP)];
+        // SAFETY: the pointer and count describe `keys`, and the size is that of one entry.
+        unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
+    }
+
+    /// Windows 11, with "Show snap layouts when I hover over a window's maximize button" on (as it is at first).
+    fn available() -> bool {
+        let build = text(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber").and_then(|build| build.parse::<u32>().ok());
+        let advanced = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        build.is_some_and(|build| build >= 22000) && number(HKEY_CURRENT_USER, advanced, "EnableSnapAssistFlyout") != Some(0)
+    }
+
+    fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
+
+    fn number(root: HKEY, key: &str, name: &str) -> Option<u32> {
+        let (mut value, mut size) = (0u32, 4u32);
+        // SAFETY: the names end in 0, and `value` has room for the 4 bytes `size` says.
+        let result = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size) };
+        (result == 0).then_some(value)
+    }
+
+    fn text(root: HKEY, key: &str, name: &str) -> Option<String> {
+        let mut value = [0u16; 32];
+        let mut size = std::mem::size_of_val(&value) as u32;
+        // SAFETY: the names end in 0, and `size` is the size of `value` in bytes.
+        let result = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut size) };
+        (result == 0).then(|| String::from_utf16_lossy(&value).trim_end_matches('\0').to_owned())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reads_the_windows_version() {
+        assert!(text(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber").unwrap().parse::<u32>().unwrap() > 7000);
+        assert_eq!(number(HKEY_CURRENT_USER, "Software\\Still-no-such-key", "None"), None);
+    }
 }
 
 /// Asks Windows 11 not to round the window's corners (older Windows ignores the request).

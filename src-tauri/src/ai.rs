@@ -4,6 +4,7 @@
 
 use crate::{
     process::command,
+    process_tree::{piped, supervise, Output, Tree},
     workspace::{err, Result},
 };
 use serde::Serialize;
@@ -11,7 +12,10 @@ use std::{
     io::Read,
     path::Path,
     process::Stdio,
-    thread,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,7 +28,7 @@ fn entry(provider: &str) -> Result<keyring::Entry> {
 /// A provider's key entry under `service`. The app always uses `SERVICE`; tests use their own
 /// service, so they never touch real keys.
 fn entry_in(service: &str, provider: &str) -> Result<keyring::Entry> {
-    if !matches!(provider, "anthropic" | "github" | "openai" | "gemini" | "deepseek" | "kimi") {
+    if !matches!(provider, "anthropic" | "openai" | "gemini" | "deepseek" | "kimi") {
         return Err("Unknown AI provider.".into());
     }
     keyring::Entry::new(service, &format!("{provider}-api-key")).map_err(err)
@@ -98,14 +102,106 @@ fn tail(text: String, limit: usize) -> String {
     format!("…(earlier output cut)…\n{}", &text[start..])
 }
 
+/// The assistant's commands that are running, so that Stop in the chat and quitting can end them.
+pub struct Running(Mutex<Vec<Entry>>);
+
+struct Entry {
+    /// The page's name for it, unique to each command.
+    id: String,
+    stop: Arc<AtomicBool>,
+}
+
+static RUNNING: Running = Running::new();
+
+impl Running {
+    pub const fn new() -> Running {
+        Running(Mutex::new(Vec::new()))
+    }
+
+    fn list(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn add(&self, id: Option<String>) -> Listed<'_> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.list().push(Entry { id: id.unwrap_or_default(), stop: stop.clone() });
+        Listed { running: self, stop }
+    }
+
+    /// Asks one command to stop, and `also` does what else that takes, again and again until it has
+    /// ended (or 10 seconds have passed). Stop can overtake the command's own start, so one that isn't
+    /// listed yet is waited for briefly.
+    pub fn stop(&self, id: &str, also: impl Fn()) {
+        let started = Instant::now();
+        let mut seen = false;
+        while started.elapsed() < Duration::from_secs(if seen { 10 } else { 2 }) {
+            let found = self.list().iter().find(|entry| entry.id == id).map(|entry| entry.stop.store(true, Ordering::Relaxed)).is_some();
+            if found {
+                also();
+            } else if seen {
+                return;
+            }
+            seen |= found;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Asks every command to stop, and waits a moment until they have: what they started outlives
+    /// Still on macOS and Linux if Still is gone first. Commands started later aren't affected.
+    fn stop_all(&self) {
+        let asked: Vec<_> = self.list().iter().map(|entry| entry.stop.clone()).collect();
+        for stop in &asked {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && self.list().iter().any(|entry| asked.iter().any(|other| Arc::ptr_eq(&entry.stop, other))) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// One command's place in the list, for as long as it runs.
+pub struct Listed<'a> {
+    running: &'a Running,
+    stop: Arc<AtomicBool>,
+}
+
+impl Listed<'_> {
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.running.list().retain(|entry| !Arc::ptr_eq(&entry.stop, &self.stop));
+    }
+}
+
+/// Stops the assistant's commands when Still quits.
+pub fn stop_commands() {
+    RUNNING.stop_all();
+}
+
+/// Stops one of the assistant's commands and everything it started (Stop in the chat).
+#[tauri::command]
+pub async fn ai_stop_command(id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || RUNNING.stop(&id, || {})).await.map_err(err)
+}
+
 /// Runs a shell command in the project folder (only after the person approved it in the chat).
 #[tauri::command]
-pub async fn ai_run_command(root_path: String, command_line: String, timeout_secs: Option<u64>) -> Result<CommandResult> {
+pub async fn ai_run_command(root_path: String, command_line: String, timeout_secs: Option<u64>, id: Option<String>) -> Result<CommandResult> {
+    run_command(&RUNNING, root_path, command_line, timeout_secs, id).await
+}
+
+async fn run_command(running: &'static Running, root_path: String, command_line: String, timeout_secs: Option<u64>, id: Option<String>) -> Result<CommandResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&root_path);
         if !root.is_dir() {
             return Err("The project folder is missing.".to_string());
         }
+        crate::trust::require(root)?;
         let mut cmd = if cfg!(windows) {
             let mut cmd = command("powershell", root);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command_line]);
@@ -115,35 +211,139 @@ pub async fn ai_run_command(root_path: String, command_line: String, timeout_sec
             cmd.args(["-c", &command_line]);
             cmd
         };
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(err)?;
-        let mut out = child.stdout.take().unwrap();
-        let mut errs = child.stderr.take().unwrap();
-        let reader = thread::spawn(move || { let mut bytes = Vec::new(); let _ = out.read_to_end(&mut bytes); bytes });
-        let error_reader = thread::spawn(move || { let mut bytes = Vec::new(); let _ = errs.read_to_end(&mut bytes); bytes });
+        cmd.stdin(Stdio::null()).envs(crate::git_account::terminal_env(root));
+        // The limit covers the whole command: programs it leaves behind that keep its output open are
+        // waited for only until then, and are stopped with it.
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(120).clamp(5, 900));
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(err)? {
-                break Some(status);
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                timed_out = true;
-                break None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        // Listed before it starts, so that nothing that stops it can miss it.
+        let listed = running.add(id);
+        let tree = Tree::spawn(piped(&mut cmd)).map_err(err)?;
+        let read = |mut output: Output| { let mut bytes = Vec::new(); let _ = output.read_to_end(&mut bytes); bytes };
+        let ended = supervise(tree, || listed.stopped() || Instant::now() > deadline, || {}, read, read);
+        if ended.stopped && listed.stopped() {
+            return Err("The command was stopped.".into());
+        }
         Ok(CommandResult {
-            code: status.and_then(|status| status.code()),
-            stdout: tail(String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned(), 30000),
-            stderr: tail(String::from_utf8_lossy(&error_reader.join().unwrap_or_default()).into_owned(), 12000),
-            timed_out,
+            code: ended.code,
+            stdout: tail(String::from_utf8_lossy(&ended.stdout).into_owned(), 30000),
+            stderr: tail(String::from_utf8_lossy(&ended.stderr).into_owned(), 12000),
+            timed_out: ended.stopped,
         })
     })
     .await
     .map_err(err)?
+}
+
+#[cfg(all(test, unix))]
+mod command_tests {
+    use super::*;
+
+    fn run(line: &str) -> (CommandResult, Duration) {
+        let started = Instant::now();
+        crate::trust::trust_for_test(&std::env::temp_dir());
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = tauri::async_runtime::block_on(ai_run_command(root, line.to_owned(), Some(5), None)).unwrap();
+        (result, started.elapsed())
+    }
+
+    #[test]
+    fn the_time_limit_holds_when_a_program_left_behind_keeps_the_output_open() {
+        // `sleep` inherits the output and outlives the shell.
+        let (result, took) = run("echo started; sleep 25 & echo $!");
+        assert!(took < Duration::from_secs(9), "took {took:?}");
+        assert!(result.timed_out);
+        assert_child_gone(&result.stdout);
+    }
+
+    #[test]
+    fn the_time_limit_stops_what_the_command_started() {
+        let (result, took) = run("sleep 25 & echo $!; wait");
+        assert!(took < Duration::from_secs(9), "took {took:?}");
+        assert!(result.timed_out && result.code.is_none());
+        assert_child_gone(&result.stdout);
+    }
+
+    #[test]
+    fn a_finished_command_returns_its_output_and_code() {
+        let (result, took) = run("echo out; echo problem >&2; exit 4");
+        assert!(took < Duration::from_secs(4), "took {took:?}");
+        assert_eq!((result.code, result.timed_out, result.stdout.as_str(), result.stderr.as_str()), (Some(4), false, "out\n", "problem\n"));
+    }
+
+    /// Runs a command that starts another program, stops it with `stop` once that runs, and checks
+    /// that both are gone.
+    fn stopped_by(running: &'static Running, name: &str, stop: impl FnOnce()) {
+        crate::trust::trust_for_test(&std::env::temp_dir());
+        let file = std::env::temp_dir().join(format!("still-ai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let line = format!("sleep 25 & echo $! > '{}'; wait", file.display());
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        let id = Some(name.to_owned());
+        let command = std::thread::spawn(move || tauri::async_runtime::block_on(run_command(running, root, line, Some(60), id)));
+        let end = Instant::now() + Duration::from_secs(10);
+        let child = loop {
+            let pid = std::fs::read_to_string(&file).unwrap_or_default();
+            if pid.ends_with('\n') { break pid }
+            assert!(Instant::now() < end, "the command didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let asked = Instant::now();
+        stop();
+        assert!(asked.elapsed() < Duration::from_secs(3), "gave up waiting");
+        assert_child_gone(&child);
+        assert!(command.join().unwrap().is_err_and(|error| error.contains("stopped")));
+        assert!(running.list().is_empty());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn quitting_stops_a_running_command_and_what_it_started() {
+        // Its own list, so the commands of tests running at the same time are left alone.
+        static HERE: Running = Running::new();
+        stopped_by(&HERE, "quit", || HERE.stop_all());
+        // With nothing running there is nothing to wait for.
+        let asked = Instant::now();
+        HERE.stop_all();
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stop_ends_only_the_command_it_names() {
+        static HERE: Running = Running::new();
+        let other = HERE.add(Some("other".into()));
+        HERE.stop("missing", || {});
+        assert!(!other.stopped());
+        drop(other);
+        stopped_by(&HERE, "stop", || HERE.stop("stop", || {}));
+    }
+
+    #[test]
+    fn stop_reaches_a_command_that_is_only_just_starting() {
+        static HERE: Running = Running::new();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| HERE.stop("late", || {}));
+            std::thread::sleep(Duration::from_millis(200));
+            let listed = HERE.add(Some("late".into()));
+            let end = Instant::now() + Duration::from_secs(2);
+            while !listed.stopped() { assert!(Instant::now() < end, "never asked to stop"); std::thread::sleep(Duration::from_millis(10)); }
+            drop(listed);
+            stop.join().unwrap();
+        });
+    }
+
+    /// The last line printed is the child's process id.
+    fn assert_child_gone(stdout: &str) {
+        let pid = stdout.lines().last().unwrap().trim();
+        // A killed orphan may wait a moment for init to reap it; a zombie is gone too.
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap().stdout;
+            let state = String::from_utf8_lossy(&state).trim().to_owned();
+            if state.is_empty() || state.starts_with('Z') { return }
+            assert!(Instant::now() < end, "process {pid} is still running ({state})");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// Windows Credential Manager checks. They work only on their own disposable entries under a

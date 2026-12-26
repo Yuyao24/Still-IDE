@@ -19,8 +19,9 @@
 //!   transfer that was cut short or garbled; it is not a cryptographic check.
 use crate::{
     config::SshHost,
+    encoding,
     sensitive::{is_sensitive, PathCheck},
-    workspace::Result,
+    workspace::{Result, Stamp, DISK_CHANGED, DISK_DELETED, READ_ONLY},
 };
 use std::collections::HashMap;
 use tauri::AppHandle;
@@ -150,6 +151,28 @@ done
 finish OK
 "#;
 
+/// Args: root, then relative paths. One answer per path: f<i> (seconds since 1970 it was last changed, and
+/// its size), m<i> (certainly missing: the nearest folder that exists is inside the project), u<i> (can't tell).
+const STAMPS: &str = r#"
+base=$1; shift
+i=0
+for rel do
+  i=$((i + 1)); p="$base/$rel"
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    if resolve "$p" && inside "$RES" && [ -f "$RES" ] && s=$(stat -c '%Y %s' "$RES" 2>/dev/null || stat -f '%m %z' "$RES" 2>/dev/null); then out "f$i" "$s"
+    else out "u$i" -; fi
+  else
+    near=$rel
+    while :; do
+      case $near in */*) near=${near%/*}; pp="$base/$near" ;; *) near=''; pp=$base ;; esac
+      if [ -z "$near" ] || [ -e "$pp" ] || [ -L "$pp" ]; then break; fi
+    done
+    if resolve "$pp" && inside "$RES" && [ -x "$RES" ]; then out "m$i" -; else out "u$i" -; fi
+  fi
+done
+finish OK
+"#;
+
 /// Args: root, path. Lists a folder inside the project.
 const LIST: &str = r#"
 if [ -z "$2" ]; then t=$root; else resolve "$1/$2" || finish UNRESOLVED; t=$RES; fi
@@ -186,16 +209,34 @@ case $2 in
   mkdir) there "$from" && finish EXISTS; mkdir "$from" 2>/dev/null || finish FAILED ;;
   touch) there "$from" && finish EXISTS; ( set -C; : > "$from" ) 2>/dev/null || finish FAILED ;;
   rename) there "$from" || finish MISSING; place "$4"; check $?; to=$PLACE; there "$to" && finish EXISTS; mv "$from" "$to" 2>/dev/null || finish FAILED ;;
+  copy)
+    there "$from" || finish MISSING; place "$4"; check $?; to=$PLACE; there "$to" && finish EXISTS
+    [ -d "$from" ] && [ ! -L "$from" ] && case $to in "$from"/*) finish INTOSELF ;; esac
+    # The new name is claimed first, in one step that fails if it is taken, so nothing that appeared
+    # meanwhile is written over, and only what was made here is removed when the copy fails.
+    if [ -L "$from" ]; then
+      # Made anew: some BSD cp follow a link given on its own. (The x keeps line breaks at its end.)
+      l=$(readlink "$from" 2>/dev/null && echo x) || finish FAILED
+      l=${l%??}
+      ln -s -- "$l" "$to" 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      [ -L "$to" ] || finish EXISTS
+    elif [ -d "$from" ]; then
+      mkdir "$to" 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      cp -RPp "$from/." "$to/" 2>/dev/null || { chmod -R u+rwx "$to" 2>/dev/null; rm -rf "$to" 2>/dev/null; finish FAILED; }
+    elif [ -f "$from" ]; then
+      ( set -C; : > "$to" ) 2>/dev/null || { there "$to" && finish EXISTS; finish FAILED; }
+      cp -p "$from" "$to" 2>/dev/null || { rm -f "$to" 2>/dev/null; finish FAILED; }
+    else finish FAILED; fi ;;
   delete) there "$from" || finish MISSING; rm -rf "$from" 2>/dev/null || finish FAILED ;;
   *) finish BADOP ;;
 esac
 finish OK
 "#;
 
-/// Args: root, query, -F|-E, -i or -, -w or -, then excludes as f:PATTERN (files) or d:PATTERN (folders).
+/// Args: root, query, -F|-E, -i or -, -w or -, folder to stay in or -, then excludes as f:PATTERN (files) or d:PATTERN (folders).
 /// A grep without --exclude (BusyBox) searches without any excludes; results are filtered in Rust.
 const GREP: &str = r#"
-q=$2; m=$3; ci=$4; ww=$5; shift 5
+q=$2; m=$3; ci=$4; ww=$5; in=$6; base=$1; shift 6
 excl=0; grep --exclude=still-probe --exclude-dir=still-probe -e x /dev/null >/dev/null 2>&1; [ $? -le 1 ] && excl=1
 [ $excl = 1 ] && set -- "$@" d:.git d:node_modules d:.venv d:__pycache__
 n=$#
@@ -207,10 +248,17 @@ done
 shift $n
 [ "$ci" = - ] || set -- "$@" -i
 [ "$ww" = - ] || set -- "$@" -w
+at=.
+if [ "$in" != - ]; then
+  resolve "$base/$in" || finish UNRESOLVED
+  inside "$RES" || finish OUTSIDE
+  [ -d "$RES" ] || finish NOTDIR
+  at="./$in"
+fi
 cd "$root" 2>/dev/null || finish ROOT
 out status OK
 printf 'STILLFS1 data\n'
-grep -rnI "$m" "$@" -e "$q" . 2>/dev/null | head -n 2001
+grep -rnI "$m" "$@" -e "$q" "$at" 2>/dev/null | head -n 2001
 exit 0
 "#;
 
@@ -257,6 +305,7 @@ if [ "$6" != - ]; then
   [ "$s" = "$6" ] || { rm -f "$up"; finish CHANGED; }
 fi
 out mode "$mode"
+if [ ! -w "$t" ] || [ $(( 0$mode & 0222 )) -eq 0 ]; then rm -f "$up"; finish READONLY; fi
 amroot=0; [ "$(id -u 2>/dev/null)" = 0 ] && amroot=1
 if [ $(( 0$mode & 06000 )) -ne 0 ] && [ $amroot = 0 ] && [ ! -O "$t" ]; then rm -f "$up"; finish REFUSED_SETID; fi
 caps=none; capv=''
@@ -471,6 +520,8 @@ fn message(status: &str) -> String {
         "BACKUP_INSECURE" => "The backup couldn't be protected, so nothing was changed.".into(),
         "BACKUP_COPY" => "The backup copy didn't match the original, so nothing was changed.".into(),
         "RESTORED" => "Not saved: the new contents didn't arrive intact, so the original was put back.".into(),
+        "INTOSELF" => "A folder can’t be copied into itself.".into(),
+        "READONLY" => READ_ONLY.into(),
         "NOPARENT" => "The parent folder doesn't exist.".into(),
         "MISSING" => "That file or folder doesn't exist.".into(),
         _ => "The remote operation failed.".into(),
@@ -576,9 +627,12 @@ pub fn check(runner: &dyn Runner, root: &str, rel: &str) -> Result<PathCheck> {
 /// Reads a file inside the project. With `expect`, only the file that was checked earlier
 /// (same resolved path and identity) is read.
 pub fn read(runner: &dyn Runner, root: &str, rel: &str, base64: bool, expect: Option<&Resolved>) -> Result<(Vec<u8>, Resolved)> {
+    read_up_to(runner, root, rel, base64, expect, if base64 { BINARY_LIMIT } else { TEXT_LIMIT })
+}
+
+fn read_up_to(runner: &dyn Runner, root: &str, rel: &str, base64: bool, expect: Option<&Resolved>, limit: u64) -> Result<(Vec<u8>, Resolved)> {
     check_root(root)?;
     check_rel(rel, false)?;
-    let limit = if base64 { BINARY_LIMIT } else { TEXT_LIMIT };
     let (path, ident) = expect.map(|e| (e.path.as_str(), e.ident.as_str())).unwrap_or(("-", "-"));
     let limit_text = limit.to_string();
     let args = [root, rel, if base64 { "base64" } else { "text" }, path, ident, limit_text.as_str()];
@@ -619,14 +673,14 @@ pub fn list(runner: &dyn Runner, root: &str, rel: &str) -> Result<Vec<u8>> {
     answer.data.ok_or_else(unclear)
 }
 
-/// Creates, renames or deletes inside the project, with every parent resolved on the server.
+/// Creates, renames, copies or deletes inside the project, with every parent resolved on the server.
 pub fn file_op(runner: &dyn Runner, root: &str, op: &str, rel: &str, target: Option<&str>) -> Result<()> {
     check_root(root)?;
     check_rel(rel, false)?;
     if let Some(target) = target {
         check_rel(target, false)?;
     }
-    let answer = parse(&runner.run(&command_line(runner.shell(), FS, &[root, op, rel, target.unwrap_or("-")])?, None, 30)?)?;
+    let answer = parse(&runner.run(&command_line(runner.shell(), FS, &[root, op, rel, target.unwrap_or("-")])?, None, if op == "copy" { 300 } else { 30 })?)?;
     match answer.status() {
         "OK" => Ok(()),
         other => Err(message(other)),
@@ -635,9 +689,13 @@ pub fn file_op(runner: &dyn Runner, root: &str, op: &str, rel: &str, target: Opt
 
 /// Searches the project with grep; protected names are excluded on the server where grep allows
 /// it (callers still filter every result by its resolved path).
-pub fn grep(runner: &dyn Runner, root: &str, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+pub fn grep(runner: &dyn Runner, root: &str, folder: Option<&str>, query: &str, regex: bool, case_sensitive: bool, whole_word: bool, excludes: &[String]) -> Result<Vec<u8>> {
     check_root(root)?;
-    let mut args: Vec<&str> = vec![root, query, if regex { "-E" } else { "-F" }, if case_sensitive { "-" } else { "-i" }, if whole_word { "-w" } else { "-" }];
+    if let Some(folder) = folder {
+        check_rel(folder, false)?;
+    }
+    let mut args: Vec<&str> = vec![root, query, if regex { "-E" } else { "-F" }, if case_sensitive { "-" } else { "-i" }, if whole_word { "-w" } else { "-" }, folder.unwrap_or("-")];
     args.extend(excludes.iter().map(String::as_str));
     let answer = parse(&runner.run(&command_line(runner.shell(), GREP, &args)?, None, 60)?)?;
     if answer.status() != "OK" {
@@ -656,6 +714,61 @@ pub struct Expect<'a> {
     pub sha256: &'a str,
     pub resolved: &'a str,
     pub ident: &'a str,
+}
+
+/// Looks at several files in one round trip, without reading them.
+pub fn stamps(runner: &dyn Runner, root: &str, rels: &[&str]) -> Result<Vec<Stamp>> {
+    check_root(root)?;
+    for rel in rels {
+        check_rel(rel, false)?;
+    }
+    let mut args = vec![root];
+    args.extend(rels);
+    let answer = parse(&runner.run(&command_line(runner.shell(), STAMPS, &args)?, None, 25)?)?;
+    if answer.status() != "OK" {
+        return Err(message(answer.status()));
+    }
+    Ok((1..=rels.len())
+        .map(|i| {
+            if answer.get(&format!("m{i}")).is_some() {
+                return Stamp::no_file("missing");
+            }
+            let found = answer.get(&format!("f{i}")).and_then(|text| text.split_once(' ')).and_then(|(time, size)| Some((time.parse::<u64>().ok()?, size.parse().ok()?)));
+            found.map_or(Stamp::no_file("unknown"), |(time, size)| Stamp { state: "file", modified: Some(time * 1000), size })
+        })
+        .collect())
+}
+
+/// Saves a file that was read earlier as `previous` (with plain line endings), only if the server still
+/// has that text: checked here, and again on the server just before the write. The file's own line
+/// endings are kept.
+pub fn save(runner: &dyn Runner, root: &str, rel: &str, contents: &str, previous: &str) -> Result<()> {
+    // Text can grow past what the editor opens, and still has to be saved.
+    let (bytes, resolved) = match read_up_to(runner, root, rel, false, None, BINARY_LIMIT) {
+        Ok(found) => found,
+        Err(error) => {
+            let missing = stamps(runner, root, &[rel]).is_ok_and(|found| found[0].state == "missing");
+            return Err(if missing { DISK_DELETED.into() } else { error });
+        }
+    };
+    let sha: String = crate::safe_fs::sha256(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let (current, encoding) = encoding::decode(bytes).map_err(|_| DISK_CHANGED.to_string())?;
+    if plain(&current) != plain(previous) {
+        return Err(DISK_CHANGED.into());
+    }
+    let contents = if current.contains("\r\n") { plain(contents).replace('\n', "\r\n") } else { contents.to_owned() };
+    let contents = encoding::encode(contents, encoding)?;
+    let expect = |sha256| Some(Expect { sha256, resolved: &resolved.path, ident: &resolved.ident });
+    let saved = match write(runner, root, rel, &contents, expect(&sha)) {
+        // No SHA-256 tool on this server: the check above and the file's identity have to do.
+        Err(error) if error == message("NOHASH") => write(runner, root, rel, &contents, expect("-")),
+        other => other,
+    };
+    saved.map_err(|error| if error == message("CHANGED") { DISK_CHANGED.into() } else { error })
+}
+
+fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// POSIX `cksum`: CRC-32 (polynomial 0x04C11DB7, most significant bit first) over the bytes and

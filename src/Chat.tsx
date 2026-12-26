@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, explain, githubFallbackModels, isCompatible, keys } from './ai'
-import { renderMarkdown } from './Preview'
-import { mod } from './bridge'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
+import { Copy, FilePlus2, Quote, RotateCcw } from 'lucide-react'
+import { type AgentHost, type AiSettings, type Approval, type ChatMessage, type ClaudeHistory, type Mode, type OllamaMessage, Redactor, askClaude, askCompatible, askOllama, compatible, currentModel, explain, isCompatible, keys, onKeyChange } from './ai'
+import { LiveMarkdown } from './liveMarkdown'
+import { clipboard, mod } from './bridge'
+import { grouped } from './menus'
+import type { MenuEntry } from './ui'
+import type { Notify } from './notices'
 
 type ToolCall = { id: string; name: string; summary: string; state: 'running' | 'done' | 'declined' | 'failed'; detail?: string }
 type Pending = { id: string; request: Approval; answer: (ok: boolean) => void }
-interface Turn { id: string; role: 'user' | 'assistant'; text: string; thinking?: string; tools: ToolCall[]; error?: string; approvals?: Pending[] }
+interface Turn { id: string; role: 'user' | 'assistant'; text: string; thinking?: string; tools: ToolCall[]; error?: string; note?: string; done?: boolean; approvals?: Pending[] }
 
 /** A small line diff for the approval card: removed and added lines with a little context. */
 function diffLines(before: string, after: string) {
@@ -49,22 +53,49 @@ function ApprovalCard({ pending, provider, onAnswer }: { pending: Pending; provi
   </div>
 }
 
-function Reply({ turn, provider, onAnswer }: { turn: Turn; provider: string; onAnswer: (pending: Pending, ok: boolean) => void }) {
-  const html = useMemo(() => turn.text ? renderMarkdown(turn.text) : '', [turn.text])
+/** What a screen reader hears when the assistant needs an answer. */
+function question(request: Approval) {
+  if (request.kind === 'read') return `Let the assistant read ${request.path}?`
+  if (request.kind === 'command') return `Run this command? ${request.command}`
+  return `${request.before ? 'Change' : 'Create'} ${request.path}?`
+}
+
+/** The most of a finished reply that is read out by itself; the rest is in the chat. */
+const READ_OUT = 1500
+
+/** A reply's text as Markdown, drawn block by block while it is written. */
+function ReplyText({ text, done }: { text: string; done: boolean }) {
+  const box = useRef<HTMLDivElement>(null)
+  const live = useRef<LiveMarkdown | null>(null)
+  useLayoutEffect(() => {
+    live.current ??= new LiveMarkdown(box.current!)
+    live.current.update(text, done)
+  }, [text, done])
+  return <div ref={box} className="chat-text doc-markdown" onClick={event => {
+    const block = (event.target as Element).closest('pre')
+    if (block && (event.target as Element).closest('.chat-copy')) void navigator.clipboard.writeText(block.textContent ?? '')
+  }} />
+}
+
+function Reply({ turn, provider, onAnswer, onMenu }: { turn: Turn; provider: string; onAnswer: (pending: Pending, ok: boolean) => void; onMenu: (event: MouseEvent<HTMLElement>) => void }) {
   const [showThinking, setShowThinking] = useState(false)
-  return <div className="chat-turn assistant">
+  return <div className="chat-turn assistant" onContextMenu={onMenu}>
     {turn.thinking && <button className="chat-thinking" onClick={() => setShowThinking(value => !value)} aria-expanded={showThinking}>{showThinking ? 'Hide thinking' : 'Thought about it'}</button>}
     {showThinking && turn.thinking && <p className="chat-thinking-text">{turn.thinking}</p>}
     {turn.tools.map(tool => <div key={tool.id} className={'chat-tool state-' + tool.state} title={tool.detail}>
       <i aria-hidden="true" />{tool.summary}{tool.state === 'declined' && ' · ' + (tool.detail ?? 'declined')}{tool.state === 'failed' && ' · ' + (tool.detail ?? 'failed')}
     </div>)}
     {turn.approvals?.map(pending => <ApprovalCard key={pending.id} pending={pending} provider={provider} onAnswer={ok => onAnswer(pending, ok)} />)}
-    {html && <div className="chat-text doc-markdown" dangerouslySetInnerHTML={{ __html: html }} onClick={event => {
-      const block = (event.target as Element).closest('pre')
-      if (block && (event.target as Element).closest('.chat-copy')) void navigator.clipboard.writeText(block.textContent ?? '')
-    }} />}
+    {turn.text && <ReplyText text={turn.text} done={Boolean(turn.done)} />}
+    {turn.note && <p className="chat-error" role="alert">{turn.note}</p>}
     {turn.error && <p className="chat-error" role="alert">{turn.error}</p>}
   </div>
+}
+
+/** Terminal text as a code block, whatever backticks it holds itself. */
+function fenced(text: string) {
+  const fence = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map(run => run[0].length + 1)))
+  return fence + '\n' + text.replace(/\s+$/, '') + '\n' + fence + '\n\n'
 }
 
 interface Props {
@@ -76,10 +107,16 @@ interface Props {
   onSettings: () => void
   onClose: () => void
   focusKey: number
+  /** Text to quote in the message box (from the terminal), taken once. */
+  quote: string | null
+  onQuoted: () => void
+  onMenu: (event: MouseEvent, items: MenuEntry[], onLeave: () => void) => void
+  onNewFile: (text: string) => void
+  notify: Notify
 }
 
 /** The Chat island: ask about the project, or let the agent make changes you approve one by one. */
-export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose, focusKey }: Props) {
+export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose, focusKey, quote, onQuoted, onMenu, onNewFile, notify }: Props) {
   const [turns, setTurns] = useState<Turn[]>([])
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem('still.chat.mode') as Mode) || 'agent')
   const [input, setInput] = useState('')
@@ -88,26 +125,79 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
   const [attach, setAttach] = useState(true)
   const claude = useRef<ClaudeHistory>([])
   const ollama = useRef<OllamaMessage[]>([])
-  const github = useRef<ChatMessage[]>([])
+  const compat = useRef<ChatMessage[]>([])
   const abort = useRef<AbortController | null>(null)
   // Approved secrets for this chat, kept out of every later request (see Redactor in ai.ts).
   const redactor = useRef(new Redactor())
   const list = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
+  const stopButton = useRef<HTMLButtonElement>(null)
+  // When the piece of a reply being drawn was handed over (0: none), and how long the last one took.
+  const drawing = useRef(0)
+  const drawCost = useRef(0)
+
+  /** What a screen reader is told: a question to answer, or a reply once it is finished (never word by word). */
+  const [spoken, setSpoken] = useState('')
 
   const keyed = settings.provider !== 'ollama'
-  useEffect(() => { const provider = settings.provider; if (provider === 'ollama') { setHasKey(true); return } void keys.status(provider).then(setHasKey).catch(() => setHasKey(false)) }, [settings.provider, focusKey])
+  // Asked again whenever a key is saved or removed (in Settings, over the chat).
+  useEffect(() => {
+    const provider = settings.provider
+    if (provider === 'ollama') { setHasKey(true); return }
+    let latest = 0
+    const check = () => {
+      const asked = ++latest
+      const answer = (saved: boolean) => { if (asked === latest) setHasKey(saved) }
+      void keys.status(provider).then(answer, () => answer(false))
+    }
+    check()
+    const stop = onKeyChange(changed => { if (changed === provider) check() })
+    return () => { latest++; stop() }
+  }, [settings.provider, focusKey])
   // The model for an OpenAI-compatible provider: its saved choice, or its first suggestion.
-  const compatModel = isCompatible(settings.provider) ? (settings.provider === 'github' ? settings.githubModel : settings.compatModels?.[settings.provider] || compatible[settings.provider].models[0]) : ''
+  const compatModel = isCompatible(settings.provider) ? currentModel(settings.provider, settings.compatModels?.[settings.provider]) || compatible[settings.provider].models[0] : ''
   useEffect(() => { try { localStorage.setItem('still.chat.mode', mode) } catch { /* ignore */ } }, [mode])
   useEffect(() => { box.current?.focus() }, [focusKey])
   /** Starts over: no history, no remembered secrets, no pending approved operations. */
-  const reset = () => { abort.current?.abort(); setTurns([]); claude.current = []; ollama.current = []; github.current = []; redactor.current.clear(); redactor.current = new Redactor(); clearOps() }
+  const reset = () => { abort.current?.abort(); setTurns([]); setSpoken(''); claude.current = []; ollama.current = []; compat.current = []; redactor.current.clear(); redactor.current = new Redactor(); clearOps() }
   useEffect(() => { reset() }, [projectKey])
   // Opening or closing the chat (or reloading the page) never leaves an approved operation behind.
   useEffect(() => { clearOps(); return () => { abort.current?.abort(); redactor.current.clear(); clearOps() } }, [])
-  useEffect(() => { github.current = [] }, [settings.provider])
-  useEffect(() => { const node = list.current; if (node && node.scrollHeight - node.scrollTop - node.clientHeight < 160) node.scrollTop = node.scrollHeight }, [turns])
+  useEffect(() => { compat.current = [] }, [settings.provider])
+  useEffect(() => {
+    const node = list.current
+    if (node && node.scrollHeight - node.scrollTop - node.clientHeight < 160) node.scrollTop = node.scrollHeight
+    // Measuring the list has laid it out, so this is what showing the last piece of a reply cost.
+    if (drawing.current) { drawCost.current = performance.now() - drawing.current; drawing.current = 0 }
+  }, [turns])
+
+  /** Adds text to the message box, below what is already there, with the caret after it. */
+  function addToInput(text: string) {
+    setInput(previous => (previous.trim() ? previous.trimEnd() + '\n\n' : '') + text)
+    requestAnimationFrame(() => { const node = box.current; if (node) { node.focus(); node.setSelectionRange(node.value.length, node.value.length); node.scrollTop = node.scrollHeight } })
+  }
+  useEffect(() => { if (quote !== null) { onQuoted(); addToInput(fenced(quote)) } }, [quote])
+
+  function messageMenu(event: MouseEvent<HTMLElement>, turn: Turn) {
+    // Boxes to type in and approval buttons keep their own behaviour.
+    if (!turn.text || (event.target as Element).closest('.chat-approval')) return
+    event.preventDefault()
+    const node = event.currentTarget, mine = turn.role === 'user'
+    const shown = mine ? turn.text : (node.querySelector<HTMLElement>('.chat-text')?.innerText ?? turn.text).trim()
+    // What is selected in this message is what gets quoted; otherwise all of it.
+    const selection = getSelection()
+    const part = selection && !selection.isCollapsed && node.contains(selection.anchorNode) && node.contains(selection.focusNode) ? selection.toString().trim() : ''
+    const asked = mine ? turn : turns.slice(0, turns.indexOf(turn)).filter(item => item.role === 'user').at(-1)
+    const copy = (text: string) => { void clipboard.write(text).catch(notify.fail) }
+    onMenu(event, grouped([
+      { label: 'Copy message', icon: Copy, action: () => copy(shown) },
+      !mine && { label: 'Copy as Markdown', action: () => copy(turn.text) },
+      { label: 'Quote in reply', icon: Quote, action: () => addToInput((part || (mine ? turn.text : shown)).split('\n').map(line => ('> ' + line).trimEnd()).join('\n') + '\n\n') },
+    ], [
+      asked && { label: 'Ask again', icon: RotateCcw, disabled: busy, action: () => { void send(asked.text) } },
+      !mine && { label: 'Open as a new file', icon: FilePlus2, disabled: busy && turn === turns.at(-1), action: () => onNewFile(turn.text.trimEnd() + '\n') },
+    ]), () => { if (!part) box.current?.focus() })
+  }
 
   const update = (id: string, change: (turn: Turn) => Turn) => setTurns(previous => previous.map(turn => turn.id === id ? change(turn) : turn))
 
@@ -115,28 +205,49 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     const prompt = text.trim()
     if (!prompt || busy) return
     if (keyed && !hasKey) { onSettings(); return }
-    setInput('')
+    // Asking an earlier question again leaves what is half typed alone.
+    if (text === input) setInput('')
     const replyId = crypto.randomUUID()
     setTurns(previous => [...previous, { id: crypto.randomUUID(), role: 'user', text: prompt, tools: [] }, { id: replyId, role: 'assistant', text: '', tools: [] }])
     setBusy(true)
+    setSpoken('')
     const controller = new AbortController()
     abort.current = controller
     const agentHost: AgentHost = {
       ...host,
       activeFile: attach ? host.activeFile : undefined,
+      run: command => host.run(command, controller.signal),
       approve: request => {
+        // Nothing more happens after Stop, whatever the model still wanted in the same step.
+        if (controller.signal.aborted) return Promise.resolve(false)
         // Auto-apply covers ordinary edits only: never reads, and never files that may hold secrets.
         if (request.kind === 'edit' && settings.autoApproveEdits && !request.sensitive && !request.status) return Promise.resolve(true)
         return new Promise<boolean>(resolve => {
           const pending: Pending = { id: crypto.randomUUID(), request, answer: resolve }
           update(replyId, turn => ({ ...turn, approvals: [...(turn.approvals ?? []), pending] }))
+          setSpoken(question(request))
           controller.signal.addEventListener('abort', () => resolve(false), { once: true })
         })
       },
     }
+    // Text arrives many times a second, so it is shown in pieces: the longer a piece takes to draw, the
+    // longer the wait for the next, which leaves most of the time to the rest of the app.
+    let unshown = '', unshownThinking = '', said = '', ending = ''
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const show = () => {
+      clearTimeout(timer)
+      timer = undefined
+      if (!unshown && !unshownThinking) return
+      const more = unshown, thought = unshownThinking
+      unshown = unshownThinking = ''
+      drawing.current = performance.now()
+      update(replyId, turn => ({ ...turn, text: turn.text + more, thinking: thought ? (turn.thinking ?? '') + thought : turn.thinking }))
+    }
+    const later = () => { timer ??= setTimeout(show, Math.min(1000, Math.max(50, drawCost.current * 6))) }
     const events = {
-      text: (delta: string) => update(replyId, turn => ({ ...turn, text: turn.text + delta })),
-      thinking: (delta: string) => update(replyId, turn => ({ ...turn, thinking: (turn.thinking ?? '') + delta })),
+      text: (delta: string) => { unshown += delta; said += delta; later() },
+      thinking: (delta: string) => { unshownThinking += delta; later() },
+      note: (note: string) => { ending = note; update(replyId, turn => ({ ...turn, note })) },
       tool: (call: ToolCall) => update(replyId, turn => ({ ...turn, tools: turn.tools.some(item => item.id === call.id) ? turn.tools.map(item => item.id === call.id ? call : item) : [...turn.tools, call] })),
     }
     try {
@@ -146,25 +257,31 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
       } else if (isCompatible(settings.provider)) {
         const provider = settings.provider
         if (!await keys.status(provider)) throw new Error('Add a ' + compatible[provider].keyName + ' in Settings → AI.')
-        const noTools = compatible[provider].noTools
-        const tools = !(provider === 'github' && githubFallbackModels.some(model => model.id === compatModel && !model.tools)) && !(noTools && noTools.test(compatModel))
-        github.current = await askCompatible({ provider, model: compatModel, settings, mode, history: github.current, prompt, host: agentHost, events, signal: controller.signal, tools, redactor: redactor.current })
+        compat.current = await askCompatible({ provider, model: compatModel, settings, mode, history: compat.current, prompt, host: agentHost, events, signal: controller.signal, tools: true, redactor: redactor.current })
       } else {
         ollama.current = await askOllama({ settings, mode, history: ollama.current, prompt, host: agentHost, events, signal: controller.signal, redactor: redactor.current })
       }
     } catch (error) {
-      update(replyId, turn => ({ ...turn, error: explain(error) }))
+      ending = controller.signal.aborted ? 'Stopped.' : explain(error)
+      update(replyId, turn => ({ ...turn, error: ending }))
     } finally {
+      show()
+      // The Stop button goes away with the reply; whoever is on it goes on in the message box.
+      if (stopButton.current && document.activeElement === stopButton.current) box.current?.focus()
+      // Notes and errors are read out by themselves (role="alert").
+      setSpoken(ending ? '' : said.length > READ_OUT ? said.slice(0, READ_OUT) + '… The rest is in the chat.' : said)
       // No approved operation outlives its reply.
       clearOps()
       setBusy(false)
       abort.current = null
-      update(replyId, turn => ({ ...turn, approvals: [], tools: turn.tools.map(tool => tool.state === 'running' ? { ...tool, state: 'failed', detail: 'stopped' } : tool) }))
+      update(replyId, turn => ({ ...turn, done: true, approvals: [], tools: turn.tools.map(tool => tool.state === 'running' ? { ...tool, state: 'failed', detail: 'stopped' } : tool) }))
     }
   }
 
   function answer(pending: Pending, ok: boolean) {
     pending.answer(ok)
+    // The card goes away with its buttons.
+    box.current?.focus()
     setTurns(previous => previous.map(turn => turn.approvals?.includes(pending) ? { ...turn, approvals: turn.approvals.filter(item => item !== pending) } : turn))
   }
 
@@ -178,7 +295,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
     <div className="chat-head">
       <div className="chat-head-row">
         <button className="chat-model" onClick={onSettings} title="Change the model in Settings → AI">{modelName}</button>
-        <button className="chat-new" onClick={reset} disabled={busy || !turns.length}>New chat</button>
+        <button className="chat-new" onClick={() => { reset(); box.current?.focus() }} disabled={busy || !turns.length}>New chat</button>
       </div>
       <nav className="under-tabs small chat-modes" aria-label="Chat mode">
         <button className={mode === 'ask' ? 'is-active' : ''} aria-pressed={mode === 'ask'} onClick={() => setMode('ask')} title="Answers questions; reads files but never changes them">Ask</button>
@@ -186,11 +303,11 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
         <span className="chat-mode-note">{mode === 'ask' ? 'Reads, never changes' : 'Edits and runs, with your OK'}</span>
       </nav>
     </div>
-    <div className="chat-list" ref={list} aria-live="polite">
+    <div className="chat-list" ref={list}>
       {!turns.length && <div className="chat-empty">
         {keyed && hasKey === false ? <>
-          <p>{settings.provider === 'github' ? 'Connect GitHub Models with a GitHub token to chat with GPT, Llama, DeepSeek and more about this project.' : isCompatible(settings.provider) ? 'Connect ' + compatible[settings.provider].label + ' with your API key to chat about this project and let the agent make changes.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
-          <button className="text-btn primary" onClick={onSettings}>{settings.provider === 'github' ? 'Add GitHub token' : 'Add API key'}</button>
+          <p>{isCompatible(settings.provider) ? 'Connect ' + compatible[settings.provider].label + ' with your API key to chat about this project and let the agent make changes.' : 'Connect Claude with your Anthropic API key to chat about this project and let the agent make changes.'}</p>
+          <button className="text-btn primary" onClick={onSettings}>Add API key</button>
         </> : <>
           <p>{mode === 'agent' ? 'Ask for a change. The agent reads the code, then shows each edit and command for you to approve.' : 'Ask about this project. Answers can read your files but never change them.'}</p>
           <div className="chat-suggestions">
@@ -200,10 +317,11 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
         </>}
       </div>}
       {turns.map(turn => turn.role === 'user'
-        ? <div key={turn.id} className="chat-turn user">{turn.text}</div>
-        : <Reply key={turn.id} turn={turn} provider={providerLabel} onAnswer={answer} />)}
+        ? <div key={turn.id} className="chat-turn user" onContextMenu={event => messageMenu(event, turn)}>{turn.text}</div>
+        : <Reply key={turn.id} turn={turn} provider={providerLabel} onAnswer={answer} onMenu={event => messageMenu(event, turn)} />)}
       {busy && <span className="chat-working" aria-label="Working"><i /><i /><i /></span>}
     </div>
+    <div className="spoken" role="status">{spoken}</div>
     <form className="chat-input" onSubmit={event => { event.preventDefault(); void send() }}>
       {file && <button type="button" className={'chat-chip' + (attach ? ' on' : '')} onClick={() => setAttach(value => !value)} aria-pressed={attach} title={file.everSensitive ? 'This file may hold secrets, so only its name is included.' : attach ? 'The open file is included. Click to leave it out.' : 'Click to include the open file'}>
         {file.path.split('/').at(-1)}{file.everSensitive ? ' · withheld' : file.selection ? ' · selection' : ''}
@@ -213,7 +331,7 @@ export function Chat({ settings, host, clearOps, projectKey, onSettings, onClose
         onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() } }} />
       <div className="chat-input-row">
         <span className="help">Enter sends · Shift+Enter new line · {mod}+Shift+A</span>
-        {busy ? <button type="button" className="text-btn" onClick={() => { abort.current?.abort(); clearOps() }}>Stop</button>
+        {busy ? <button ref={stopButton} type="button" className="text-btn" onClick={() => { abort.current?.abort(); clearOps(); box.current?.focus() }}>Stop</button>
           : <button type="submit" className="text-btn primary" disabled={!input.trim()}>Send</button>}
       </div>
     </form>

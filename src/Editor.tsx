@@ -1,5 +1,5 @@
-import { type Extension, Annotation, Compartment, EditorSelection, EditorState, Prec, RangeSet, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state'
-import { cursorDocEnd, defaultKeymap, history, historyKeymap, indentWithTab, redo, selectAll, toggleComment, undo } from '@codemirror/commands'
+import { type Extension, type TransactionSpec, Annotation, Compartment, EditorSelection, EditorState, Prec, RangeSet, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state'
+import { cursorDocEnd, defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, selectAll, toggleComment, undo } from '@codemirror/commands'
 import {
   Decoration, type DecorationSet, EditorView, GutterMarker, ViewPlugin, type ViewUpdate, crosshairCursor, drawSelection, dropCursor, gutter, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, highlightTrailingWhitespace, highlightWhitespace, keymap, lineNumbers, rectangularSelection, scrollPastEnd,
@@ -7,8 +7,6 @@ import {
 import { HighlightStyle, Language, LanguageSupport, StreamLanguage, bracketMatching, ensureSyntaxTree, foldAll, foldGutter, foldKeymap, getIndentUnit, indentOnInput, indentUnit, syntaxHighlighting, syntaxTree, unfoldAll } from '@codemirror/language'
 import { gotoLine, highlightSelectionMatches, openSearchPanel, searchKeymap, selectNextOccurrence, selectSelectionMatches } from '@codemirror/search'
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, closeCompletion, completionStatus, hasNextSnippetField, moveCompletionSelection, startCompletion } from '@codemirror/autocomplete'
-import { vim } from '@replit/codemirror-vim'
-import { emacs } from '@replit/codemirror-emacs'
 import { lintGutter, lintKeymap, linter, type Diagnostic as EditorDiagnostic } from '@codemirror/lint'
 import { needsRefresh, relint } from './relint'
 import { Chunk, MergeView, diff as textDiff, unifiedMergeView } from '@codemirror/merge'
@@ -35,7 +33,7 @@ import { kotlin, csharp } from '@codemirror/legacy-modes/mode/clike'
 import { groovy } from '@codemirror/legacy-modes/mode/groovy'
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile'
 import { properties } from '@codemirror/legacy-modes/mode/properties'
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { scopedOccurrences } from './occurrences'
 import { expandSnippetBefore, smartCompletions, sourceColumn } from './completion'
 import { smartTyping } from './smart'
@@ -53,14 +51,14 @@ const look = EditorView.theme({
   '&': { backgroundColor: 'var(--editor)', color: 'var(--ink)', fontSize: 'var(--editor-font-size)', height: '100%' },
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: 'var(--editor-line-height)', fontFeatureSettings: 'var(--font-features)', fontVariantLigatures: 'var(--ligatures)', overflow: 'auto' },
-  '.cm-content': { padding: '20px 0 32px', caretColor: 'var(--ink)' },
+  '.cm-content': { padding: '20px 0 32px', caretColor: 'var(--ink)', '--line-guide': 'color-mix(in srgb, var(--ink) 13%, transparent)' },
   '.cm-line': { padding: '0 28px 0 14px' },
   '.cm-gutters': { backgroundColor: 'var(--editor)', color: 'var(--muted)', borderRight: '0', fontSize: 'calc(var(--editor-font-size) - 2px)' },
-  '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 22px', minWidth: '46px', opacity: '.75' },
+  '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 22px', minWidth: '46px', color: 'var(--line-number)' },
   '.cm-foldGutter .cm-gutterElement': { padding: '0 3px', color: 'var(--muted)', cursor: 'pointer' },
   // See-through so a selection on the current line still shows underneath.
   '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--ink) 3.5%, transparent)' },
-  '.cm-activeLineGutter': { backgroundColor: 'var(--current-line)', color: 'var(--ink)' },
+  '.cm-gutterElement.cm-activeLineGutter': { backgroundColor: 'var(--current-line)', color: 'var(--ink)' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--caret, var(--ink))', borderLeftWidth: '2px' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { background: 'var(--text-selection) !important' },
   '.cm-selectionLayer .cm-selectionBackground': { opacity: '.75' },
@@ -69,7 +67,7 @@ const look = EditorView.theme({
   '.cm-selectionMatch-main': { background: 'var(--occurrence)', outline: '1px solid var(--occurrence-border)' },
   '.cm-occurrence': { background: 'var(--occurrence)' },
   // Language server tooltips and panels, in the same paper style as the rest.
-  '.cm-tooltip.cm-lsp-hover-tooltip, .cm-tooltip.cm-lsp-signature-tooltip': { border: '1px solid var(--line)', boxShadow: '0 8px 24px var(--shadow)', borderRadius: '0', background: 'var(--editor)', maxWidth: 'min(560px, 70vw)', fontFamily: 'var(--font-ui)', fontSize: '12.5px', lineHeight: '1.55' },
+  '.cm-tooltip.cm-lsp-hover-tooltip, .cm-tooltip.cm-lsp-signature-tooltip': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', borderRadius: '0', background: 'var(--float)', maxWidth: 'min(560px, 70vw)', fontFamily: 'var(--font-ui)', fontSize: '12.5px', lineHeight: '1.55' },
   '.cm-lsp-hover-tooltip': { padding: '6px 4px', maxHeight: '320px', overflow: 'auto' },
   '.cm-lsp-documentation': { padding: '0 8px' },
   '.cm-lsp-documentation p': { margin: '4px 0' },
@@ -142,7 +140,7 @@ const look = EditorView.theme({
   '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy var(--red)', textDecorationSkipInk: 'none', textUnderlineOffset: '3px', textDecorationThickness: '1px' },
   '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy var(--amber)', textDecorationSkipInk: 'none', textUnderlineOffset: '3px', textDecorationThickness: '1px' },
   '.cm-lintRange-info': { backgroundImage: 'none', textDecoration: 'underline dotted var(--muted)', textUnderlineOffset: '3px' },
-  '.cm-tooltip.cm-tooltip-lint': { border: '1px solid var(--line)', boxShadow: '0 6px 20px var(--shadow)', fontFamily: 'var(--font-ui)', fontSize: '12px' },
+  '.cm-tooltip.cm-tooltip-lint': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', fontFamily: 'var(--font-ui)', fontSize: '12px' },
   '.cm-diagnostic': { padding: '6px 10px', borderLeft: '2px solid var(--line)' },
   '.cm-diagnostic-error': { borderLeftColor: 'var(--red)' },
   '.cm-diagnostic-warning': { borderLeftColor: 'var(--amber)' },
@@ -160,8 +158,7 @@ const look = EditorView.theme({
   '.cm-sticky': { position: 'absolute', top: '0', left: '0', right: '0', zIndex: '6', overflow: 'hidden', background: 'var(--editor-solid, var(--editor))', boxShadow: '0 1px 0 var(--line), 0 6px 12px -10px var(--shadow)', fontFamily: 'var(--font-mono)', lineHeight: 'var(--editor-line-height)' },
   '.cm-sticky-line': { position: 'relative', zIndex: '1', display: 'flex', alignItems: 'center', cursor: 'pointer', whiteSpace: 'pre', overflow: 'hidden', background: 'var(--editor-solid, var(--editor))' },
   '.cm-sticky-line:last-child': { zIndex: '0' },
-  '.cm-rulers': { position: 'absolute', top: '0', left: '0', width: '0', pointerEvents: 'none', zIndex: '0' },
-  '.cm-ruler': { position: 'absolute', top: '0', bottom: '0', width: '0', borderLeft: '1px solid color-mix(in srgb, var(--ink) 13%, transparent)' },
+  '.cm-size-probe': { position: 'absolute', top: '0', left: '0', visibility: 'hidden', pointerEvents: 'none', whiteSpace: 'pre' },
   '.cm-sticky-line:hover': { background: 'var(--hover)' },
   '.cm-sticky-number': { flex: 'none', boxSizing: 'border-box', width: 'var(--sticky-left)', paddingRight: '26px', textAlign: 'right', color: 'var(--muted)', fontSize: '0.86em' },
   '.cm-sticky-code': { paddingLeft: '14px', overflow: 'hidden', textOverflow: 'ellipsis' },
@@ -172,7 +169,7 @@ const look = EditorView.theme({
   '.cm-panels, .cm-tooltip': { background: 'var(--panel)', color: 'var(--ink)', borderColor: 'var(--line)' },
   '.cm-panels.cm-panels-top': { borderBottom: '1px solid var(--line)' },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': { background: 'var(--selection)', color: 'var(--ink)' },
-  '.cm-tooltip-autocomplete': { border: '1px solid var(--line)', boxShadow: '0 10px 28px var(--shadow)', background: 'var(--editor)', padding: '4px 0 0' },
+  '.cm-tooltip-autocomplete': { border: '1px solid var(--float-line)', boxShadow: 'var(--lift-menu)', background: 'var(--float)', padding: '4px 0 0' },
   '.cm-tooltip-autocomplete > ul': { fontFamily: 'var(--font-mono)', fontSize: 'calc(var(--editor-font-size) - 1px)', minWidth: '320px', maxWidth: 'min(640px, 80vw)', maxHeight: '15em' },
   '.cm-tooltip-autocomplete > ul > li': { display: 'flex', alignItems: 'center', gap: '8px', padding: '3px 12px 3px 10px', lineHeight: '1.5' },
   '.cm-tooltip-autocomplete::after': { content: '"Tab to accept · Enter for a new line"', display: 'block', padding: '6px 12px', borderTop: '1px solid var(--line)', marginTop: '4px', color: 'var(--muted)', fontFamily: 'var(--font-sans)', fontSize: '11px' },
@@ -333,6 +330,15 @@ function completionFor(path: string, whileTyping: boolean) {
   })
 }
 
+/** The Vim and Emacs keys, loaded the first time they are chosen: few people use them, and they are large. */
+const otherKeys: { vim?: () => Extension; emacs?: () => Extension } = {}
+const loadingKeys: Partial<Record<'vim' | 'emacs', Promise<void>>> = {}
+function loadKeys(keys: 'vim' | 'emacs') {
+  return loadingKeys[keys] ??= keys === 'vim'
+    ? import('@replit/codemirror-vim').then(({ vim }) => { otherKeys.vim = () => vim({ status: true }) })
+    : import('@replit/codemirror-emacs').then(({ emacs }) => { otherKeys.emacs = () => emacs() })
+}
+
 const configuration = new Compartment()
 const serverSlot = new Compartment()
 function serverFor(props: Props): Extension {
@@ -346,7 +352,7 @@ function configure(options: EditorOptions, path: string): Extension {
     options.highlightLine ? highlightActiveLine() : [],
     options.centerCaret ? centerCaret : [],
     // Vim and Emacs keys go first, so they see keys before Still's own bindings.
-    options.keys === 'vim' ? Prec.highest(vim({ status: true })) : options.keys === 'emacs' ? Prec.highest(emacs()) : [],
+    options.keys && options.keys !== 'default' ? Prec.highest(otherKeys[options.keys]?.() ?? []) : [],
     // Off: suggestions only appear with Ctrl+Space. On: they appear while typing.
     completionFor(path, options.autocomplete),
     smartTyping(mode(path)?.name ?? '', { constructors: options.constructors !== false, docs: options.docTemplates !== false, fStrings: options.fStrings !== false, comments: options.continueComments === true, closeBrackets: options.closeBrackets !== false }),
@@ -374,16 +380,26 @@ function configure(options: EditorOptions, path: string): Extension {
   ]
 }
 
-/** When the editor font size, line height or font changes (Settings, Ctrl+= / Ctrl+-), measure the lines again,
- *  as CodeMirror does once web fonts load. Otherwise the gutter and the current-line highlight keep the old
- *  line heights and drift away from the text. */
-const remeasureOnFont = ViewPlugin.fromClass(class {
-  constructor(readonly view: EditorView) { addEventListener('still-editor-font', this.refresh) }
-  refresh = () => {
-    (this.view as unknown as { viewState: { mustMeasureContent: boolean | 'refresh' } }).viewState.mustMeasureContent = 'refresh'
-    this.view.requestMeasure()
+/** CodeMirror keeps the line heights and character width it measured, and the gutter is drawn from them. When the
+ *  text's real size changes without it hearing of it (a font that loads late, Settings, Ctrl+= / Ctrl+-, an editor
+ *  shown again), the line numbers and the current-line highlight drift away from the text. A hidden line of text
+ *  in the editor's own font changes size with it, so the lines are measured again whenever that happens. */
+const remeasure = ViewPlugin.fromClass(class {
+  probe = document.createElement('div')
+  observer: ResizeObserver
+  constructor(readonly view: EditorView) {
+    this.probe.className = 'cm-size-probe'
+    this.probe.setAttribute('aria-hidden', 'true')
+    this.probe.textContent = '0'.repeat(20)
+    view.scrollDOM.appendChild(this.probe)
+    this.observer = new ResizeObserver(entries => {
+      // The editor or its text changed size: a plain measure is enough, and also draws the lines that came into view.
+      if (entries.some(entry => entry.target === this.probe)) (view as unknown as { viewState: { mustMeasureContent: boolean | 'refresh' } }).viewState.mustMeasureContent = 'refresh'
+      view.requestMeasure()
+    })
+    for (const element of [this.probe, view.contentDOM, view.scrollDOM]) this.observer.observe(element)
   }
-  destroy() { removeEventListener('still-editor-font', this.refresh) }
+  destroy() { this.observer.disconnect(); this.probe.remove() }
 })
 
 /** How wide this file's code is, for centring it when the sidebar is hidden (Settings → Appearance → Layout).
@@ -416,7 +432,7 @@ const codeWidth = ViewPlugin.fromClass(class {
   }
   apply() {
     const gutters = this.view.dom.querySelector<HTMLElement>('.cm-gutters')?.offsetWidth ?? 0
-    this.view.dom.style.setProperty('--code-width', Math.round(gutters + this.chars * this.view.defaultCharacterWidth + 12) + 'px')
+    this.view.dom.style.setProperty('--code-width', `calc(${gutters + 12}px + ${this.chars}ch)`)
   }
   destroy() { clearTimeout(this.timer) }
 })
@@ -488,34 +504,12 @@ const centerCaret = EditorState.transactionExtender.of(transaction => {
   return keyboard ? { effects: EditorView.scrollIntoView(transaction.newSelection.main.head, { y: 'center' }) } : null
 })
 
-/** Line guides: a thin vertical line at a column (80, 100, 120…), like other editors' rulers. */
-function lineGuides(columns: number[]) {
-  return ViewPlugin.fromClass(class {
-    dom: HTMLDivElement
-    constructor(readonly view: EditorView) {
-      this.dom = document.createElement('div')
-      this.dom.className = 'cm-rulers'
-      this.dom.setAttribute('aria-hidden', 'true')
-      view.scrollDOM.appendChild(this.dom)
-      this.measure()
-    }
-    update(update: ViewUpdate) { if (update.geometryChanged || update.docChanged) this.measure() }
-    measure() {
-      this.view.requestMeasure({
-        read: view => {
-          const content = view.contentDOM
-          const style = getComputedStyle(content.querySelector('.cm-line') ?? content)
-          return { left: content.offsetLeft + (parseFloat(style.paddingLeft) || 0), char: view.defaultCharacterWidth, height: Math.max(view.scrollDOM.clientHeight, content.offsetHeight) }
-        },
-        write: ({ left, char, height }) => {
-          this.dom.style.height = height + 'px'
-          this.dom.innerHTML = columns.map(column => `<div class="cm-ruler" style="left:${left + column * char}px" title="${column} characters"></div>`).join('')
-        },
-      })
-    }
-    destroy() { this.dom.remove() }
-  })
-}
+/** Line guides: a thin vertical line at a column (80, 100, 120…), like other editors' rulers. They are part of the
+ *  code's own background and placed in characters (ch), so they stay on their column while the code moves, when its
+ *  font changes, and out of sight when wrapped lines never reach that far. */
+const lineGuides = (columns: number[]) => EditorView.contentAttributes.of({
+  style: `background: ${columns.map(column => `linear-gradient(var(--line-guide), var(--line-guide)) calc(14px + ${column}ch) 0 / 1px 100% no-repeat`).join(', ')}`,
+})
 
 const indentGuides = ViewPlugin.fromClass(class {
   decorations: DecorationSet
@@ -525,7 +519,6 @@ const indentGuides = ViewPlugin.fromClass(class {
     const builder = new RangeSetBuilder<Decoration>()
     const doc = view.state.doc
     const unit = Math.max(1, getIndentUnit(view.state))
-    const charWidth = view.defaultCharacterWidth
     // The indentation a blank line takes: the smaller of the lines around it (looking a little way).
     const around = (number: number, step: 1 | -1) => {
       for (let at = number + step, seen = 0; at >= 1 && at <= doc.lines && seen < 200; at += step, seen++) {
@@ -544,7 +537,7 @@ const indentGuides = ViewPlugin.fromClass(class {
         if (levels > 0) {
           let decoration = cache.get(levels)
           if (!decoration) {
-            const xs = Array.from({ length: levels }, (_, index) => `calc(14px + ${((index + 1) * unit * charWidth).toFixed(2)}px)`)
+            const xs = Array.from({ length: levels }, (_, index) => `calc(14px + ${(index + 1) * unit}ch)`)
             decoration = Decoration.line({ attributes: { class: 'cm-guided', style: `background-image: ${xs.map(() => 'linear-gradient(var(--indent-guide), var(--indent-guide))').join(', ')}; background-size: ${xs.map(() => '1.5px 100%').join(', ')}; background-position: ${xs.map(x => x + ' 0').join(', ')}` } })
             cache.set(levels, decoration)
           }
@@ -706,6 +699,26 @@ function breakpointGutter(toggle: (line: number) => void, menu: (line: number, e
 /** Marks a change copied in from the same file open in another pane. */
 const synced = Annotation.define<boolean>()
 
+/** The limits are for a large file rewritten from end to end: finding its smallest difference would freeze
+ *  Still for minutes, and a coarser one does as well. */
+const minimalChanges = (current: string, next: string) => textDiff(current, next, { scanLimit: 500, timeout: 200 }).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+/** Brings an editor up to `text` without a step in its undo history. */
+const syncTo = (state: EditorState, text: string): TransactionSpec => ({ changes: minimalChanges(state.doc.toString(), normalize(text)), annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
+/** An outside change as transactions: first anything the editor hadn't caught up with, then the change
+ *  as an undo step apart from the typing around it. Marked synced: the tab already has the text. */
+function outsideTransactions(state: EditorState, { from, to }: OutsideChange) {
+  const sync = state.update(syncTo(state, from))
+  return [sync, sync.state.update({ changes: minimalChanges(sync.state.doc.toString(), normalize(to)), annotations: [synced.of(true), isolateHistory.of('full')] })]
+}
+/** Records an outside change for a tab no editor is showing, so it can be undone when the tab is back. */
+export function rememberOutside(memory: EditorMemory, change: OutsideChange) {
+  if (!memory.state) { memory.pending = [...(memory.pending ?? []), change]; return }
+  for (const transaction of outsideTransactions(memory.state, change)) {
+    memory.state = transaction.state
+    memory.scroll = memory.scroll?.map(transaction.changes)
+  }
+}
+
 // ---- Coverage: a thin bar beside lines the tests ran (green) and didn't (red) ----
 const setCoverage = StateEffect.define<{ covered: number[]; missed: number[] } | null>()
 class CoverageMarker extends GutterMarker {
@@ -798,15 +811,26 @@ function setup(): Extension {
   return [
     highlightSpecialChars(), history(), dropCursor(), EditorState.allowMultipleSelections.of(true),
     indentOnInput(), syntaxHighlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
-    crosshairCursor(), look, fadingScrollbars, remeasureOnFont, caretGuard, codeWidth,
+    crosshairCursor(), look, fadingScrollbars, remeasure, caretGuard, codeWidth,
     keymap.of([
       { key: 'F2', run: view => serverCommands.rename(view) || renameOccurrences(view) },
       { key: 'F12', run: view => { const handler = definitionHandlers.get(view); if (!handler) return false; handler(); return true } },
       ...defaultKeymap.filter(binding => binding.key !== 'Mod-Shift-k' && binding.key !== 'Mod-Enter'),
       { key: 'Mod-Shift-d', run: duplicateLine },
+      // (On a Mac, Ctrl+H deletes and Cmd+H hides the app.)
+      { win: 'Ctrl-h', linux: 'Ctrl-h', mac: 'Cmd-Alt-f', run: openReplace, scope: 'editor search-panel' },
       ...searchKeymap, ...historyKeymap, ...foldKeymap, ...lintKeymap, indentWithTab,
     ]),
   ]
+}
+
+/** The find panel with the keyboard in Replace, or in Find while there is nothing to look for yet. */
+function openReplace(view: EditorView) {
+  openSearchPanel(view)
+  const field = (name: string) => view.dom.querySelector<HTMLInputElement>(`.cm-search [name="${name}"]`)
+  // (Text that can only be read has no Replace.)
+  if (field('search')?.value) { field('replace')?.focus(); field('replace')?.select() }
+  return true
 }
 
 const definitionHandlers = new WeakMap<EditorView, () => void>()
@@ -891,7 +915,7 @@ export function captureSelection(state: EditorState, path: string): CodeCapture 
   return { path, startLine: first.number, lines }
 }
 
-export type EditorCommand = 'undo' | 'redo' | 'selectAll' | 'comment' | 'foldAll' | 'unfoldAll' | 'rename' | 'gotoLine' | 'selectNext' | 'find' | 'cut' | 'copy' | 'end' | 'lint' | 'definition' | 'references' | 'format' | 'server'
+export type EditorCommand = 'undo' | 'redo' | 'selectAll' | 'comment' | 'foldAll' | 'unfoldAll' | 'rename' | 'gotoLine' | 'selectNext' | 'find' | 'replace' | 'cut' | 'copy' | 'end' | 'lint' | 'definition' | 'references' | 'format' | 'server'
 export interface CodeIssue { line: number; column: number; endLine?: number | null; endColumn?: number | null; severity: 'error' | 'warning' | 'info'; message: string }
 export interface LiveIssue { line: number; column: number; severity: 'error' | 'warning' | 'info'; message: string; source: string }
 export interface EditorHandle {
@@ -910,10 +934,19 @@ export interface EditorHandle {
   /** Where the caret is on screen, for a menu beside it. */
   caretPoint: () => { x: number; y: number } | null
   text: () => string
+  /** The file this editor changes; null when it only shows text (a diff, an old version). */
+  file: string | null
+  /** Makes a change that came from outside (the assistant) as one undo step of its own. */
+  applyOutside: (change: OutsideChange) => void
+  /** Takes the tab's new text at once, without an undo step. */
+  follow: (text: string) => void
   /** Trims trailing spaces and/or ensures a final newline, in the editor (undoable); returns the new text. */
   tidy: (options: { trim: boolean; finalNewline: boolean }) => string | null
 }
-export interface EditorMemory { state?: EditorState; top?: number; left?: number; scroll?: StateEffect<unknown> }
+/** A tab's text before and after a change made outside the editor. */
+export interface OutsideChange { from: string; to: string }
+/** `pending`: outside changes to a file no editor has shown yet, for its first one to make undoable. */
+export interface EditorMemory { state?: EditorState; top?: number; left?: number; scroll?: StateEffect<unknown>; pending?: OutsideChange[] }
 interface Props {
   path: string
   text: string
@@ -923,7 +956,8 @@ interface Props {
   readOnly?: boolean
   options: EditorOptions
   diagnostics: Diagnostic[]
-  onEdit: (text: string) => void
+  /** `base`: the text this editor last had from its owner, so an edit made against older text can be told apart. */
+  onEdit: (text: string, base: string) => void
   onCursor: (cursor: Cursor) => void
   onBlur?: () => void
   handle: (value: EditorHandle | null) => void
@@ -984,6 +1018,7 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
         case 'gotoLine': return gotoLine(editor)
         case 'selectNext': return selectNextOccurrence(editor)
         case 'find': return openSearchPanel(editor)
+        case 'replace': editor.focus(); return openReplace(editor)
         case 'end': return cursorDocEnd(editor)
         case 'lint': relint(editor); return true
         case 'copy': return Boolean(copy())
@@ -995,10 +1030,13 @@ function handleFor(editor: EditorView, path: string, lineLimit: () => number = (
       }
     },
     text: () => editor.state.doc.toString(),
+    file: editor.state.readOnly ? null : path,
+    applyOutside: change => editor.dispatch(outsideTransactions(editor.state, change)),
+    follow: next => editor.dispatch(syncTo(editor.state, next)),
     replaceAll: next => {
       const current = editor.state.doc.toString()
       if (current === next || editor.state.readOnly) return
-      const changes = textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
+      const changes = minimalChanges(current, next)
       editor.dispatch({ changes, userEvent: 'input.format' })
     },
     tidy: ({ trim, finalNewline }) => {
@@ -1113,11 +1151,16 @@ export default function Editor(props: Props) {
     const current = callbacks.current
     if (!host.current) return
     const source = normalize(current.diff?.after ?? current.text)
+    // A new file (or a restored state) forgets the last file's text: until the text effect below
+    // catches up, an edit's base is this file's text (see onEdit).
+    emitted.current = null
     const listener = EditorView.updateListener.of(update => {
       if (update.docChanged && !current.diff && !update.transactions.every(transaction => transaction.annotation(synced))) {
         const text = update.state.doc.toString()
+        // The base is read before it's replaced: the text this edit was made on.
+        const base = emitted.current ?? callbacks.current.text
         emitted.current = text
-        callbacks.current.onEdit(text)
+        callbacks.current.onEdit(text, base)
       }
       // Edits above a breakpoint move it; tell the owner where it went.
       if (update.docChanged && update.startState.field(breakpointField, false)?.size) {
@@ -1177,9 +1220,19 @@ export default function Editor(props: Props) {
     const line = current.initialLine ?? 1
     const initialPosition = source.split('\n').slice(0, line - 1).reduce((sum, item) => sum + item.length + 1, 0)
     const memory = current.memory
+    const selection = { anchor: Math.min(initialPosition, source.length) }
+    const freshState = () => {
+      if (!memory?.pending) return EditorState.create({ doc: source, extensions, selection })
+      // Changed by the assistant before it was first shown: start from the earlier text, so undo works.
+      let state = EditorState.create({ doc: normalize(memory.pending[0].from), extensions })
+      for (const change of memory.pending) for (const transaction of outsideTransactions(state, change)) state = transaction.state
+      memory.pending = undefined
+      state = state.update(syncTo(state, source)).state
+      return state.update({ selection }).state
+    }
     const editor = new EditorView({
       parent: host.current,
-      state: memory?.state ?? EditorState.create({ doc: source, extensions, selection: { anchor: Math.min(initialPosition, source.length) } }),
+      state: memory?.state ?? freshState(),
       // Come back to the exact line that was at the top, not to the caret (or the end of the file).
       scrollTo: memory?.state ? memory.scroll : undefined,
     })
@@ -1257,18 +1310,23 @@ export default function Editor(props: Props) {
     // Remember it as the text in step, so the same text coming back later (a stash brought back,
     // an undo elsewhere) is applied rather than mistaken for this editor's own last edit.
     emitted.current = props.text
-    const next = normalize(props.text)
-    const current = editor.state.doc.toString()
-    if (next === current) return
-    const changes = textDiff(current, next).map(change => ({ from: change.fromA, to: change.toA, insert: next.slice(change.fromB, change.toB) }))
-    editor.dispatch({ changes, annotations: [synced.of(true), Transaction.addToHistory.of(false)] })
+    if (normalize(props.text) === editor.state.doc.toString()) return
+    editor.dispatch(syncTo(editor.state, props.text))
   }, [props.text, props.diff, props.path])
 
   const options = props.options
+  const [keysReady, setKeysReady] = useState(false)
+  useEffect(() => {
+    const { keys } = options
+    if (!keys || keys === 'default' || otherKeys[keys]) return
+    let live = true
+    void loadKeys(keys).then(() => { if (live) setKeysReady(true) }).catch(() => {})
+    return () => { live = false; setKeysReady(false) }
+  }, [options.keys])
   useEffect(() => {
     view.current?.dispatch({ effects: configuration.reconfigure(configure(props.options, props.path)) })
   }, [options.wrap, options.lineNumbers, options.highlightLine, options.tabSize, options.autocomplete, options.occurrences, options.whitespace,
-    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret, options.keys])
+    options.indentGuides, options.closeBrackets, options.scrollPastEnd, options.cursorBlink, options.folding, options.blameColumn, options.constructors, options.sticky, options.docTemplates, options.fStrings, options.continueComments, options.spellCheck, (options.rulers ?? []).join(), options.centerCaret, options.keys, keysReady])
 
   useEffect(() => {
     const editor = view.current
@@ -1315,7 +1373,15 @@ export default function Editor(props: Props) {
   return <div className={'editor-host' + (split ? ' split-diff' : '')} ref={host} onContextMenu={event => {
     const editor = view.current
     // A gutter that has its own menu (breakpoints) has already handled the click.
-    if (!editor || !props.onContextMenu || event.defaultPrevented || (event.target as Element).closest('.cm-breakpoints') || !(event.target as Element).closest('.cm-content, .cm-gutters')) return
+    if (!editor || !props.onContextMenu || event.defaultPrevented) return
+    const target = event.target as Element
+    // Beside the text the click means the line, not the nearest word: every gutter has the breakpoints' menu.
+    if (target.closest('.cm-gutters')) {
+      event.preventDefault()
+      if (!props.diff && !props.readOnly && !target.closest('.cm-breakpoints')) props.onBreakpointMenu?.(editor.state.doc.lineAt(editor.lineBlockAtHeight(event.clientY - editor.documentTop).from).number, event.nativeEvent)
+      return
+    }
+    if (!target.closest('.cm-content')) return
     event.preventDefault()
     // Right-clicking outside the selection moves the caret there first.
     const position = editor.posAtCoords({ x: event.clientX, y: event.clientY })
@@ -1360,18 +1426,23 @@ export function minimapTokens(code: string, path: string, maxLines = 6000): [num
   return runs
 }
 
-/** Highlighted HTML for a code block (used by the Markdown preview). Unknown languages come back escaped and plain. */
-export function highlightToHtml(code: string, languageName: string) {
+/** Highlighted HTML for a code block (used by the Markdown preview). Unknown languages come back escaped and plain.
+ *  `columns` leaves out the rest of longer lines, without changing how anything is coloured. */
+export function highlightToHtml(code: string, languageName: string, columns = Infinity) {
   const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const alias: Record<string, string> = { python: 'py', py: 'py', js: 'js', javascript: 'js', ts: 'ts', typescript: 'ts', tsx: 'tsx', jsx: 'jsx', java: 'java', json: 'json', html: 'html', css: 'css', rust: 'rs', rs: 'rs', go: 'go', c: 'c', cpp: 'cpp', 'c++': 'cpp', sh: 'sh', bash: 'sh', shell: 'sh', zsh: 'sh', yaml: 'yml', yml: 'yml', toml: 'toml', sql: 'sql', xml: 'xml', kotlin: 'kt', ruby: 'rb', powershell: 'ps1', md: 'md', markdown: 'md' }
   const found = mode('x.' + (alias[languageName.toLowerCase()] ?? languageName.toLowerCase()))
-  if (!found) return escape(code)
+  const plain = () => escape(columns === Infinity ? code : code.split('\n').map(line => line.slice(0, columns)).join('\n'))
+  if (!found) return plain()
   const loaded = found.load()
   const parser = loaded instanceof LanguageSupport ? loaded.language.parser : loaded instanceof Language ? loaded.parser : null
-  if (!parser) return escape(code)
-  let html = ''
-  highlightCode(code, parser.parse(code), tokenNames, (text, classes) => {
+  if (!parser) return plain()
+  let html = '', column = 0
+  highlightCode(code, parser.parse(code), tokenNames, (piece, classes) => {
+    const text = piece.slice(0, Math.max(0, columns - column))
+    column += piece.length
+    if (!text) return
     html += classes ? `<span class="tok-${classes.split(' ')[0]}">${escape(text)}</span>` : escape(text)
-  }, () => { html += '\n' })
+  }, () => { html += '\n'; column = 0 })
   return html
 }

@@ -2,7 +2,8 @@
 // everything it called; callers above callees) and a table of where time went in each function
 // itself. Click a bar to zoom into it; double-click a bar or a row to open that line.
 import { useMemo, useState } from 'react'
-import { Flame, Play } from 'lucide-react'
+import { Flame, Play, TriangleAlert } from 'lucide-react'
+import { tabKeys } from './focus'
 import { Icon } from './ui'
 
 /** What tracemalloc found: the lines holding the most memory at the end, and the peak. */
@@ -60,30 +61,48 @@ function hue(text: string) {
 }
 
 /** The profiler's header: which kind of profile (Time or Memory, as quiet tabs), what it found, and Run again. */
-function ProfileHead({ memory, running, canRun, onRun, children, extra }: { memory: boolean; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; children: React.ReactNode; extra?: React.ReactNode }) {
+function ProfileHead({ memory, running, canRun, onRun, onMode, children, extra, first }: { memory: boolean; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; onMode: (memory: boolean) => void; children: React.ReactNode; extra?: React.ReactNode; /** Nothing recorded yet: the page has its own button. */ first?: boolean }) {
   return <div className="dbg-bar prof-head">
-    <span className="prof-modes" role="tablist" aria-label="Kind of profile">
-      <button role="tab" aria-selected={!memory} className={!memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(false)} title="Where the time goes (flame graph)">Time</button>
-      <button role="tab" aria-selected={memory} className={memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onRun(true)} title="Which lines hold memory">Memory</button>
+    <span className="prof-modes" role="tablist" aria-label="Kind of profile" onKeyDown={event => { tabKeys(event, true) }}>
+      <button role="tab" tabIndex={memory ? -1 : 0} aria-selected={!memory} className={!memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onMode(false)} title="Where the time goes (flame graph)">Time</button>
+      <button role="tab" tabIndex={memory ? 0 : -1} aria-selected={memory} className={memory ? 'is-active' : ''} disabled={!canRun || running} onClick={() => onMode(true)} title="Which lines hold memory">Memory</button>
     </span>
     <span className="dbg-status">{children}</span>
     {extra}
-    <button className="text-btn prof-run" disabled={!canRun || running} onClick={() => onRun(memory)}><Icon glyph={Play} size={12} />{running ? 'Running…' : 'Run again'}</button>
+    {!first && <button className="text-btn prof-run" disabled={!canRun || running} onClick={() => onRun(memory)}><Icon glyph={Play} size={12} />{running ? 'Running…' : 'Run again'}</button>}
   </div>
 }
 
-export function ProfilePanel(props: {
-  data: ProfileData | MemoryData | null; path: string | null; running: boolean; canRun: boolean; why?: string
+interface PanelProps {
+  path: string | null; running: boolean; canRun: boolean; why?: string
   onRun: (memory: boolean) => void; onOpen: (file: string, line: number) => void
-}) {
-  if (props.data && 'kind' in props.data && props.data.kind === 'memory') return <MemoryPanel {...props} data={props.data} />
-  return <TimePanel {...props} data={props.data as ProfileData | null} />
 }
 
-function MemoryPanel({ data, path, running, canRun, onRun, onOpen }: { data: MemoryData; path: string | null; running: boolean; canRun: boolean; onRun: (memory: boolean) => void; onOpen: (file: string, line: number) => void }) {
+/** `memory`: the Memory tab is open. Recording memory slows a program a lot, so that tab says so and
+ *  waits for a click, unless it has a result already. */
+export function ProfilePanel({ data, file, memory, onMemory, ...rest }: PanelProps & { data: ProfileData | MemoryData | null; /** The file a run would record. */ file: string | null; memory: boolean; onMemory: (memory: boolean) => void }) {
+  const recorded = data?.kind === 'memory' ? data : null
+  const timed = data && data.kind !== 'memory' ? data : null
+  const onMode = (next: boolean) => {
+    if (next === memory) return
+    onMemory(next)
+    if (!next && !timed) rest.onRun(false)
+  }
+  if (!memory) return <TimePanel {...rest} data={timed} onMode={onMode} />
+  if (recorded) return <MemoryPanel {...rest} data={recorded} onMode={onMode} />
+  return <div className="profile">
+    <ProfileHead memory first running={rest.running} canRun={rest.canRun} onRun={rest.onRun} onMode={onMode}>{rest.running ? 'Running and recording allocations…' : rest.canRun ? file : rest.why}</ProfileHead>
+    {!rest.running && <div className="prof-warning"><Icon glyph={TriangleAlert} size={14} /><div>
+      <p>Recording memory makes a program much slower, often 10 to 20 times, and it needs more memory while it runs. The results are still right.</p>
+      <button className="text-btn primary" disabled={!rest.canRun} onClick={() => rest.onRun(true)}><Icon glyph={Play} size={12} />Record memory</button>
+    </div></div>}
+  </div>
+}
+
+function MemoryPanel({ data, path, running, canRun, onRun, onMode, onOpen }: PanelProps & { data: MemoryData; onMode: (memory: boolean) => void }) {
   const largest = Math.max(1, ...data.top.map(item => item.size))
   return <div className="profile">
-    <ProfileHead memory running={running} canRun={canRun} onRun={onRun}>{running ? 'Running and recording allocations…' : `${path ?? ''} · peak ${bytes(data.peak)} · ${bytes(data.current)} still held at the end · ${data.elapsed.toFixed(2)} s`}</ProfileHead>
+    <ProfileHead memory running={running} canRun={canRun} onRun={onRun} onMode={onMode}>{running ? 'Running and recording allocations…' : `${path ?? ''} · peak ${bytes(data.peak)} · ${bytes(data.current)} still held at the end · ${data.elapsed.toFixed(data.elapsed < 1 ? 2 : 1)} s, slowed by recording`}</ProfileHead>
     <div className="profile-body">
       <p className="flame-hover">Lines that allocated the memory still held when the program ended, largest first. Double-click a row to open the line.</p>
       <table className="profile-table memory-table">
@@ -99,10 +118,7 @@ function MemoryPanel({ data, path, running, canRun, onRun, onOpen }: { data: Mem
   </div>
 }
 
-function TimePanel({ data, path, running, canRun, why, onRun, onOpen }: {
-  data: ProfileData | null; path: string | null; running: boolean; canRun: boolean; why?: string
-  onRun: (memory: boolean) => void; onOpen: (file: string, line: number) => void
-}) {
+function TimePanel({ data, path, running, canRun, why, onRun, onMode, onOpen }: PanelProps & { data: ProfileData | null; onMode: (memory: boolean) => void }) {
   const tree = useMemo(() => data ? build(data) : null, [data])
   const [focus, setFocus] = useState<string | null>(null)
   const [hover, setHover] = useState<Node | null>(null)
@@ -129,9 +145,9 @@ function TimePanel({ data, path, running, canRun, why, onRun, onOpen }: {
   const depth = laid.reduce((max, bar) => Math.max(max, bar.depth + 1), 0)
   const shown = hover ? label(hover) : null
   return <div className="profile">
-    <ProfileHead memory={false} running={running} canRun={canRun} onRun={onRun} extra={focus && <button className="text-btn" onClick={() => setFocus(null)}>Show everything</button>}>
-      {running ? 'Running under the profiler…' : !data ? (canRun ? 'Runs the file and samples where time goes, about every millisecond.' : why)
-        : `${path ?? ''} · ${data.elapsed.toFixed(2)} s · ${tree?.total ?? 0} samples`}
+    <ProfileHead memory={false} running={running} canRun={canRun} onRun={onRun} onMode={onMode} extra={focus && <button className="text-btn" onClick={() => setFocus(null)}>Show everything</button>}>
+      {running ? 'Running under the profiler…' : !data ? (canRun ? 'Runs the file and samples where time goes, about 500 times a second.' : why)
+        : `${path ?? ''} · ${data.elapsed.toFixed(2)} s, about a fifth slower than usual · ${tree?.total ?? 0} samples`}
     </ProfileHead>
     {!data ? <p className="dbg-empty tests-empty"><Icon glyph={Flame} size={13} /> {canRun ? 'Profile a Python file to see a flame graph of where its time goes.' : why}</p> : <div className="profile-body">
       <div className="flame" style={{ height: Math.max(depth, 1) * ROW + 4 }} onMouseLeave={() => setHover(null)}>

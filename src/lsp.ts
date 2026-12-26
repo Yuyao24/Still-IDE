@@ -1,6 +1,7 @@
 // Language servers in the editor: completion, hover, signature help, go to definition, find
 // references, rename and diagnostics from Pyright, jdtls, typescript-language-server and others.
 // The Rust side starts the server and passes messages; @codemirror/lsp-client speaks the protocol.
+import DOMPurify from 'dompurify'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -11,6 +12,7 @@ import { ChangeSet, StateEffect, StateField, Text, type Extension } from '@codem
 import { Decoration, type DecorationSet, type EditorView, type Panel, ViewPlugin, type ViewUpdate, WidgetType, keymap, showDialog, showPanel } from '@codemirror/view'
 import type { Diagnostic as EditorDiagnostic } from '@codemirror/lint'
 import { relint } from './relint'
+import type { Notify } from './notices'
 import type { CompletionContext, CompletionResult, CompletionSource } from '@codemirror/autocomplete'
 
 /** The server family for a file, and the language id LSP expects. */
@@ -51,7 +53,7 @@ export interface LspHost {
   /** Changes a file that has no editor showing it: an open tab in the background, or the file on disk. */
   editFile: (path: string, edit: (text: string) => string) => Promise<void>
   /** Reports the outcome of something that runs in the background (a rename). */
-  notify: (message: string) => void
+  notify: Notify
   /** A project file's text: the open tab's, or what's on disk. */
   read: (path: string) => Promise<string>
 }
@@ -170,16 +172,10 @@ export interface Server { id: string; name: string; language: string; client: LS
   filesChanged: (changes: { path: string; type: 'created' | 'changed' | 'deleted' }[]) => void
 }
 
-function sanitize(html: string) {
-  const template = document.createElement('template')
-  template.innerHTML = html
-  for (const node of template.content.querySelectorAll('script, style, iframe, object, embed, link, meta, form')) node.remove()
-  for (const node of template.content.querySelectorAll('*')) {
-    for (const attribute of [...node.attributes]) {
-      if (/^on/i.test(attribute.name) || (/^(href|src)$/i.test(attribute.name) && /^\s*javascript:/i.test(attribute.value))) node.removeAttribute(attribute.name)
-    }
-  }
-  return template.innerHTML
+/** What a language server sends for a hover or a completion, made safe to show. */
+export function sanitize(html: string) {
+  // Documentation is text, code and links: nothing that could load, send or restyle anything.
+  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_TAGS: ['style', 'form', 'input', 'button', 'select', 'textarea', 'img', 'audio', 'video', 'source', 'picture'], FORBID_ATTR: ['style'] })
 }
 
 /** Starts (or reuses) the server for a language. Resolves to null when none is installed. */
@@ -319,7 +315,7 @@ async function applyWorkspaceEdit(workspace: StillWorkspace, edit: WorkspaceEdit
     }
     const path = fromUri(workspace.host.root, uri)
     if (path === null) continue
-    try { await workspace.host.editFile(path, text => applyEdits(text, edits)); count++ } catch (error) { workspace.host.notify("Couldn't change " + path + ': ' + String(error)) }
+    try { await workspace.host.editFile(path, text => applyEdits(text, edits)); count++ } catch (error) { workspace.host.notify.fail("Couldn't change " + path + ': ' + String(error)) }
   }
   return count
 }
@@ -411,7 +407,7 @@ function renameEverywhere(view: EditorView) {
     let response: Response
     try {
       response = await plugin.client.request<object, Response>('textDocument/rename', { textDocument: { uri: plugin.uri }, position: plugin.toPosition(word.from), newName: name })
-    } catch (error) { workspace.host.notify("Couldn't rename: " + ((error as { message?: string }).message ?? String(error))); return }
+    } catch (error) { workspace.host.notify.fail("Couldn't rename: " + ((error as { message?: string }).message ?? String(error))); return }
     if (!response) { workspace.host.notify('Nothing to rename here.'); return }
     const count = await applyWorkspaceEdit(workspace, response, 'rename')
     workspace.host.notify('Renamed ' + current + ' to ' + name + (count > 1 ? ' in ' + count + ' files.' : '.'))
@@ -529,7 +525,7 @@ function findAllReferences(view: EditorView) {
     const files = new Set(items.map(item => item.path)).size
     const here = items.findIndex(item => item.uri === plugin.uri && item.line === view.state.doc.lineAt(word.from).number)
     view.dispatch({ effects: setReferences.of({ title: items.length + (items.length === 1 ? ' reference' : ' references') + ' to ' + name + (files > 1 ? ' in ' + files + ' files' : ''), items, selected: Math.max(0, here) }) })
-  }, error => workspace.host.notify("Couldn't find references: " + ((error as { message?: string }).message ?? String(error))))
+  }, error => workspace.host.notify.fail("Couldn't find references: " + ((error as { message?: string }).message ?? String(error))))
   return true
 }
 

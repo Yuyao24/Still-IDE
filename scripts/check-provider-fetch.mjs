@@ -1,4 +1,4 @@
-// Step 9: checks the page's side of provider requests through Rust, for all six providers and GitHub's
+// Step 9: checks the page's side of provider requests through Rust, for all five providers and GitHub's
 // pull-request API, against a stand-in for Rust's transport (provider-transport-mock.mjs, which applies
 // the same policy file as Rust). It shows that:
 // - the page never holds a key: marker keys exist only in the stand-in's store, and never appear in
@@ -51,6 +51,10 @@ const anthropicStream = text => sse([
   ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
   ['message_stop', { type: 'message_stop' }],
 ].map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`))
+const responsesStream = (items, end = { type: 'response.completed' }) => sse([
+  ...items.flatMap(item => [...(item.type === 'message' ? [...item.content[0].text].map(ch => ({ type: 'response.output_text.delta', delta: ch })) : []), { type: 'response.output_item.done', item }]), end,
+].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`))
+const said = text => ({ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] })
 const compatStream = text => sse([...[...text].map(ch => `data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`), 'data: [DONE]\n\n'])
 
 let script = null // (url, init) => Response | Promise<Response>
@@ -63,10 +67,12 @@ globalThis.__pluginFetch = async (url, init = {}) => { pluginRequests.push({ url
 const bundled = await build({ entryPoints: [root + 'src/ai.ts'], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent', plugins: [stubs] })
 const ai = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'))
 
-const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'm', githubModel: 'openai/gpt-4.1', autoApproveEdits: false }
-const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => [], readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
-const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {} } }
+const settings = { provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'low', ollamaUrl: 'http://localhost:11434', ollamaModel: 'm', autoApproveEdits: false }
+const host = { root: '/p', name: 'p', activeFile: () => null, selection: () => '', listFiles: async () => ({ files: [], more: false }), readFile: async () => '', searchProject: async () => [], openInEditor: async () => {}, approve: async () => false, runCommand: async () => ({ code: 0, stdout: '', stderr: '' }) }
+const events = () => { const out = { text: '' }; return { out, text: d => { out.text += d }, thinking: () => {}, tool: () => {}, note: text => { out.note = text } } }
 const redactor = () => new ai.Redactor()
+/** What follows the status when the provider itself failed. */
+const theirs = name => `. That is a problem at ${name}, not in Still. Try again in a moment.`
 
 // ---- Claude (the real SDK) ----------------------------------------------------------------------
 
@@ -85,15 +91,15 @@ script = () => anthropicStream('hello from claude')
 
 script = () => json({ id: 'm', type: 'message', role: 'assistant', model: 'x', content: [{ type: 'text', text: 'return 1' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } })
 {
-  const text = await ai.suggestCode({ settings: { provider: 'anthropic', model: 'claude-haiku-5-5', ollamaUrl: '', githubModel: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '', signal: new AbortController().signal })
+  const text = await ai.suggestCode({ settings: { provider: 'anthropic', model: 'claude-haiku-5-5', ollamaUrl: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '', signal: new AbortController().signal })
   check('claude: an inline suggestion comes back', text === 'return 1', text)
 }
 
-// ---- OpenAI-compatible providers and GitHub Models ----------------------------------------------
+// ---- OpenAI-compatible providers ----------------------------------------------
 
-const hosts = { openai: 'api.openai.com', gemini: 'generativelanguage.googleapis.com', deepseek: 'api.deepseek.com', kimi: 'api.moonshot.ai', github: 'models.github.ai' }
-for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
-  script = () => compatStream('hi from ' + provider)
+const hosts = { openai: 'api.openai.com', gemini: 'generativelanguage.googleapis.com', deepseek: 'api.deepseek.com', kimi: 'api.moonshot.ai' }
+for (const provider of ['openai', 'gemini', 'deepseek', 'kimi']) {
+  script = () => provider === 'openai' ? responsesStream([said('hi from openai')]) : compatStream('hi from ' + provider)
   const e = events()
   await ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: e, signal: new AbortController().signal, tools: false, redactor: redactor() })
   const sent = log.toProvider.at(-1)
@@ -102,16 +108,86 @@ for (const provider of ['openai', 'gemini', 'deepseek', 'kimi', 'github']) {
   check(provider + ': Rust used the provider\'s own host and saved key', new URL(sent.url).hostname === hosts[provider] && sent.headers.authorization === 'Bearer ' + key)
   check(provider + ': the page sent no key', !hasKey(JSON.stringify(log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args)))
 
-  script = url => url.endsWith('/catalog/models') ? json([{ id: 'openai/gpt-4.1', name: 'GPT-4.1', publisher: 'OpenAI', capabilities: ['tool-calling'] }]) : json({ data: [{ id: 'm1' }, { id: 'text-embedding-3' }] })
+  script = () => json({ data: [{ id: 'm1' }, { id: 'text-embedding-3' }] })
   const models = await ai.compatModels(provider)
   check(provider + ': the model list loads without the page reading the key', models.length >= 1, JSON.stringify(models))
 
   script = url => provider === 'deepseek' ? json({ choices: [{ text: 'pass' }] }) : json({ choices: [{ message: { content: 'pass' } }] })
-  const suggestion = await ai.suggestCode({ settings: { provider, model: 'm1', ollamaUrl: '', githubModel: 'm1' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '\n', signal: new AbortController().signal })
+  const suggestion = await ai.suggestCode({ settings: { provider, model: 'm1', ollamaUrl: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: 'def f():\n    ', suffix: '\n', signal: new AbortController().signal })
   check(provider + ': an inline suggestion comes back' + (provider === 'deepseek' ? ' (fill-in-the-middle)' : ''), suggestion === 'pass' && (provider !== 'deepseek' || log.toProvider.at(-1).url === 'https://api.deepseek.com/beta/completions'), suggestion)
 }
 
-// ---- Error messages are unchanged ---------------------------------------------------------------
+// DeepSeek answers 400 when a reply is sent back without the thinking that went with it.
+{
+  const replies = [
+    [{ reasoning_content: 'look ' }, { reasoning_content: 'first' }, { tool_calls: [{ index: 0, id: 'c1', function: { name: 'list_files', arguments: '{}' } }] }],
+    [{ content: 'done' }],
+    [{ content: 'again' }],
+  ]
+  script = () => sse([...replies.shift().map(delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`), 'data: [DONE]\n\n'])
+  const ask = history => ai.askCompatible({ provider: 'deepseek', model: 'deepseek-flash', settings, mode: 'agent', history, prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: true, redactor: redactor() })
+  const thoughts = () => JSON.parse(log.toProvider.at(-1).body).messages.filter(message => message.role === 'assistant').map(message => message.reasoning_content)
+  const history = await ask([])
+  check('deepseek: the thinking behind a tool call goes back with it', JSON.stringify(thoughts()) === '["look first"]', JSON.stringify(thoughts()))
+  await ask(history)
+  check('deepseek: every earlier reply carries its thinking in the next question', JSON.stringify(thoughts()) === '["look first",""]', JSON.stringify(thoughts()))
+  check('deepseek: a saved model name that no longer exists becomes the current one', ai.currentModel('deepseek', 'deepseek-chat') === 'deepseek-flash' && ai.currentModel('deepseek', 'deepseek-v4-pro') === 'deepseek-v4-pro')
+}
+
+// Kimi's models want their thinking back too, and Gemini its signature with a tool call.
+{
+  const call = { index: 0, id: 'c1', function: { name: 'list_files', arguments: '{}' } }
+  const second = async (provider, first) => {
+    const replies = [first, [{ content: 'done' }]]
+    script = () => sse([...replies.shift().map(delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`), 'data: [DONE]\n\n'])
+    await ai.askCompatible({ provider, model: ai.compatible[provider].models[0], settings, mode: 'agent', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: true, redactor: redactor() })
+    return JSON.parse(log.toProvider.at(-1).body).messages.find(message => message.role === 'assistant')
+  }
+  const kimi = await second('kimi', [{ reasoning_content: 'look first' }, { tool_calls: [call] }])
+  check('kimi: the thinking behind a tool call goes back with it', kimi.reasoning_content === 'look first', JSON.stringify(kimi))
+  const signature = { google: { thought_signature: 'signed' } }
+  const gemini = await second('gemini', [{ tool_calls: [{ ...call, extra_content: signature }] }])
+  check('gemini: the signature of a tool call goes back with it', JSON.stringify(gemini.tool_calls[0].extra_content) === JSON.stringify(signature), JSON.stringify(gemini))
+}
+
+// OpenAI's current models can use tools only through the Responses API.
+{
+  const thinking = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'sealed' }
+  const call = { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'list_files', arguments: '{}', status: 'completed' }
+  const ask = (history, model = 'gpt-6.2-sol', e = events()) => ai.askCompatible({ provider: 'openai', model, settings, mode: 'agent', history, prompt: 'hi', host, events: e, signal: new AbortController().signal, tools: true, redactor: redactor() })
+  const sent = () => { const { url, body } = log.toProvider.at(-1); return { url, ...JSON.parse(body) } }
+  const kinds = () => sent().input.map(item => item.type ?? item.role).join(' ')
+  const replies = [[thinking, call], [said('done')]]
+  script = () => responsesStream(replies.shift())
+  const history = await ask([])
+  check('openai: a tool call runs, and goes back with its thinking and its result', kinds() === 'user reasoning function_call function_call_output' && sent().input[1].encrypted_content === 'sealed' && sent().input[3].call_id === 'c1', kinds())
+  check('openai: it uses the Responses API, keeps nothing at OpenAI, and sends the instructions and tools', sent().url === 'https://api.openai.com/v1/responses' && sent().store === false && sent().instructions.length > 0 && sent().tools.every(tool => tool.name && tool.strict === false))
+  script = () => responsesStream([said('again')])
+  await ask(history)
+  check('openai: the next question carries the whole conversation', kinds() === 'user reasoning function_call function_call_output message user', kinds())
+  await ask(history, 'gpt-6-luna')
+  check('openai: another model gets the conversation without the first one\'s thinking', kinds() === 'user function_call function_call_output assistant user', kinds())
+  const cut = events()
+  script = () => responsesStream([said('half'), { ...call, status: 'incomplete' }], { type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } })
+  const before = log.toProvider.length
+  await ask([], 'gpt-6.2-sol', cut)
+  check('openai: a reply that got too long says so, and its unfinished tool call isn\'t run', Boolean(cut.out.note) && log.toProvider.length === before + 1, cut.out.note)
+  script = () => sse([`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'half' })}\n\n`])
+  const lost = events()
+  await ask([], 'gpt-6.2-sol', lost)
+  check('openai: a reply that was cut off says so', Boolean(lost.out.note), lost.out.note)
+  script = () => sse([`data: ${JSON.stringify({ type: 'response.failed', response: { error: { message: 'model overloaded' } } })}\n\n`])
+  const error = await ask([]).then(() => null, e => e)
+  check('openai: a failed reply shows OpenAI\'s reason', error?.message === 'OpenAI reported a problem: model overloaded', error?.message)
+}
+{
+  const at = (model, day) => ai.currentModel('openai', model, new Date(day))
+  check('openai: gpt-4.1 is replaced only from the day it ends', at('gpt-4.1', '2027-01-13') === 'gpt-4.1' && at('gpt-4.1', '2027-01-14') === 'gpt-6-luna' && at('o4-mini', '2026-12-25') === 'gpt-6.1-terra')
+  check('kimi: names that ended become the current model', ai.currentModel('kimi', 'kimi-k2-turbo-preview') === 'kimi-k3.1-pro' && ai.currentModel('kimi', 'kimi-k3') === 'kimi-k3')
+  check('no list offers a model that has ended', Object.entries(ai.compatible).every(([provider, { models, fast }]) => [...models, fast].every(model => ai.currentModel(provider, model, new Date('2028-01-01')) === model)))
+}
+
+// ---- Error messages ---------------------------------------------------------------
 
 for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Settings → AI.'], [403, 'OpenAI rejected the key. Check it in Settings → AI.'], [429, 'OpenAI rate limit reached. Wait a moment and try again.'], [500, 'OpenAI answered 500'], [404, 'OpenAI answered 404']]) {
   script = () => json({ error: { message: '' } }, status)
@@ -121,12 +197,7 @@ for (const [status, expected] of [[401, 'OpenAI rejected the key. Check it in Se
 script = () => new Response('<html>not json</html>', { status: 502, headers: { 'content-type': 'text/html' } })
 {
   const error = await ai.askCompatible({ provider: 'kimi', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
-  check('errors: a malformed body still gives a plain message', error && error.message === 'Kimi answered 502', error && error.message)
-}
-script = () => json({ message: 'Bad credentials' }, 401)
-{
-  const error = await ai.githubModels().then(() => null, e => e)
-  check('errors: GitHub Models 401 keeps its message', error && error.message.startsWith('GitHub rejected the token.'), error && error.message)
+  check('errors: a malformed body still gives a plain message', error && error.message === 'Kimi answered 502' + theirs('Kimi'), error && error.message)
 }
 script = () => json({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }, 401)
 {
@@ -148,7 +219,7 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   const expected = 'DeepSeek rejected the key. Check it in Settings → AI.'
   const chat = await ai.askCompatible({ provider: 'deepseek', model: 'm1', settings, mode: 'ask', history: [], prompt, host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
   check('secrets: DeepSeek 401 in chat says the key was rejected, with no key fragment or request details', chat?.message === expected && leaks(chat.message).length === 0, chat && chat.message)
-  const fim = await ai.suggestCode({ settings: { provider: 'deepseek', model: 'm1', ollamaUrl: '', githubModel: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: prompt, suffix: '', signal: new AbortController().signal }).then(() => null, e => e)
+  const fim = await ai.suggestCode({ settings: { provider: 'deepseek', model: 'm1', ollamaUrl: '' }, hasKey: true, path: 'a.py', language: 'python', prefix: prompt, suffix: '', signal: new AbortController().signal }).then(() => null, e => e)
   check('secrets: DeepSeek 401 for an inline suggestion is the same safe message', fim?.message === expected && leaks(fim.message).length === 0, fim && fim.message)
   const listed = await ai.compatModels('deepseek').then(() => null, e => e)
   check('secrets: DeepSeek 401 for the model list says the key was rejected', listed?.message === 'DeepSeek rejected the key.' && leaks(listed.message).length === 0, listed && listed.message)
@@ -165,14 +236,11 @@ script = () => json({ type: 'error', error: { type: 'authentication_error', mess
   check('secrets: a 400 keeps the useful part (the model name) and hides every credential-like part', text.startsWith('OpenAI answered 400: Invalid model \'meta/Llama-4-Maverick-17B-128E-Instruct-FP8\'') && shown.length === 0 && text.length <= 240, text + ' | shown: ' + shown.join(','))
 }
 {
-  // A streamed error event, GitHub Models, Claude and the pull-request view go through the same filter.
+  // A streamed error event, Claude and the pull-request view go through the same filter.
   const tail = 'q' + String(Math.random()).slice(2, 7)
   script = () => sse([`data: ${JSON.stringify({ error: { message: `Your api key: ****${tail} is invalid` } })}\n\n`])
   const streamed = await ai.askCompatible({ provider: 'kimi', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
   check('secrets: a streamed error event hides the key fragment', streamed && !streamed.message.includes(tail) && !streamed.message.includes('****') && /api key: \[hidden\]/.test(streamed.message), streamed && streamed.message)
-  script = url => url.endsWith('/catalog/models') ? json({ error: { message: 'x' } }, 500) : json({ error: { message: `Token ghp_FAKE${tail}FAKEFAKEFAKE lacks models:read` } }, 403)
-  const github = await ai.askCompatible({ provider: 'github', model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, tools: false, redactor: redactor() }).then(() => null, e => e)
-  check('secrets: GitHub Models 403 hides a token in its text', github && github.message.startsWith('This GitHub token can’t use GitHub Models.') && !github.message.includes(tail) && !github.message.includes('ghp_'), github && github.message)
   script = () => json({ type: 'error', error: { type: 'invalid_request_error', message: `bad request for key sk-ant-api03-FAKE${tail}FAKEFAKE` } }, 400)
   const claude = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, redactor: redactor() }).then(() => null, e => e)
   const explained = claude ? ai.explain(claude) : ''
@@ -252,14 +320,14 @@ function produced(status, total, size, { headers = {}, fill = 0x61, stallAfter =
 const chat = (provider, signal = new AbortController().signal) => ai.askCompatible({ provider, model: 'm1', settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal, tools: false, redactor: redactor() }).then(() => null, e => e)
 const lastId = () => log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
 const LIMIT = ai.MAX_ERROR_BODY
-const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show)'
+const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show)' + theirs('OpenAI')
 
 {
   check('body limit: error bodies are read up to 32 KiB', LIMIT === 32 * 1024)
   // A normal error still gives the usual safe message.
   script = () => json({ error: { message: 'The server had an error while processing your request.' } }, 500)
   const normal = await chat('openai')
-  check('body limit: a normal error response still gives the provider\'s safe message', normal?.message === 'OpenAI answered 500: The server had an error while processing your request.', normal && normal.message)
+  check('body limit: a normal error response still gives the provider\'s safe message', normal?.message === 'OpenAI answered 500: The server had an error while processing your request' + theirs('OpenAI'), normal && normal.message)
   // An endless-looking 4 MiB body in 1 KiB chunks: reading stops at the limit and the request is cancelled.
   let source
   script = () => { source = produced(500, 4 * 1024 * 1024, 1024); return source.response }
@@ -277,13 +345,13 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   // Exactly at the limit is still read.
   script = () => produced(500, LIMIT, 1024).response
   const atLimit = await chat('openai')
-  check('body limit: a body exactly at the limit is still read', atLimit?.message === 'OpenAI answered 500', atLimit && atLimit.message)
+  check('body limit: a body exactly at the limit is still read', atLimit?.message === 'OpenAI answered 500' + theirs('OpenAI'), atLimit && atLimit.message)
 }
 {
   // Invalid UTF-8, an empty body and a read failure give a plain message, never a crash or raw bytes.
   script = () => new Response(new Uint8Array([0xff, 0xfe, 0xfd, 0x7b, 0xc3]), { status: 500 })
   const binary = await chat('openai')
-  check('body limit: invalid UTF-8 is handled safely', binary?.message === 'OpenAI answered 500', binary && binary.message)
+  check('body limit: invalid UTF-8 is handled safely', binary?.message === 'OpenAI answered 500' + theirs('OpenAI'), binary && binary.message)
   script = () => new Response(JSON.stringify({ error: { message: 'bad \ud800 text' } }).replace('\\ud800', 'ÿ'), { status: 500 })
   const odd = await chat('openai')
   check('body limit: odd characters inside a message are shown safely', odd && odd.message.startsWith('OpenAI answered 500: bad'), odd && odd.message)
@@ -291,10 +359,10 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   check('body limit: invalid UTF-8 bytes become the replacement character', direct.text === 'a�b', JSON.stringify(direct))
   script = () => new Response(null, { status: 500 })
   const empty = await chat('openai')
-  check('body limit: an empty body gives the plain message', empty?.message === 'OpenAI answered 500', empty && empty.message)
+  check('body limit: an empty body gives the plain message', empty?.message === 'OpenAI answered 500' + theirs('OpenAI'), empty && empty.message)
   script = () => produced(500, 64 * 1024, 1024, { failAfter: 2048 }).response
   const failed = await chat('openai')
-  check('body limit: a read failure gives the plain message', failed?.message === 'OpenAI answered 500', failed && failed.message)
+  check('body limit: a read failure gives the plain message', failed?.message === 'OpenAI answered 500' + theirs('OpenAI'), failed && failed.message)
 }
 {
   // Stopping while an error body is being read is still immediate.
@@ -315,9 +383,6 @@ const TOO_LARGE = 'OpenAI answered 500 (its error response was too large to show
   script = () => huge(500)
   const compat = await chat('openai')
   check('body limit: the oversized-body fallback reveals nothing (OpenAI-compatible)', compat?.message === TOO_LARGE && !leaks(compat.message) === true, compat && compat.message)
-  script = url => url.endsWith('/catalog/models') ? json([]) : huge(503)
-  const models = await chat('github')
-  check('body limit: the oversized-body fallback reveals nothing (GitHub Models)', models?.message === 'GitHub Models answered 503 (its error response was too large to show)' && !leaks(models.message), models && models.message)
   script = () => huge(500)
   const claude = await ai.askClaude({ settings, mode: 'ask', history: [], prompt: 'hi', host, events: events(), signal: new AbortController().signal, redactor: redactor() }).then(() => null, e => e)
   const explained = claude ? ai.explain(claude) : ''
@@ -374,7 +439,7 @@ script = () => json([{ number: 1, title: 'A change' }])
   const response = await ai.providerFetch('github-api')('https://api.github.com/repos/o/r/pulls?state=open&per_page=50', { headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } })
   const sent = log.toProvider.at(-1)
   check('pull requests: listed through Rust with the signed-in account\'s token', response.ok && sent.headers.authorization === 'Bearer ' + KEYS['github-account'] && sent.headers['x-github-api-version'] === '2022-11-28')
-  check('pull requests: the GitHub Models token is never sent to the pull-request API', !JSON.stringify(sent).includes(KEYS.github) && log.keyReads.at(-1) === 'github-account')
+  check('pull requests: a token saved for GitHub Models (closed) is never sent to the pull-request API', !JSON.stringify(sent).includes(KEYS.github) && log.keyReads.at(-1) === 'github-account')
 }
 
 // ---- Option A: each GitHub use has its own credential, with no fallback -------------------------
@@ -417,7 +482,7 @@ const pr = await import('data:text/javascript;base64,' + Buffer.from(prBundle.ou
   check('pull requests: every path goes through with the account token', allPassed)
 }
 {
-  // Not signed in, but a GitHub Models token is saved: the request goes without any credential.
+  // Not signed in, but a token for GitHub Models (closed) is still saved: the request goes without any credential.
   delete store['github-account']
   script = () => json([])
   const reads = log.keyReads.length
@@ -427,12 +492,6 @@ const pr = await import('data:text/javascript;base64,' + Buffer.from(prBundle.ou
   check('no fallback: signed out, pull requests go without a credential (not the Models token)', response.ok && !sent.headers.authorization && !JSON.stringify(sent).includes(KEYS.github) && JSON.stringify(log.keyReads.slice(reads)) === '["github-account"]')
   check('no fallback: the view knows nobody is signed in', await invoke('github_account_signed_in') === false)
   store['github-account'] = KEYS['github-account']
-  // No Models token, but an account is signed in: GitHub Models refuses; the account isn't used.
-  delete store.github
-  const before = log.toProvider.length
-  const error = await ai.githubModels().then(() => null, e => e)
-  check('no fallback: without a Models token, GitHub Models sends nothing (the account token isn\'t used)', error && /No key is saved/.test(error.message) && log.toProvider.length === before && log.keyReads.at(-1) === 'github')
-  store.github = KEYS.github
 }
 {
   const messages = [pr.prError(404, '', false), pr.prError(404, '', true), pr.prError(401, 'Bad credentials', false), pr.prError(403, 'Forbidden', true), pr.prError(500, 'oops', true)]
@@ -447,7 +506,7 @@ const pr = await import('data:text/javascript;base64,' + Buffer.from(prBundle.ou
 
 // ---- Responses nobody reads are cancelled (L1) and an abort during the start (L2) --------------
 
-for (const [name, run, status] of [['GitHub Models list', () => ai.githubModels(), 401], ['OpenAI model list', () => ai.compatModels('openai'), 500]]) {
+for (const [name, run, status] of [['Kimi model list', () => ai.compatModels('kimi'), 401], ['OpenAI model list', () => ai.compatModels('openai'), 500]]) {
   script = () => new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode('{"message":"x"}')) } }), { status, headers: { 'content-type': 'application/json' } })
   const error = await run().then(() => null, e => e)
   const id = log.fromPage.filter(item => item.command === 'ai_fetch_start').at(-1).args.id
@@ -519,7 +578,7 @@ check('keys: the page has no way to read a key', ai.keys.get === undefined && !(
 {
   const before = log.fromPage.filter(item => item.command === 'ai_fetch_start').length
   const models = await ai.ollamaModels('http://localhost:11434')
-  const text = await ai.suggestCode({ settings: { provider: 'ollama', model: 'qwen2.5-coder', ollamaUrl: 'http://localhost:11434', githubModel: '' }, hasKey: false, path: 'a.py', language: 'python', prefix: 'x = ', suffix: '', signal: new AbortController().signal })
+  const text = await ai.suggestCode({ settings: { provider: 'ollama', model: 'qwen2.5-coder', ollamaUrl: 'http://localhost:11434' }, hasKey: false, path: 'a.py', language: 'python', prefix: 'x = ', suffix: '', signal: new AbortController().signal })
   const after = log.fromPage.filter(item => item.command === 'ai_fetch_start').length
   check('ollama: uses only the local address, not the provider transport', models.includes('qwen2.5-coder') && text === 'ollama-suggestion' && before === after && pluginRequests.every(req => req.url.startsWith('http://localhost:11434/')))
   check('ollama: never gets a key', pluginRequests.every(req => !req.headers.authorization && !hasKey(JSON.stringify(req))))

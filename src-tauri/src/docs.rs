@@ -77,6 +77,8 @@ fn tex_errors(log: &str, file_name: &str) -> Vec<TexError> {
 pub async fn tex_compile(root_path: String, path: String) -> Result<TexResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let cwd = root(&root_path)?;
+        // TeX can start programs, and latexmk runs the project's own latexmkrc.
+        crate::trust::require(&cwd)?;
         relative(&path)?;
         let file = resolve(&cwd, &path)?;
         let folder = file.parent().unwrap_or(&cwd).to_path_buf();

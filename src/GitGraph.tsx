@@ -5,6 +5,7 @@ import { GitCommitHorizontal, RefreshCw, Search } from 'lucide-react'
 import { history as git, type Diff } from './bridge'
 import Editor, { type EditorOptions } from './Editor'
 import { Icon, IconButton } from './ui'
+import type { Notify } from './notices'
 
 export interface GraphCommit { hash: string; short: string; parents: string[]; subject: string; author: string; when: string; refs: string[] }
 interface CommitFile { path: string; oldPath: string | null; status: string; additions: number | null; deletions: number | null }
@@ -75,21 +76,21 @@ export function RefLabel({ name }: { name: string }) {
   return <span className={'graph-ref ' + kind + (head ? ' is-head' : '')} title={head ? 'Current branch' : undefined}>{label}</span>
 }
 
-export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { rootPath: string; notify: (message: unknown) => void; editorOptions: EditorOptions; onOpenFile: (path: string) => void }) {
+export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { rootPath: string; notify: Notify; editorOptions: EditorOptions; onOpenFile: (path: string) => void }) {
   const [commits, setCommits] = useState<GraphCommit[] | null>(null)
   const [picked, setPicked] = useState<GraphCommit | null>(null)
   const [detail, setDetail] = useState<CommitDetail | null>(null)
   const [file, setFile] = useState<{ path: string; diff: Diff } | null>(null)
   const [filter, setFilter] = useState('')
   async function load() {
-    try { setCommits(await git.graph(rootPath)) } catch (error) { notify(error); setCommits([]) }
+    try { setCommits(await git.graph(rootPath)) } catch (error) { notify.fail(error); setCommits([]) }
   }
   useEffect(() => { void load() }, [rootPath])
   useEffect(() => {
     if (!picked) return
     setDetail(null); setFile(null)
     let live = true
-    void git.commitDetail(rootPath, picked.hash).then(found => { if (live) setDetail(found) }).catch(error => { if (live) notify(error) })
+    void git.commitDetail(rootPath, picked.hash).then(found => { if (live) setDetail(found) }).catch(error => { if (live) notify.fail(error) })
     return () => { live = false }
   }, [picked?.hash])
   const { rows, width } = useMemo(() => layout(commits ?? []), [commits])
@@ -121,7 +122,7 @@ export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { root
     </div>
     <div className="full-main graph-main">
       {!picked ? <p className="full-empty"><Icon glyph={GitCommitHorizontal} size={14} /> Choose a commit to see what it changed.</p> : <>
-        <header className="graph-detail">
+        <div className="graph-detail">
           <pre className="graph-message">{detail?.message ?? picked.subject}</pre>
           <p className="muted">{detail ? detail.author + ' · ' + detail.date : picked.author} · <code>{picked.short}</code>{picked.parents.length > 1 ? ' · merge' : ''}</p>
           <div className="graph-files">
@@ -132,7 +133,7 @@ export function GitGraph({ rootPath, notify, editorOptions, onOpenFile }: { root
             </button>)}
             {detail && !detail.files.length && <p className="muted">No file changes (a merge without conflicts, or an empty commit).</p>}
           </div>
-        </header>
+        </div>
         {file && <div className="full-editor graph-diff"><Editor key={picked.hash + file.path} path={file.path} text={file.diff.after} diff={file.diff} options={{ ...editorOptions, layout: 'split' }} diagnostics={[]} onEdit={() => {}} onCursor={() => {}} handle={() => {}} /></div>}
       </>}
     </div>

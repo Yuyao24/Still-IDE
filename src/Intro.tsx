@@ -1,31 +1,31 @@
-// The first-run introduction: a split screen in two tones, the left half always the reverse of the
-// theme (ink on paper becomes paper on ink), so choosing light or dark flips both halves. On the left,
-// Still's mark with its satellites in orbit: the bright square steps one corner of the inner square for
-// each setup step (a full circle when you're done) while the grey one keeps circling the frame. On the
-// right, five short steps joined by a line that fills as you go: profile, import, appearance, editor
-// and Git. Everything is optional and can be changed in Settings.
-import { useEffect, useState } from 'react'
+// The first-run introduction. It opens with a small [still] and then the welcome page (the whole window: Still's
+// icon, the greeting and Get started). From there the setup slides in from the right while the icon and the
+// greeting move to their places on the left: five short steps joined by a line that fills as you go (profile,
+// import, appearance, editor and Git), with the icon's squares moving on at each one (IntroMark.tsx).
+// Everything is optional and can be changed in Settings.
+import { useEffect, useRef, useState } from 'react'
 import { useSettings } from './settings'
-import { presets, resolve } from './themes'
+import { fadeTheme, presets, resolve } from './themes'
 import { desktop } from './bridge'
 import { importSettingsFile } from './settingsFile'
 import { GithubAccount } from './SettingsView'
+import IntroMark from './IntroMark'
+import type { Notify } from './notices'
 
-// The dark satellite: one corner of the middle square per step, ending where it started.
-const STEPPED: [number, number][] = [[227, 73], [227, 227], [73, 227], [73, 73], [227, 73]]
-// The grey one: around the outer frame, pausing at each corner and midpoint.
-const AROUND: [number, number][] = [[0, 190], [0, 300], [150, 300], [300, 300], [300, 150], [300, 0], [150, 0], [0, 0], [0, 110]]
 const STEPS = ['Profile', 'Import', 'Appearance', 'Editor', 'Git'] as const
 const THEMES = { light: ['still-light', 'github-light', 'catppuccin-latte'], dark: ['still-dark', 'one-dark', 'nord'] }
 
-export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: (message: unknown) => void }) {
+export default function Intro({ onDone, preview, notify }: { onDone: () => void; preview?: boolean; notify: Notify }) {
   const { settings, update } = useSettings()
+  const [welcome, setWelcome] = useState(true)
+  const page = useRef<HTMLDivElement>(null)
+  const main = useRef<HTMLDivElement>(null)
+  // The keyboard belongs to the introduction, and to the first step's field once the setup comes.
+  useEffect(() => { (welcome ? page.current : main.current?.querySelector('input'))?.focus({ preventScroll: true }) }, [welcome])
   const [step, setStep] = useState(0)
   const [reached, setReached] = useState(0)
-  const [lap, setLap] = useState(0)
   const [leaving, setLeaving] = useState(false)
   const [imported, setImported] = useState<string>('')
-  useEffect(() => { const timer = setInterval(() => setLap(value => value + 1), 3200); return () => clearInterval(timer) }, [])
   const go = (next: number) => { const to = Math.max(0, Math.min(STEPS.length - 1, next)); setStep(to); setReached(value => Math.max(value, to)) }
   const finish = () => {
     setLeaving(true)
@@ -33,46 +33,45 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
   }
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish() }
+      if (welcome && event.key === 'Enter' && !event.repeat) { event.preventDefault(); event.stopPropagation(); setWelcome(false); return }
+      if (event.key !== 'Escape') return
+      event.preventDefault(); event.stopPropagation()
+      if (!welcome) finish() // the setup is what can be skipped
     }
     addEventListener('keydown', key, true)
     return () => removeEventListener('keydown', key, true)
   })
   const name = settings.userName.trim()
   const left = STEPS.length - 1 - step
-  const [bx, by] = STEPPED[step]
-  const [gx, gy] = AROUND[lap % AROUND.length]
   const themeFor = (id: string) => presets.find(theme => theme.id === id)
   // Light, dark or the system's choice. Picking a theme also makes it that mode's theme, so switching
   // modes later (here or in Settings) comes back to it.
   const mode: 'light' | 'dark' | 'system' = settings.followSystem ? 'system' : themeFor(settings.theme)?.kind === 'dark' ? 'dark' : 'light'
-  const setMode = (to: typeof mode) => update(to === 'system' ? { followSystem: true } : { followSystem: false, theme: to === 'dark' ? settings.darkTheme : settings.lightTheme })
+  // The whole window fades at once, so nothing changes sooner or later than the rest.
+  const setMode = (to: typeof mode) => { if (to !== mode) fadeTheme(() => update(to === 'system' ? { followSystem: true } : { followSystem: false, theme: to === 'dark' ? settings.darkTheme : settings.lightTheme })) }
   const pickTheme = (id: string) => {
     const theme = themeFor(id)
     if (!theme) return
     const forKind = theme.kind === 'dark' ? { darkTheme: id } : { lightTheme: id }
-    update(settings.followSystem ? forKind : { ...forKind, theme: id })
+    if (!isPicked(id)) fadeTheme(() => update(settings.followSystem ? forKind : { ...forKind, theme: id }))
   }
   const isPicked = (id: string) => settings.followSystem ? id === settings.lightTheme || id === settings.darkTheme : settings.theme === id
   const shownThemes = mode === 'system' ? [...THEMES.light, ...THEMES.dark] : THEMES[mode]
 
-  return <div className={'intro' + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
+  return <div ref={page} tabIndex={-1} className={'intro' + (welcome ? ' is-welcome' : '') + (preview ? ' is-preview' : '') + (leaving ? ' is-leaving' : '')} role="dialog" aria-modal="true" aria-label="Welcome to Still">
     <aside className="intro-side">
-      <div className="intro-brand">still{preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}</div>
-      <div className="intro-orbit" aria-hidden="true">
-        <i className="intro-frame" />
-        <i className="intro-middle" />
-        <i className="intro-core" />
-        <i className="intro-sat is-grey" style={{ left: gx, top: gy }} />
-        <i className="intro-sat is-bright" style={{ left: bx, top: by }} />
+      <IntroMark step={step} />
+      {preview && <span className="intro-preview">Preview: in the release this shows once, at first startup</span>}
+      <b className="intro-title">{!welcome && name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
+      <span className="intro-left" aria-hidden={welcome}>{left === 0 ? 'Full circle. Ready when you are.' : left + (left === 1 ? ' corner' : ' corners') + ' to go'}</span>
+      <div className="intro-start" inert={!welcome}>
+        <p>Quiet on the surface.</p>
+        <button className="paper-btn primary" onClick={() => setWelcome(false)}>Get started</button>
       </div>
-      <div className="intro-hello">
-        <b>{name ? 'Hi, ' + name + '.' : 'Welcome to Still.'}</b>
-        <span>{left === 0 ? 'Full circle. Ready when you are.' : left + (left === 1 ? ' corner' : ' corners') + ' to go'}</span>
-      </div>
+      <span className="intro-word" aria-hidden="true"><span className="brand-word"><i>[</i>still<i>]</i></span></span>
     </aside>
 
-    <div className="intro-main">
+    <div className="intro-main" ref={main} inert={welcome}>
       <nav className="intro-steps" aria-label="Setup steps" style={{ '--progress': step / (STEPS.length - 1) } as React.CSSProperties}>
         {STEPS.map((label, index) => <button key={label} className={(index === step ? 'is-current' : '') + (index <= reached ? ' is-reached' : '')} aria-current={index === step ? 'step' : undefined} onClick={() => go(index)}>
           <i />{label}
@@ -86,7 +85,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <h1>Profile</h1>
           <p>Everything here is optional and stays on this computer.</p>
           <label className="intro-field">Your name
-            <input className="field field-lg" value={settings.userName} onChange={event => update({ userName: event.target.value })} placeholder="Optional: Home greets you by it" autoFocus spellCheck={false}
+            <input className="field field-lg" value={settings.userName} onChange={event => update({ userName: event.target.value })} placeholder="Optional: Home greets you by it" autoFocus={!welcome} spellCheck={false}
               onKeyDown={event => { if (event.key === 'Enter') go(1) }} />
           </label>
         </>}
@@ -96,7 +95,7 @@ export default function Intro({ onDone, preview, notify }: { onDone: () => void;
           <p>Bring your settings, themes, snippets and shortcuts from another computer. Export them there from Settings → Projects → Settings file.</p>
           <div className="intro-options">
             <button className="intro-option" disabled={!desktop} onClick={() => {
-              void importSettingsFile(settings, update).then(count => { if (count !== null) setImported('Imported ' + count + ' settings.') }).catch(notify)
+              void importSettingsFile(update).then(message => { if (message) setImported(message) }).catch(notify.fail)
             }}>
               <span><b>Import a Still settings file…</b><small>{desktop ? 'still-settings.json' : 'Available in the Still desktop app'}</small></span>
             </button>
