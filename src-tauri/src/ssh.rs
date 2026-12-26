@@ -29,7 +29,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod ask;
 mod explain;
 mod share;
-use explain::{explain, Failed};
+use explain::{explain, no_terminal, Failed};
 pub use share::{Seat, Sharing};
 
 /// Passwords and key passphrases typed this session, by host id and what they are for (see
@@ -1721,7 +1721,7 @@ fn start_worker_mode(app: &AppHandle, host: &SshHost, tty: bool, before: u64) ->
         Err(failed("The server didn't let Still in. If it is new to this computer or needs a password, Still can only ask you about that with OpenSSH 8.4 or newer. Update OpenSSH and try again.".into()))
     } else if timed_out && link.proxied {
         Err(failed("The server took too long to answer through the jump host.".into()))
-    } else if stderr.trim().is_empty() {
+    } else if no_terminal(&stderr) {
         Err(NotStarted::Unavailable)
     } else {
         Err(NotStarted::Failed(explain(&stderr)))
