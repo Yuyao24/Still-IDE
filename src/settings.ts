@@ -78,8 +78,6 @@ export interface Settings {
   userName: string
   /** Focus mode keeps the line you're on in the middle of the screen. */
   focusCenter: boolean
-  /** The Client ID of a GitHub OAuth app (with device flow on), for signing in through the browser. */
-  githubClientId: string
   newProjectReadme: boolean
   newProjectRequirements: boolean
   openOnStart: 'last' | 'readme'
@@ -201,7 +199,6 @@ export const defaults: Settings = {
   settingsVersion: 3,
   userName: '',
   focusCenter: true,
-  githubClientId: '',
   newProjectReadme: true,
   newProjectRequirements: true,
   openOnStart: 'last',

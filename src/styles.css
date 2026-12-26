@@ -1948,9 +1948,6 @@ pre.nb-out { font: 12.5px/1.55 var(--font-mono); white-space: pre-wrap; overflow
 .device-panel .copy-btn { grid-column: 2; grid-row: 2; }
 .device-panel .help { grid-column: 1 / -1; }
 @keyframes device-in { from { opacity: 0; transform: translateY(-4px); } }
-.github-app-setup { margin-top: 6px; }
-.github-app-setup summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
-.github-app-setup ol { margin: 4px 0 10px 18px; list-style: decimal; display: flex; flex-direction: column; gap: 4px; }
 
 /* Assistant header: model and New chat aligned on one row, Ask / Agent as a row of their own. */
 .chat-head { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px 0 20px; border-bottom: 0; position: relative; }
