@@ -6,7 +6,7 @@ import { useEffect, useId, useState } from 'react'
 
 type Point = [x: number, y: number]
 // Where each square is, in order. Walked one place at a time, so a square follows its line and never cuts
-// across the middle. The one place that isn't a step is the corner the grey square goes back through.
+// across the middle.
 const PLACES: { bright: Point; grey: Point }[] = [
   { bright: [33.9, 14.1], grey: [7.8, 29.4] },
   { bright: [33.9, 33.9], grey: [7.8, 18.6] },
@@ -15,7 +15,6 @@ const PLACES: { bright: Point; grey: Point }[] = [
   { bright: [24, 14.1], grey: [7.8, 7.8] },
   { bright: [33.9, 14.1], grey: [7.8, 29.4] },
 ]
-const PLACE_OF_STEP = [0, 1, 2, 3, 5]
 const WALK = 1250
 
 const FAINT = 'M1.8 1.8H42.2V42.2H1.8V35H3.8V40.2H40.2V3.8H3.8V26H1.8Z' // the outer line
@@ -36,7 +35,7 @@ const opening = ([x, y]: Point) => {
 
 export default function IntroMark({ step }: { step: number }) {
   const id = useId()
-  const goal = PLACE_OF_STEP[step]
+  const goal = step
   const [place, setPlace] = useState(goal)
   const [pace, setPace] = useState(WALK)
   const [aim, setAim] = useState(goal)

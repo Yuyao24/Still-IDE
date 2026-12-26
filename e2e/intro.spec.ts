@@ -29,10 +29,10 @@ test('the squares move on with each step, also when steps are skipped, and the l
   await step(page, 'Import')
   await expect.poll(() => squares(page)).toEqual([[33.9, 33.9], [7.8, 18.6]])
   await step(page, 'Editor')
-  await expect.poll(() => squares(page)).toEqual([[14.1, 14.1], [29.4, 7.8]])
+  await expect.poll(() => squares(page)).toEqual([[24, 14.1], [7.8, 7.8]])
   await step(page, 'Git')
   await expect.poll(() => squares(page)).toEqual([[33.9, 14.1], [7.8, 29.4]])
-  await step(page, 'Appearance')
+  await step(page, 'Projects')
   await expect.poll(() => squares(page)).toEqual([[14.1, 33.9], [7.8, 7.8]])
   expect(await large.innerHTML()).toBe(before)
   expect(await large.evaluate(node => node.getAnimations({ subtree: true }).length)).toBe(0)
@@ -40,7 +40,7 @@ test('the squares move on with each step, also when steps are skipped, and the l
 
 test('with Reduce motion on, the squares are at once where they belong', async ({ page }) => {
   await start(page, { reduceMotion: true })
-  await step(page, 'Editor')
+  await step(page, 'Appearance')
   expect(await squares(page)).toEqual([[14.1, 14.1], [29.4, 7.8]])
 })
 

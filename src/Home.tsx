@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { Copy, Ellipsis, FolderOpen, FolderSearch, Moon, Pin, PinOff, Sun, Trash2, X } from 'lucide-react'
 import {
   type HomeState, type JobEvent, type ProjectSummary, type SshHost, type SshOverview, type Workspace,
-  api, demo, desktop, forgetProject, home, hostLabel, mod, pickFile, pickFolder, recentFiles, ssh, type RecentFile,
+  api, demo, desktop, forgetProject, home, hostLabel, mod, pickFile, pickFolder, recentFiles, rootChanged, ssh, type RecentFile,
 } from './bridge'
 import { grouped } from './menus'
 import { ConnectDialog, HostDialog, OpenRemoteDialog } from './Remote'
@@ -76,7 +76,8 @@ export default function Home(props: Props) {
     if (desktop) void home.paths().then(paths => setHomeDir(paths.home)).catch(() => {})
     const focus = () => { void refresh() }
     addEventListener('focus', focus)
-    return () => removeEventListener('focus', focus)
+    addEventListener(rootChanged, focus)
+    return () => { removeEventListener('focus', focus); removeEventListener(rootChanged, focus) }
   }, [])
   useEffect(() => { localStorage.setItem('still.home.sort', sort) }, [sort])
 
@@ -111,7 +112,6 @@ export default function Home(props: Props) {
       const chosen = path ?? await pickFolder('Choose your projects folder')
       if (!chosen) return
       await home.setRoot(chosen)
-      await refresh()
     } catch (error) { props.notify.fail(error) }
   }
 
@@ -157,12 +157,13 @@ export default function Home(props: Props) {
     ])
   }
 
-  function showMenu(event: MouseEvent, items: MenuEntry[], anchor = false) {
+  /** `anchor`: under what was clicked instead of at the pointer, with the menu's right or left edge on it. */
+  function showMenu(event: MouseEvent, items: MenuEntry[], anchor: 'right' | 'left' | null = null) {
     event.preventDefault()
     event.stopPropagation()
     if (anchor) {
       const box = (event.currentTarget as HTMLElement).getBoundingClientRect()
-      setMenu({ x: box.right - 200, y: box.bottom + 4, items })
+      setMenu({ x: anchor === 'left' ? box.left : box.right - 200, y: box.bottom + 4, items })
     } else setMenu({ x: event.clientX, y: event.clientY, items })
   }
 
@@ -182,7 +183,7 @@ export default function Home(props: Props) {
         <span className="calm-name">{project.name}{project.pinned && <Icon glyph={Pin} size={11} className="project-pin" />}</span>
         <span className="calm-meta">{project.missing ? 'Missing' : [project.location === 'external' ? 'in ' + parentFolder(project.path, homeDir) : '', project.languages.slice(0, 2).join(', '), when].filter(Boolean).join(' · ')}</span>
       </button>
-      <IconButton glyph={Ellipsis} label={'Actions for ' + project.name} className="row-action" onClick={event => showMenu(event, projectMenu(project), true)} />
+      <IconButton glyph={Ellipsis} label={'Actions for ' + project.name} className="row-action" onClick={event => showMenu(event, projectMenu(project), 'right')} />
     </div>
   }
 
@@ -231,17 +232,6 @@ export default function Home(props: Props) {
           </div>
         </header>
 
-        {state && !state.projectsRoot && desktop && <section className="setup-card">
-          <div>
-            <h2>Where should your projects live?</h2>
-            <p>Still keeps new projects in one folder so they are easy to find. You can still create or open individual projects anywhere, and uninstalling Still never touches them.</p>
-          </div>
-          <div className="setup-actions">
-            <button className="paper-btn primary" onClick={() => { void chooseRoot(state.suggestedRoot) }}>Use {shortPath(state.suggestedRoot, homeDir)}</button>
-            <button className="paper-btn" onClick={() => { void chooseRoot() }}>Choose folder…</button>
-          </div>
-        </section>}
-
         {latest && <section className="calm-continue">
           <button onClick={() => { void open(latest.path, resume ?? undefined) }} onContextMenu={event => showMenu(event, projectMenu(latest))}>
             <span className="calm-label">Continue</span>
@@ -276,10 +266,13 @@ export default function Home(props: Props) {
             {term ? <>Nothing matches “{filter}”. Press Enter to keep typing, or Esc to clear.</> : <>No projects yet. <button className="link" onClick={() => setCreating(true)}>Create one</button>, or try the Orbit Lab sample from New project.</>}
           </p>}
           <div className="proj-foot">
-            {state?.projectsRoot && !term && <button className="calm-root" onClick={event => showMenu(event, [
+            {state && !term && <button className={state.projectsRoot ? 'calm-root' : 'calm-more'} aria-haspopup="menu" title={state.projectsRoot ?? undefined} onClick={event => showMenu(event, state.projectsRoot ? [
               { label: 'Change projects folder…', icon: FolderOpen, action: () => { void chooseRoot() } },
               { label: 'Reveal in file manager', icon: FolderSearch, action: () => { void home.reveal(state.projectsRoot!).catch(props.notify.fail) } },
-            ], true)} title={state.projectsRoot}>{shortPath(state.projectsRoot, homeDir)}</button>}
+            ] : [
+              ...(state.suggestedRoot ? [{ label: 'Use ' + shortPath(state.suggestedRoot, homeDir), icon: FolderOpen, action: () => { void chooseRoot(state.suggestedRoot) } }] : []),
+              { label: 'Choose another folder…', icon: FolderSearch, action: () => { void chooseRoot() } },
+            ], 'left')}>{state.projectsRoot ? shortPath(state.projectsRoot, homeDir) : 'Choose projects folder'}</button>}
             {!term && filtered.length > 9 && <button className="calm-more" onClick={() => setShowAll(value => !value)}>{showAll ? 'Fewer' : 'All ' + filtered.length + ' projects'}</button>}
             <span className="proj-foot-gap" />
             {todays.length > 0 && !term && <span className="proj-today" title={todays.map(entry => clock(entry.time) + ' ' + entryText(entry)).join('\n')}>Today: {entryText(todays[0])}</span>}
@@ -298,7 +291,7 @@ export default function Home(props: Props) {
         if (settings.journal) journal.add({ kind: 'create', project: workspace.name, root: workspace.root, text: 'Created ' + workspace.name })
         props.onOpen(workspace, options)
       }} />}
-    {cloning && <CloneDialog root={state?.projectsRoot ?? null} homeDir={homeDir} onClose={() => setCloning(false)}
+    {cloning && <CloneDialog root={state?.projectsRoot ?? null} homeDir={homeDir} onClose={() => setCloning(false)} onChooseRoot={() => { void chooseRoot() }}
       onCloned={path => {
         setCloning(false)
         if (settings.journal) journal.add({ kind: 'clone', project: path.split(/[\\/]/).filter(Boolean).at(-1) ?? path, root: path, text: 'Cloned ' + (path.split(/[\\/]/).filter(Boolean).at(-1) ?? path) })
@@ -403,7 +396,7 @@ function NewProjectDialog({ root, homeDir, onClose, onCreated, onChooseRoot, not
   </Modal>
 }
 
-function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { root: string | null; homeDir: string; onClose: () => void; onCloned: (path: string) => void; initialUrl?: string }) {
+function CloneDialog({ root, homeDir, onClose, onChooseRoot, onCloned, initialUrl = '' }: { root: string | null; homeDir: string; onClose: () => void; onChooseRoot: () => void; onCloned: (path: string) => void; initialUrl?: string }) {
   const [url, setUrl] = useState(initialUrl)
   const [name, setName] = useState('')
   const [custom, setCustom] = useState<string | null>(root ? null : '')
@@ -411,6 +404,7 @@ function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { ro
   const [error, setError] = useState('')
   const [running, setRunning] = useState(false)
   const job = useRef<{ id: string; target: string } | null>(null)
+  useEffect(() => { if (root && custom === '') setCustom(null) }, [root])
   const guess = url.trim().replace(/\/+$/, '').split(/[/:]/).at(-1)?.replace(/\.git$/, '') ?? ''
 
   useEffect(() => {
@@ -441,7 +435,7 @@ function CloneDialog({ root, homeDir, onClose, onCloned, initialUrl = '' }: { ro
       <label>Repository URL<input className="field field-lg" value={url} onChange={event => setUrl(event.target.value)} placeholder="https://github.com/owner/repo.git or git@host:owner/repo.git" autoFocus spellCheck={false} /></label>
       {error && <p className="form-error" role="alert">{error}</p>}
       <label>Folder name<input className="field" value={name} onChange={event => setName(event.target.value)} placeholder={guess || 'repository'} spellCheck={false} /></label>
-      <Location root={root} homeDir={homeDir} custom={custom} setCustom={setCustom} onChooseRoot={() => {}} />
+      <Location root={root} homeDir={homeDir} custom={custom} setCustom={setCustom} onChooseRoot={onChooseRoot} />
       {log && <pre className="clone-log">{log.replace(/\r/g, '\n').split('\n').filter(Boolean).slice(-8).join('\n')}</pre>}
       <div className="sheet-actions">
         <button type="button" className="text-btn" onClick={onClose}>{running ? 'Hide' : 'Cancel'}</button>
