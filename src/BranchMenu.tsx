@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, GitBranch, Plus, Search } from 'lucide-react'
 import type { Branches } from './bridge'
 import { Icon, useExitAnimation } from './ui'
+import { usedPointer } from './motion'
 
 interface Props {
   x: number
@@ -19,6 +20,7 @@ interface Props {
 /** Every branch, narrowed as you type. The arrow keys move, Enter chooses, Escape closes. */
 export function BranchMenu({ x, y, branches, remoteLabel, from, onCheckout, onCreate, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null)
+  const [byPointer] = useState(usedPointer)
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(-1)
   const [position, setPosition] = useState({ left: x, top: y, height: innerHeight - y - 12 })
@@ -63,7 +65,7 @@ export function BranchMenu({ x, y, branches, remoteLabel, from, onCheckout, onCr
       <Icon glyph={glyph} size={13} /><span className="menu-label">{label}</span>
     </button>
 
-  return <div ref={ref} className="menu branch-menu" role="dialog" aria-label="Switch branch" style={{ left: position.left, top: position.top, maxHeight: position.height }}>
+  return <div ref={ref} className={'menu branch-menu' + (byPointer ? ' by-pointer' : '')} role="dialog" aria-label="Switch branch" style={{ left: position.left, top: position.top, maxHeight: position.height, transformOrigin: `${x - position.left}px 0` }}>
     <label className="menu-search"><Icon glyph={Search} size={13} />
       <input autoFocus value={query} spellCheck={false} autoComplete="off" placeholder="Find a branch" role="combobox" aria-label="Find a branch" aria-expanded="true" aria-controls="branch-list" aria-autocomplete="list"
         aria-activedescendant={chosen ? 'branch-' + chosen : undefined}

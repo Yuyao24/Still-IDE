@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { type Change, type Commit, type Entry, type GitStatus, type PackageMatch, type Packages, type Workspace, count, desktop, fileName, history as gitHistory, parentPath } from './bridge'
 import { FileIcon, Icon, IconButton, SpinButton, useExitAnimation } from './ui'
+import { Roll, Tick, Unfold, useGlide, useMoment } from './motion'
 import { bestFiles, score, type Finder } from './fileFinder'
 import { stillFileHint } from './sensitive'
 import { Lanes, RefLabel, layout as graphLayout, type GraphCommit } from './GitGraph'
@@ -48,7 +49,8 @@ interface ExplorerProps {
   onNew: () => void
   onNewFolder: () => void
   onWorkspace: () => void
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   onJump: (line: number) => void
   onContext: (event: MouseEvent, entry: Entry | null) => void
   onKey: (event: KeyboardEvent, entry: Entry) => void
@@ -150,6 +152,8 @@ export function Explorer(props: ExplorerProps) {
       go([...list.slice(from), ...list.slice(0, from)].find(item => item.dataset.name?.toLowerCase().startsWith(word)))
     }
   }
+  /** The folder clicked last ('' is the project): only that one unfolds. */
+  const clicked = useRef<string | null>(null)
   function rows(path: string, depth: number) {
     return props.directories[path]?.map((item, index, all): React.ReactNode => {
       const expanded = props.expanded.has(item.path)
@@ -167,15 +171,15 @@ export function Explorer(props: ExplorerProps) {
           onFocus={event => { setStop(item.path); held.current = { row: event.currentTarget, at: treeRows().indexOf(event.currentTarget) } }} onBlur={() => { held.current = null }}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, item) }}
           onKeyDown={event => props.onKey(event, item)}
-          onClick={() => item.directory ? props.onExpand(item.path) : props.onOpen(item.path)}>
-          <span className="tree-chev">{item.directory && <Icon size={12} glyph={expanded ? ChevronDown : ChevronRight} />}</span>
+          onClick={() => { if (item.directory) { clicked.current = item.path; props.onExpand(item.path) } else props.onOpen(item.path) }}>
+          <span className={'tree-chev' + (item.directory && expanded ? ' is-open' : '')}>{item.directory && <Icon size={12} glyph={ChevronRight} />}</span>
           {item.directory ? <Icon glyph={expanded ? FolderOpen : Folder} className="file-muted" /> : <FileIcon path={item.path} />}
           <span className="tree-name">{item.name}</span>
           {!item.directory && stillFileHint(item.name) && <small className="tree-tag" title="A copy Still kept while saving. It may hold the contents of a protected file; the assistant never sees it.">Still backup</small>}
           {props.coverage?.[item.path] !== undefined && <span className={'tree-coverage' + (props.coverage[item.path] < 50 ? ' is-low' : props.coverage[item.path] >= 80 ? ' is-high' : '')} title={props.coverage[item.path] + '% of lines run by the tests'}>{props.coverage[item.path]}%</span>}
           {mark && <span className={'tree-mark' + (mark === 'U' ? ' untracked' : '')}>{mark}</span>}
         </button>
-        {item.directory && expanded && rows(item.path, depth + 1)}
+        {item.directory && expanded && props.directories[item.path] && <Unfold clicked={() => clicked.current === item.path}>{rows(item.path, depth + 1)}</Unfold>}
       </div>
     })
   }
@@ -193,12 +197,12 @@ export function Explorer(props: ExplorerProps) {
     <div className="tree-scroll" onContextMenu={event => { if (event.target === event.currentTarget) { event.preventDefault(); props.onContext(event, null) } }}>
       {props.workspace && <>
         <div ref={tree} role="tree" aria-label="Files" onKeyDown={treeKey}>
-        <button role="treeitem" aria-level={1} aria-posinset={1} aria-setsize={1} aria-selected={false} tabIndex={tabStop === '' ? 0 : -1} data-name={props.workspace.name} onFocus={() => setStop('')} className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => setRootOpen(open => !open)} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
+        <button role="treeitem" aria-level={1} aria-posinset={1} aria-setsize={1} aria-selected={false} tabIndex={tabStop === '' ? 0 : -1} data-name={props.workspace.name} onFocus={() => setStop('')} className={'project-row' + (drag?.folder === '' ? ' is-drop' : '')} data-folder="" onClick={() => { clicked.current = ''; setRootOpen(open => !open) }} aria-expanded={rootOpen} title={props.workspace.remote ? props.workspace.hostName + ':' + props.workspace.root : props.workspace.root}
           onContextMenu={event => { event.preventDefault(); props.onContext(event, null) }}>
-          <Icon glyph={rootOpen ? ChevronDown : ChevronRight} size={12} /><Icon glyph={props.workspace.remote ? Server : Folder} className="project-folder" />
+          <span className={'tree-chev' + (rootOpen ? ' is-open' : '')}><Icon glyph={ChevronRight} size={12} /></span><Icon glyph={props.workspace.remote ? Server : Folder} className="project-folder" />
           <span className="truncate">{props.workspace.name}</span>
         </button>
-        {rootOpen && rows('', 0)}
+        {rootOpen && props.directories[''] && <Unfold clicked={() => clicked.current === ''}>{rows('', 0)}</Unfold>}
         </div>
         {drag && <div className="tree-drag-ghost" style={{ left: drag.x + 12, top: drag.y + 10 }}>
           {drag.entry.name}{drag.folder !== null ? <span> → {drag.folder ? drag.folder.split('/').at(-1) : props.workspace.name}</span> : null}
@@ -222,6 +226,8 @@ interface GitProps {
   busy: boolean
   error: string
   commit: string
+  /** Counts the commits made here: each shows a tick on the button for a moment. */
+  committed: number
   log: Commit[]
   onCommitText: (message: string) => void
   onDiff: (change: Change, index: boolean) => void
@@ -233,7 +239,8 @@ interface GitProps {
   onAction: (action: 'commit' | 'pull' | 'push' | 'fetch') => void
   onBranch: (event: MouseEvent) => void
   onInit: () => void
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   /** Opens the commit graph (all branches). */
   onGraph?: () => void
   /** The project folder, for drawing the branch lines beside the history (desktop). */
@@ -256,13 +263,18 @@ export function SourceControl(props: GitProps) {
   const lanes = useMemo(() => tree ? graphLayout(tree) : null, [tree])
   const indexed = props.status.changes.filter(change => change.index.trim() && change.index !== '?')
   const changed = props.status.changes.filter(change => change.worktree.trim())
+  const box = useRef<HTMLDivElement>(null)
+  const done = useMoment(props.committed, 1300) !== null
+  // Staged files move up to their list and a new commit lands on top of the history.
+  useGlide(box, [...indexed.map(change => 's:' + change.path), '|', ...changed.map(change => 'c:' + change.path), '|', history, head, tree?.[0]?.hash, tree?.length, props.status.branch, props.error].join('\n'), 'translateY(-10px)', 'translateX(14px)')
   function group(label: string, changes: Change[], index: boolean) {
+    const list = index ? 's:' : 'c:', other = index ? 'c:' : 's:'
     return <section className="panel-group">
-      <h3>{label}<span className="flex items-center gap-1">{changes.length > 0 && <IconButton glyph={index ? Minus : Plus} size={13} className="small"
-        label={index ? 'Unstage all' : 'Stage all'} disabled={props.busy} onClick={() => props.onStageAll(index)} />}{changes.length}</span></h3>
+      <h3 data-glide={list}>{label}<span className="flex items-center gap-1">{changes.length > 0 && <IconButton glyph={index ? Minus : Plus} size={13} className="small"
+        label={index ? 'Unstage all' : 'Stage all'} disabled={props.busy} onClick={() => props.onStageAll(index)} />}<Roll id={changes.length} text={String(changes.length)} /></span></h3>
       {changes.length ? changes.map(change => {
         const code = (index ? change.index : change.worktree).trim()
-        return <div className="panel-row" key={change.path} onContextMenu={event => { event.preventDefault(); props.onContext(event, change, index) }}>
+        return <div className="panel-row" key={change.path} data-glide={list + change.path} data-glide-from={other + change.path} onContextMenu={event => { event.preventDefault(); props.onContext(event, change, index) }}>
           <button className="panel-row-main" onClick={() => props.onDiff(change, index)} title={'View diff for ' + change.path}>
             <FileIcon path={change.path} size={13} /><span>{fileName(change.path)}</span>
             <span className="help">{parentPath(change.path)}</span>
@@ -273,7 +285,7 @@ export function SourceControl(props: GitProps) {
             disabled={props.busy} onClick={() => props.onStage(change, index)} />
           <span className={'status-code code-' + (code === '?' ? 'U' : code)} title={statusLabel[code] ?? code}>{code === '?' ? 'U' : code}</span>
         </div>
-      }) : <p className="help">No files</p>}
+      }) : <p className="help" data-glide={list + '|none'}>No files</p>}
     </section>
   }
   return <>
@@ -283,7 +295,7 @@ export function SourceControl(props: GitProps) {
         <SpinButton glyph={RefreshCw} label="Refresh Git status" onClick={props.onRefresh} />
       </div>
     </div>
-    <div className="sidebar-content">
+    <div className="sidebar-content git-panel" ref={box}>
       {props.error ? <p className="help">{props.error}</p> : props.status.branch ? <>
         <button className="branch-button" onClick={props.onBranch} disabled={props.busy} title="Switch or create a branch">
           <Icon glyph={GitBranch} size={13} /><span className="truncate">{props.status.branch}</span><Icon glyph={ChevronDown} size={12} />
@@ -292,7 +304,9 @@ export function SourceControl(props: GitProps) {
           <label className="field-label" htmlFor="commit-message">Commit message</label>
           <textarea id="commit-message" className="field resize-y" placeholder="Describe the changes" rows={2} value={props.commit} onChange={event => props.onCommitText(event.target.value)}
             onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); props.onAction('commit') } }} />
-          <button className="text-btn primary mt-1 w-full" type="submit" disabled={!props.commit.trim() || !indexed.length || props.busy}><Icon glyph={GitCommitHorizontal} size={14} /> Commit {indexed.length > 0 && indexed.length + (indexed.length === 1 ? ' file' : ' files')}</button>
+          <button className={'text-btn primary commit-btn mt-1 w-full' + (done && !indexed.length ? ' is-done' : '')} type="submit" disabled={!props.commit.trim() || !indexed.length || props.busy}>
+            {done && !indexed.length ? <Roll id="done" text="Committed" icon={<Tick />} />
+              : <Roll id="commit" text={'Commit' + (indexed.length ? ' ' + indexed.length + (indexed.length === 1 ? ' file' : ' files') : '')} icon={<Icon glyph={GitCommitHorizontal} size={14} />} />}</button>
         </form>
         <div className="mt-2 grid grid-cols-2 gap-2">
           <button className="text-btn" disabled={props.busy} onClick={() => props.onAction('pull')}><Icon glyph={ArrowDownToLine} size={13} /> Pull</button>
@@ -301,18 +315,18 @@ export function SourceControl(props: GitProps) {
         {group('Staged changes', indexed, true)}
         {group('Changes', changed, false)}
         <section className="panel-group">
-          <div className="history-head">
+          <div className="history-head" data-glide="history">
             <button className="outline-head px-0" onClick={() => setHistory(value => !value)} aria-expanded={history}>
               <Icon glyph={history ? ChevronDown : ChevronRight} size={12} /><Icon glyph={History} size={13} /><span className="section-label">History</span>
             </button>
             {props.onGraph && <button className="quiet-link history-graph" onClick={props.onGraph} title="Every branch's commits, with the lines between them">Graph</button>}
           </div>
-          {history && (tree && lanes && tree.length ? <div className="commit-tree">{tree.map((commit, index) => <button key={commit.hash} className="tree-commit" onClick={props.onGraph}
+          {history && (tree && lanes && tree.length ? <div className="commit-tree">{tree.map((commit, index) => <button key={commit.hash} data-glide={'h:' + commit.hash} className="tree-commit" onClick={props.onGraph}
             title={commit.subject + '\n' + commit.short + ' · ' + commit.author + ' · ' + commit.when + '\nClick for the full graph'}>
             <Lanes row={lanes.rows[index]} width={Math.min(lanes.width, 6)} />
             <span className="tree-commit-text truncate">{commit.refs.filter(ref => ref !== 'HEAD').slice(0, 2).map(ref => <RefLabel key={ref} name={ref} />)}{commit.subject}</span>
             <span className="tree-commit-when">{commit.when.replace(/ ago$/, '')}</span>
-          </button>)}</div> : props.log.length ? props.log.map(commit => <div key={commit.hash} className="commit-row" title={commit.subject + '\n' + commit.author + ' · ' + commit.when}>
+          </button>)}</div> : props.log.length ? props.log.map(commit => <div key={commit.hash} data-glide={'h:' + commit.hash} className="commit-row" title={commit.subject + '\n' + commit.author + ' · ' + commit.when}>
             <span className="truncate">{commit.subject}</span>
             <span className="help">{commit.hash} · {commit.author} · {commit.when}</span>
           </div>) : <p className="help">No commits yet.</p>)}
@@ -328,7 +342,8 @@ export function SourceControl(props: GitProps) {
 interface PackageProps {
   state: Packages | null
   busy: boolean
-  onRefresh: () => void
+  /** Resolves when it is done, to false when it didn't work. */
+  onRefresh: () => unknown
   onOpen: (path: string) => void
   onSearch: (name: string) => Promise<PackageMatch[]>
   onAction: (action: string, name?: string) => void
@@ -357,7 +372,7 @@ export function PackagesPanel(props: PackageProps) {
   const installed = props.state?.installed.filter(item => !query || item.name.toLowerCase().includes(query.trim().toLowerCase())) ?? []
   const python = Boolean(props.state?.environment) || !desktop
   return <>
-    <div className="side-head"><h2 className="section-label">Packages</h2><IconButton glyph={RefreshCw} label="Refresh packages" onClick={props.onRefresh} /></div>
+    <div className="side-head"><h2 className="section-label">Packages</h2><SpinButton glyph={RefreshCw} label="Refresh packages" onClick={props.onRefresh} /></div>
     <div className="sidebar-content">
       <form onSubmit={search}>
         <label className="field-label" htmlFor="pypi-search">Find on PyPI</label>

@@ -1,13 +1,11 @@
-import { createContext, useContext, type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
+import { type InputHTMLAttributes, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
 import { Braces, Check, Coffee, Copy, Eye, EyeOff, FileCode2, FileCog, FileImage, FileJson, FileTerminal, FileText, Globe, Hash, X, type LucideIcon } from 'lucide-react'
 import { returnFocus } from './focus'
 import { maximizeGlyph, playClick, playMaximize } from './iconMotion'
+import { Icon } from './icon'
+import { TurnButton, usedPointer } from './motion'
 
-export const IconContext = createContext(1.5)
-export function Icon({ glyph: Glyph, size = 15, className }: { glyph: LucideIcon; size?: number; className?: string }) {
-  const strokeWidth = useContext(IconContext)
-  return <Glyph size={size} strokeWidth={strokeWidth} className={className} aria-hidden="true" />
-}
+export { Icon, IconContext } from './icon'
 
 export function IconButton({ glyph, label, className = '', size, onClick, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { glyph: LucideIcon; label: string; size?: number }) {
   return <button type="button" className={'icon-btn ' + className} title={label} aria-label={label}
@@ -69,8 +67,13 @@ export type MenuEntry = MenuItem | 'separator'
 
 /** A small popup menu anchored at a point. Arrow keys move, Enter chooses, → opens a submenu, ← and Escape go back. */
 /** An icon button for something that takes a moment (a refresh); a failure is left to its action to report. */
-export function SpinButton({ onClick, ...props }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean }) {
-  return <IconButton {...props} onClick={() => { void Promise.resolve(onClick()).catch(() => {}) }} />
+export function SpinButton({ onClick, ...props }: { glyph: LucideIcon; label: string; onClick: () => unknown; disabled?: boolean; size?: number }) {
+  const [state, setState] = useState<'busy' | 'failed' | null>(null)
+  return <TurnButton {...props} busy={state === 'busy'} failed={state === 'failed'} onClick={() => {
+    if (state === 'busy') return
+    setState('busy')
+    void Promise.resolve(onClick()).then(result => setState(result === false ? 'failed' : null), () => setState('failed'))
+  }} />
 }
 
 /** Whether a dialog, menu or palette matching `selector` is open, not counting the fading copy a
@@ -108,29 +111,23 @@ export function ExitAnimation({ children, ms }: { children: ReactNode; ms?: numb
   return <div ref={ref} className="exit-wrap">{children}</div>
 }
 
-// Whether the mouse (or a finger) was used last. The browser alone can't tell: a menu opened with the
-// mouse just after typing counts as reached by keyboard.
-let pointerLast = false
-if (typeof window !== 'undefined') {
-  window.addEventListener('pointerdown', () => { pointerLast = true }, true)
-  window.addEventListener('keydown', () => { pointerLast = false }, true)
-}
-
 export function Menu({ x, y, items, onClose, nested, onBack, minWidth, width, from, onLeave, autoFocus = true }: { x: number; y: number; items: MenuEntry[]; onClose: () => void; nested?: boolean; onBack?: () => void; minWidth?: number; /** At least this wide, whatever the labels need. */ width?: number; /** The row it was opened on: marked while the menu is open, and focused again after. */ from?: HTMLElement; /** Puts the focus back when it was not opened on something that can have it. */ onLeave?: () => void; autoFocus?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
-  const [position, setPosition] = useState({ left: x, top: y })
+  const [position, setPosition] = useState<React.CSSProperties>({ left: x, top: y })
   const [open, setOpen] = useState<{ index: number; x: number; y: number; focus: boolean } | null>(null)
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   // The row with the focus is outlined from the first key on.
-  const [byPointer, setByPointer] = useState(pointerLast)
+  const [byPointer, setByPointer] = useState(usedPointer)
   useExitAnimation(ref, 120)
   useLayoutEffect(() => {
     const node = ref.current
     if (!node) return
-    const { width, height } = node.getBoundingClientRect()
+    // Not getBoundingClientRect: it opens from a slightly smaller size.
+    const { offsetWidth: width, offsetHeight: height } = node
     // A submenu that doesn't fit on the right opens to the left of its parent instead.
     const left = nested && x + width > innerWidth - 6 ? Math.max(6, x - width - (minWidth ?? 0)) : Math.max(6, Math.min(x, innerWidth - width - 6))
-    setPosition({ left, top: Math.max(6, Math.min(y, innerHeight - height - 6)) })
+    const top = Math.max(6, Math.min(y, innerHeight - height - 6))
+    setPosition({ left, top, transformOrigin: `${x - left}px ${y - top}px` })
     if (autoFocus) node.querySelector<HTMLButtonElement>(':scope > button:not(:disabled)')?.focus({ preventScroll: true })
   }, [x, y])
   useLayoutEffect(() => {
@@ -234,7 +231,25 @@ export function Toggle({ checked, onChange, label, description }: { checked: boo
 }
 
 export function Segmented<T extends string | number>({ value, options, onChange, label }: { value: T; options: { value: T; label: string; icon?: LucideIcon; disabled?: boolean }[]; onChange: (value: T) => void; label: string }) {
-  return <div className="segmented" role="radiogroup" aria-label={label}>
+  const ref = useRef<HTMLDivElement>(null)
+  // The filled block is one element that slides to the chosen option. Until it is measured the option itself is filled.
+  const [block, setBlock] = useState<{ left: number; top: number; width: number } | null>(null)
+  useLayoutEffect(() => {
+    const node = ref.current!
+    const measure = () => {
+      const chosen = node.querySelector<HTMLElement>('.is-active')
+      const next = chosen?.offsetWidth ? { left: chosen.offsetLeft, top: chosen.offsetTop, width: chosen.offsetWidth } : null
+      setBlock(previous => previous && next && previous.left === next.left && previous.top === next.top && previous.width === next.width ? previous : next)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    for (const option of node.querySelectorAll('button')) observer.observe(option)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [value, options.length])
+  return <div ref={ref} className={'segmented' + (block ? ' has-block' : '')} role="radiogroup" aria-label={label}>
+    {block && <i className="segmented-block" aria-hidden="true" style={{ width: block.width, transform: `translate(${block.left}px, ${block.top}px)` }} />}
     {options.map(option => <button key={String(option.value)} type="button" role="radio" aria-checked={value === option.value} disabled={option.disabled}
       className={value === option.value ? 'is-active' : ''} onClick={() => onChange(option.value)}>{option.icon && <Icon glyph={option.icon} size={12} />}{option.label}</button>)}
   </div>

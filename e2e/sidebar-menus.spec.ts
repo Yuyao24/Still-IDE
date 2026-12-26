@@ -50,7 +50,8 @@ test.describe('preview', () => {
   test('an icon shows its name and shortcut on hover', async ({ page }) => {
     const packages = page.getByRole('tab', { name: 'Packages' })
     await packages.hover()
-    await expect.poll(() => packages.evaluate(node => { const tip = getComputedStyle(node, '::before'); return tip.content + ' ' + tip.opacity })).toBe('"Packages · Ctrl+Shift+U" 1')
+    await expect(page.locator('.hint')).toHaveText('Packages · Ctrl+Shift+U')
+    await expect(page.locator('.hint')).toHaveCSS('opacity', '1')
   })
 
   test('nothing of the sidebar shows while the editor is maximised', async ({ page }) => {

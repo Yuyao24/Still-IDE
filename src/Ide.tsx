@@ -79,6 +79,8 @@ import { applyEdit, applyExternal, ConflictError, DeletedError, discardedBy, dra
 import { ChangedBar, CompareBar, DeletedBar, SaveAs, SaveChanged } from './OutsideChange'
 import { Dialog, Output, Problems, SplitGrip, type DialogState, type OutputEntry } from './Workbench'
 import { tabKeys, tabStop } from './focus'
+import { liftTab, Roll, useGlide, willRefresh, type Lifted } from './motion'
+import { RunButton } from './RunButton'
 import { Icon, IconButton, LayoutIcon, MaximizeButton, Menu, relativeTime, SwapIcon, useExitAnimation, useSlider, type MenuEntry, type MenuItem, type MenuState, overlayOpen } from './ui'
 import { notices, watchSave, writeProblem, type Notify } from './notices'
 import { Bell } from './NoticeList'
@@ -99,7 +101,7 @@ type DocView = 'edit' | 'split' | 'preview'
  *  contents, and inline suggestions stay off. Closing and reopening the file starts a new tab. */
 type Tab = { id: string; path: string; contents: string; saved: string; memory?: EditorMemory; diff?: Diff; staged?: boolean; line?: number; view?: DocView; binary?: BinaryKind; everSensitive?: boolean; theirs?: Theirs[]; gone?: boolean; compare?: boolean; /** A notebook output, only to read: `diff` holds the text, so nothing treats it as a file. */ output?: boolean }
 type RightView = 'chat'
-type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
+type DropTarget = { kind: 'strip'; index: number; left: number; top: number; height: number; /** The tab itself shows where it lands. */ lifted?: boolean } | { kind: 'pane'; pane: string; zone: DropZone; box: DOMRect }
 type TabDrag = { tab: string; x: number; y: number; target: DropTarget | null }
 const defaultDocView = (kind: DocKind): DocView => kind === 'tex' || kind === 'svg' ? 'split' : kind === 'notebook' ? 'preview' : 'edit'
 type Job = { id: string; kind: 'run' | 'git' | 'packages'; action: string; path?: string; detail?: string; started: number }
@@ -391,6 +393,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const [journalOpen, setJournalOpen] = useState(false)
   const [edits, setEdits] = useState<Record<string, Edit[]>>({})
   const [spaces, setSpaces] = useState<OverviewSpace[]>([])
+  /** Counts the commits, for the tick on the Commit button. */
+  const [committed, setCommitted] = useState(0)
   const [lastRun, setLastRun] = useState<{ path: string; code: number | null; time: number } | null>(null)
   const generation = useRef(0)
   const editor = useRef<EditorHandle | null>(null)
@@ -617,7 +621,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.git(workspace.root)
       if (generation.current === id) { setStatus(result); setGitError('') }
-    } catch (error) { if (generation.current === id) setGitError(errorText(error)) }
+      return true
+    } catch (error) { if (generation.current === id) setGitError(errorText(error)); return false }
   }
 
   async function refreshLog(id = generation.current) {
@@ -633,7 +638,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     try {
       const result = await api.packages(workspace.root)
       if (generation.current === id) setPackageState(result)
-    } catch (error) { if (generation.current === id) notify.fail(error) }
+      return true
+    } catch (error) { if (generation.current === id) notify.fail(error); return false }
   }
 
   async function refreshRuntimes(id = generation.current) {
@@ -645,19 +651,21 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   async function refreshServers() {
-    try { setServers(await ssh.hosts()) } catch (error) { notify.fail(error) }
+    try { setServers(await ssh.hosts()); return true } catch (error) { notify.fail(error); return false }
   }
 
+  function putDirectory(path: string, result: Entry[]) {
+    // Only re-render when something changed (the tree also refreshes on its own).
+    setDirectories(previous => {
+      const before = previous[path]
+      if (before && before.length === result.length && before.every((entry, index) => entry.path === result[index].path && entry.directory === result[index].directory)) return previous
+      return { ...previous, [path]: result }
+    })
+  }
   async function directory(path: string, id = generation.current, quiet = false) {
     try {
       const result = await fs.list(path)
-      if (generation.current !== id) return
-      // Only re-render when something changed (the tree also refreshes on its own).
-      setDirectories(previous => {
-        const before = previous[path]
-        if (before && before.length === result.length && before.every((entry, index) => entry.path === result[index].path && entry.directory === result[index].directory)) return previous
-        return { ...previous, [path]: result }
-      })
+      if (generation.current === id) putDirectory(path, result)
     } catch (error) { if (generation.current === id && !quiet) notify.fail(error) }
   }
 
@@ -667,6 +675,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       await Promise.all(['', ...folders].map(path => directory(path, id, quiet && path !== '')))
       if (!remote) { const result = await fs.files(); if (generation.current === id) setFiles(onlyLoose(result)) }
     } catch (error) { if (generation.current === id) notify.fail(error) }
+  }
+
+  /** Someone asked for the files to be read again: they come in all at once, and the list shows when. */
+  async function refreshExplorer() {
+    const id = generation.current, show = willRefresh()
+    let worked = true
+    const failed = (error: unknown) => { worked = false; if (generation.current === id) notify.fail(error); return null }
+    reloadFromDisk()
+    const [found, ...lists] = await Promise.all([remote ? null : fs.files().catch(failed), ...['', ...latest.current.expanded].map(async path => [path, await fs.list(path).catch(failed)] as const)])
+    if (generation.current !== id) return
+    const tree = [...document.querySelectorAll<HTMLElement>('.tree-scroll [role="tree"]')].at(-1) ?? null
+    const put = () => {
+      if (generation.current !== id) return
+      for (const [path, result] of lists) if (result) putDirectory(path, result)
+      if (found) setFiles(onlyLoose(found))
+    }
+    if (lists[0][1]) await show(tree, put); else put()
+    return worked
   }
 
   /** What the disk looked like when each open tab was last compared with it. */
@@ -1144,7 +1170,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         if (['pull', 'fetch'].includes(current.action)) void refreshLog()
         if (current.action === 'pull' && payload.code === 0) { void refreshFiles(); void ownChange(() => refreshOpenTabs(false, undefined, true)) }
         if (current.action === 'commit' && payload.code === 0) {
-          setCommit(''); void refreshLog()
+          setCommit(''); setCommitted(count => count + 1); void refreshLog()
           if (latestRecord.current) journal.add({ kind: 'commit', project: workspace.name, root: workspace.root, text: 'Committed “' + (current.detail ?? '').split('\n')[0].slice(0, 80) + '”' })
         }
       }
@@ -1247,7 +1273,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const element = document.elementFromPoint(x, y)
     const strip = element?.closest('.tab-scroll')
     if (strip) {
-      const items = [...strip.querySelectorAll<HTMLElement>('.tab')]
+      const items = [...strip.querySelectorAll<HTMLElement>('.tab:not(.is-ghost)')]
       let index = items.findIndex(item => { const box = item.getBoundingClientRect(); return x < box.left + box.width / 2 })
       if (index < 0) index = items.length
       const box = (items[index] ?? items.at(-1))?.getBoundingClientRect()
@@ -1261,11 +1287,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function tabPointerDown(event: ReactPointerEvent, tab: Tab) {
     if (event.button !== 0 || (event.target as Element).closest('.tab-close')) return
     const start = { x: event.clientX, y: event.clientY }
-    let cancelled = false
+    const element = event.currentTarget as HTMLElement
+    let cancelled = false, lifted: Lifted = null
     const move = (next: PointerEvent) => {
       if (cancelled) return
       if (!tabDragRef.current && Math.hypot(next.clientX - start.x, next.clientY - start.y) < 6) return
-      const value = { tab: tab.id, x: next.clientX, y: next.clientY, target: dropTarget(next.clientX, next.clientY) }
+      if (!tabDragRef.current && tabSlider.ref.current) lifted = liftTab(tabSlider.ref.current, element, start.x)
+      const target = dropTarget(next.clientX, next.clientY)
+      // Along the row the tab itself moves and the others make room; elsewhere its name goes with the pointer.
+      if (target?.kind === 'strip' && lifted) { target.index = lifted.move(next.clientX); target.lifted = true } else lifted?.rest()
+      const value = { tab: tab.id, x: next.clientX, y: next.clientY, target }
       tabDragRef.current = value
       setTabDrag(value)
     }
@@ -1274,6 +1305,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const dropped = tabDragRef.current
       tabDragRef.current = null
       setTabDrag(null)
+      lifted?.end()
       return dropped
     }
     const up = () => {
@@ -1875,7 +1907,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       ...(canCopy && { cut: () => setClip({ entry: entry!, cut: true }), copy: () => setClip({ entry: entry!, cut: false }), duplicate: () => copyInto(entry!, parentPath(entry!.path)) }),
       ...(entry && { rename: () => renameEntry(entry), trash: () => deleteEntry(entry) }),
       paste: !workspace.file && (() => paste(folder)),
-      refresh: !entry && (() => { void refreshFiles() }),
+      refresh: !entry && (() => { void refreshExplorer() }),
     }, { canPaste: Boolean(clip), permanent: remote, root: !entry })
     setMenu({ x: event.clientX, y: event.clientY, items, width: 250, from: entry ? event.currentTarget as HTMLElement : undefined })
   }
@@ -2808,6 +2840,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   // Language servers: one per language in use, started when a file of that language is open.
   const [langServers, setLangServers] = useState<Record<string, LanguageServer | 'starting' | 'none' | 'stopped'>>({})
   const [serverNonce, setServerNonce] = useState(0)
+  /** The language server someone just restarted: its name says so until a moment after it is ready. */
+  const [serverBack, setServerBack] = useState<string | null>(null)
+  const backReady = serverBack !== null && typeof langServers[serverBack] === 'object'
+  useEffect(() => {
+    if (!backReady) return
+    const timer = setTimeout(() => setServerBack(null), 1500)
+    return () => clearTimeout(timer)
+  }, [backReady])
   const langServersRef = useRef(langServers)
   langServersRef.current = langServers
   const openRef = useRef(openFile)
@@ -2872,6 +2912,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     if (changes.length && changes.length < 2000) tellServers(changes)
   }, [files])
   function restartServer(language: string) {
+    setServerBack(language)
     const value = langServersRef.current[language]
     if (typeof value === 'object') value.close()
     const { [language]: _, ...rest } = langServersRef.current
@@ -3989,6 +4030,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const tabSlider = useSlider(selected + '|' + tabs.map(tab => tab.id).join('|') + sidebar + graphOpen + focusMode)
   const hints = useMemo(() => tabHints(tabs.map(tab => tab.path)), [tabs.map(tab => tab.path).join('|')])
   const tabNote = (tab: Tab) => tab.diff && !tab.output ? tab.compare ? ' · compare' : tab.staged ? ' · staged' : ' · diff' : ''
+  useGlide(tabSlider.ref, tabs.map(tab => tab.id).join('|') + '\n' + selected + [...hints.values()].join('|'))
   const tabsOver = useTabOverflow(tabSlider.ref, selected, tabs.map(tab => tab.id).join('|'))
   const showOpenTabs = (from: HTMLElement) => setMenu({ x: 0, y: 0, items: [], panel: onClose => <OpenTabs from={from} selected={selected} tabs={tabs.map(tab => ({ id: tab.id, path: tab.path, note: tabNote(tab), unsaved: dirty(tab) }))}
     onPick={id => { activate(id); requestAnimationFrame(() => editor.current?.focus()) }} onCloseSaved={closeSavedTabs} onClose={onClose} /> })
@@ -4219,8 +4261,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const clearAgentOps = () => { plannedOps.current.clear(); if (agent) void agent.clear().catch(() => {}); else previewOps.current.clear() }
 
   const debugButton = runnable && active && mode === 'Python' && !remote && desktop && <IconButton glyph={Bug} className={'debug-btn' + (debug ? ' is-on' : '')} label={debug ? 'Debugging · Shift+F5 stops' : 'Debug (F5)'} disabled={Boolean(job) && !debug} onClick={() => { if (debug) debugCommand('stop'); else void startDebug() }} />
-  const runButton = runnable && active && <button type="button" className="run" title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
-    onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }}>{job?.kind === 'run' ? 'Running…' : 'Run'}</button>
+  const runButton = runnable && active && <RunButton running={job?.kind === 'run'} last={lastRun} title={'Run ' + (remote ? 'on ' + workspace.hostName + ' ' : '') + '(' + mod + '+Enter). Right-click for arguments.'} disabled={Boolean(job) || runningRequest || !jobReady}
+    onClick={() => { void run() }} onContextMenu={event => { event.preventDefault(); askArguments() }} />
 
   return <div onContextMenu={readingMenu} className={'app bench-app' + (focusMode ? ' is-focus' : '') + (settings.centerCode && !sidebar ? ' code-centered' : '') + (focusLeaving ? ' focus-leaving' : '') + (settings.autoHideTopBar ? ' top-autohide' : '') + (idleShown && !idle ? ' is-waking' : '')} style={{ '--side-span': workspaceWidth + gap + 'px' } as React.CSSProperties}>
     <TitleBar onError={notify.fail} autoHide={settings.autoHideTopBar} onClose={desktop ? () => { void getCurrentWindow().close().catch(notify.fail) } : undefined}
@@ -4294,16 +4336,16 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <PanelBoundary name={sideItems.find(item => item.key === shownSide)?.label ?? 'side'}>
         {shownSide === 'explorer' && <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={active?.path} coverage={coveragePercents} changes={status} symbols={symbols}
           onOpen={path => { void openFile(path) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
-          onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
+          onRefresh={refreshExplorer} onJump={line => editor.current?.jump(line)} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />}
         {shownSide === 'search' && <SearchPanel search={fs.search} remote={remote} focusKey={searchFocus} seed={searchSeed} onClear={() => setSearchSeed(null)} onOpen={(path, line, column, length) => jumpTo({ path, line, column, length })} />}
-        {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
+        {shownSide === 'git' && <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} committed={committed} log={log} onCommitText={setCommit}
           onDiff={(change, index) => { void openDiff(change, index) }} onContext={(event, change, index) => gitRowMenu(event, change, index, () => { void openDiff(change, index) })} onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshLog(); return refreshGit() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />}
         {shownSide === 'packages' && <PackagesPanel key={workspace.root} state={packageState} busy={Boolean(job)} onOpen={path => { void openFile(path) }}
-          onSearch={api.search} onAction={packageAction} onRefresh={() => { void refreshPackages() }} />}
-        {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={() => { void refreshServers() }} {...remoteActions}
+          onSearch={api.search} onAction={packageAction} onRefresh={() => refreshPackages()} />}
+        {shownSide === 'remote' && <RemotePanel overview={servers} onRefresh={refreshServers} {...remoteActions}
           hostId={workspace.remote ?? null} onOpenUrl={openLink} notify={notify}
           onMenu={(event, items) => setMenu({ x: event.clientX, y: event.clientY, items })} />}
         </PanelBoundary>
@@ -4317,7 +4359,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           <div className="tab-scroll" ref={tabSlider.ref}
             onWheel={event => { if (!event.deltaX && !event.shiftKey) event.currentTarget.scrollLeft += event.deltaY }}>
             <div className="tab-list" role="tablist" aria-label="Open files" onKeyDown={event => { if (tabKeys(event)) stayInTabs.current = true }}>
-            {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined}
+            {tabs.map((tab, index) => <div key={tab.id} className={'tab' + (tab.id === selected ? ' is-active' : '') + (tab.gone ? ' is-gone' : '') + (tabDrag?.tab === tab.id ? ' is-dragging' : '') + (shownTabs.includes(tab) && tab.id !== selected ? ' is-shown' : '')} data-slide={tab.id === selected ? '' : undefined} data-glide={tab.id}
               onPointerDown={event => tabPointerDown(event, tab)}
               onAuxClick={event => { if (event.button === 1) closeTab(tab) }}
               onContextMenu={event => { event.preventDefault(); openTabMenu(event, tab) }}>
@@ -4368,8 +4410,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
             {tabDrag.target?.kind === 'pane' && <div className="drop-preview" style={{ left: tabDrag.target.box.left, top: tabDrag.target.box.top, width: tabDrag.target.box.width, height: tabDrag.target.box.height }}>
               <i style={zoneBox(tabDrag.target.zone)} />
             </div>}
-            {tabDrag.target?.kind === 'strip' && <div className="drop-caret" style={{ left: tabDrag.target.left - 1, top: tabDrag.target.top, height: tabDrag.target.height }} />}
-            <div className="tab-ghost" style={{ transform: `translate(${tabDrag.x + 14}px, ${tabDrag.y + 12}px)` }}>{fileName(tabs.find(tab => tab.id === tabDrag.tab)?.path ?? '')}</div>
+            {tabDrag.target?.kind === 'strip' && !tabDrag.target.lifted && <div className="drop-caret" style={{ left: tabDrag.target.left - 1, top: tabDrag.target.top, height: tabDrag.target.height }} />}
+            {!(tabDrag.target?.kind === 'strip' && tabDrag.target.lifted) && <div className="tab-ghost" style={{ transform: `translate(${tabDrag.x + 14}px, ${tabDrag.y + 12}px)` }}>{fileName(tabs.find(tab => tab.id === tabDrag.tab)?.path ?? '')}</div>}
           </div>}
           {fileDrag && <div className="tab-drag-layer" aria-hidden="true">
             <div className="drop-preview" style={{ left: fileDrag.target.box.left, top: fileDrag.target.box.top, width: fileDrag.target.box.width, height: fileDrag.target.box.height }}>
@@ -4518,8 +4560,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         <span className="status-item status-language">{active.binary === 'pdf' ? 'PDF' : active.binary === 'image' ? 'Image' : mode}</span>
         {activeServerLanguage && activeServer && activeServer !== 'none' && <button className={'status-item' + (activeServer === 'stopped' ? ' status-stopped' : ' status-optional')}
           title={typeof activeServer === 'object' ? activeServer.name + ' is running. Click to restart it.' : activeServer === 'stopped' ? 'The language server stopped. Click to start it again.' : 'Starting the language server…'}
-          onClick={() => restartServer(activeServerLanguage)}><span className={'status-dot' + (activeServer === 'starting' ? ' busy' : activeServer === 'stopped' ? ' is-stopped' : '')} />
-          {typeof activeServer === 'object' ? activeServer.name : activeServer === 'stopped' ? serverName(activeServerLanguage) + ' stopped · restart' : 'Starting…'}</button>}</>}
+          onClick={() => restartServer(activeServerLanguage)}><span className={'status-dot' + (activeServer === 'starting' ? ' busy' : activeServer === 'stopped' ? ' is-stopped' : serverBack === activeServerLanguage ? ' is-back' : '')} />
+          <Roll id={serverBack === activeServerLanguage ? typeof activeServer === 'object' ? 'ready' : activeServer : ''} grow text={typeof activeServer === 'object' ? activeServer.name : activeServer === 'stopped' ? serverName(activeServerLanguage) + ' stopped · restart' : 'Starting…'} /></button>}</>}
       {!remote && <button className="status-item" title="Show runtimes and packages" onClick={() => showSide('packages')}>
         <span className={'status-dot' + (!runtime ? ' inactive' : '')} />{!desktop ? 'Browser preview' : runtime ? runtime + (mode === 'Python' && (runtimes?.pythonVenv || isVirtual(packageState)) ? ' · .venv' : '') : runtimes ? runtimeMissing : 'Detecting runtimes…'}
       </button>}
@@ -4569,7 +4611,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       <div className="full-side island side">
         <Explorer workspace={workspace} directories={shownDirectories} expanded={expanded} active={filePreview?.path ?? active?.path} changes={status} symbols={[]}
           onOpen={path => { void fs.read(path).then(text => setFilePreview({ path, text })).catch(notify.fail) }} onExpand={toggleFolder} onNew={() => newFile()} onNewFolder={() => newFolder()} onWorkspace={chooseFolder}
-          onRefresh={() => { void refreshFiles(); reloadFromDisk() }} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
+          onRefresh={refreshExplorer} onJump={() => {}} onContext={explorerMenu} onKey={explorerKey}
           onMove={(entry, folder) => { void moveEntry(entry, (folder ? folder + '/' : '') + entry.name) }} onEditorDrag={treeDrag} onEditorDrop={treeDrop} />
       </div>
       <div className="full-main">
@@ -4598,11 +4640,11 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     })()}
     {fullView === 'git' && <FullView title="Git" project={workspace.name} onClose={() => { setFullView(null); requestAnimationFrame(() => editor.current?.focus()) }}>
       <div className="full-side island side">
-        <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} log={log} onCommitText={setCommit}
+        <SourceControl status={status} busy={Boolean(job) || gitBusy} error={gitError} commit={commit} committed={committed} log={log} onCommitText={setCommit}
           onDiff={previewChange} onContext={(event, change, index) => gitRowMenu(event, change, index, () => previewChange(change, index))}
           onStage={(change, index) => { void updateStage(change, index) }} onAction={gitAction}
           onStageAll={unstage => { void stageAll(unstage) }} onDiscard={discard} onBranch={event => { void branchMenu(event) }}
-          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshGit(); void refreshLog() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
+          onInit={() => { void api.gitInit(workspace.root).then(() => refreshGit()).catch(notify.fail) }} onRefresh={() => { void refreshLog(); return refreshGit() }} onGraph={() => setFullView('graph')} rootPath={remote ? undefined : workspace.root} />
       </div>
       <div className="full-main">
         {gitPreview ? <>

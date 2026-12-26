@@ -22,8 +22,8 @@ export function useTabOverflow(ref: RefObject<HTMLElement | null>, selected: str
       const more = node.parentElement?.querySelector<HTMLElement>('.tab-more')
       const room = node.clientWidth + (shown.current && more ? more.offsetWidth + 10 : 0)
       // Up to the last thing in the row. Not scrollWidth: the line under the open tab counts there, and it can
-      // still be where a closed tab was.
-      const last = [...node.children].filter((item): item is HTMLElement => item instanceof HTMLElement && !item.classList.contains('slider')).at(-1)
+      // still be where a closed tab was. Nor the picture of a closed tab that is fading out.
+      const last = [...node.children].filter((item): item is HTMLElement => item instanceof HTMLElement && !item.classList.contains('slider') && !item.classList.contains('is-ghost')).at(-1)
       setOver(last ? last.offsetLeft + last.offsetWidth > room + 1 : false)
       // Only when the width changed: scrolling away to look at other tabs is left alone.
       if (node.clientWidth !== width) { width = node.clientWidth; reveal() }

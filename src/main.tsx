@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import App from './App'
 import { WindowBoundary } from './ErrorScreen'
+import { installHints } from './hints'
 import './styles.css'
 
 // The window itself never scrolls: if focus or scrollIntoView nudges the page sideways (or
@@ -62,5 +63,7 @@ document.addEventListener('pointermove', event => {
     if (found !== nearBar) { nearBar?.classList.remove('is-near-bar'); found?.classList.add('is-near-bar'); nearBar = found }
   })
 }, { passive: true })
+
+installHints()
 
 createRoot(document.getElementById('root')!).render(<WindowBoundary><App /></WindowBoundary>)

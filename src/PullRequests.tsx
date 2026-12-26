@@ -9,7 +9,7 @@ import { api, desktop } from './bridge'
 import { providerFetch, readErrorBody, safeDetail } from './ai'
 import { renderMarkdown } from './Preview'
 import { Arriving, Hairline } from './Skeleton'
-import { Icon, IconButton, relativeTime } from './ui'
+import { Icon, relativeTime, SpinButton } from './ui'
 import type { Notify } from './notices'
 
 interface Pull { number: number; title: string; user: { login: string }; head: { ref: string }; base: { ref: string }; created_at: string; updated_at: string; draft: boolean; body: string | null; html_url: string; comments?: number }
@@ -93,9 +93,9 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
     try {
       const found = repoFrom(await api.remoteUrl(rootPath))
       setRepo(found)
-      if (!found) return
-      setPulls(await github<Pull[]>(prPaths.list(found)))
-    } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls(null) }
+      if (found) setPulls(await github<Pull[]>(prPaths.list(found)))
+      return true
+    } catch (problem) { setError(String((problem as Error).message ?? problem)); setPulls(null); return false }
   }
   useEffect(() => { void load() }, [])
   const shown = useRef<number | null>(null)
@@ -129,7 +129,7 @@ export function PullRequests({ rootPath, notify, onCheckout, onLink }: { rootPat
 
   return <>
     <div className="full-side island side pr-side">
-      <div className="pr-side-head"><span>{repo ? repo.owner + '/' + repo.repo : 'Pull requests'}</span><IconButton glyph={RefreshCw} label="Refresh" onClick={() => { void load() }} /></div>
+      <div className="pr-side-head"><span>{repo ? repo.owner + '/' + repo.repo : 'Pull requests'}</span><SpinButton glyph={RefreshCw} label="Refresh" onClick={load} /></div>
       <div className="history-list">
         <Arriving waiting={!pulls && repo !== null && !error} skeleton={listSkeleton}>
           {repo === null && <p className="full-empty">This project's origin isn't on GitHub.</p>}

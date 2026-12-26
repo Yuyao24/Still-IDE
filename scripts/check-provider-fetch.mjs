@@ -454,7 +454,7 @@ const prStubs = {
         'react/jsx-runtime': 'export const jsx = () => null, jsxs = () => null, Fragment = null',
         'lucide-react': 'export const ExternalLink = null, GitPullRequest = null, RefreshCw = null',
         './Preview': 'export const renderMarkdown = () => \'\'',
-        './ui': 'export const Icon = null, IconButton = null, relativeTime = () => \'\'',
+        './ui': 'export const Icon = null, IconButton = null, SpinButton = null, relativeTime = () => \'\'',
       }[args.path],
       loader: 'js',
     }))

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, Search } from 'lucide-react'
 import { fileName, parentPath } from './bridge'
 import { FileIcon, Icon, useExitAnimation } from './ui'
+import { usedPointer } from './motion'
 
 export interface OpenTab { id: string; path: string; /** " · diff" and the like. */ note: string; unsaved: boolean }
 
@@ -11,12 +12,13 @@ export function OpenTabs({ tabs, selected, from, onPick, onCloseSaved, onClose }
   tabs: OpenTab[]; selected: string; from: HTMLElement; onPick: (id: string) => void; onCloseSaved: () => void; onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
+  const [byPointer] = useState(usedPointer)
   const [query, setQuery] = useState('')
   const [chosen, setChosen] = useState(selected)
   const [box] = useState(() => {
     const at = from.getBoundingClientRect()
     const top = Math.max(6, Math.min(at.bottom + 8, innerHeight - 252))
-    return { left: Math.max(6, Math.min(at.right - 280, innerWidth - 286)), top, maxHeight: Math.min(460, innerHeight - top - 12) }
+    return { left: Math.max(6, Math.min(at.right - 280, innerWidth - 286)), top, maxHeight: Math.min(460, innerHeight - top - 12), transformOrigin: '100% 0' }
   })
   useExitAnimation(ref, 120)
   useLayoutEffect(() => {
@@ -38,7 +40,7 @@ export function OpenTabs({ tabs, selected, from, onPick, onCloseSaved, onClose }
   useEffect(() => { ref.current?.querySelector('.is-open')?.scrollIntoView({ block: 'nearest' }) }, [current])
   const pick = (id: string) => { onClose(); onPick(id) }
 
-  return <div ref={ref} className="menu branch-menu open-tabs" role="dialog" aria-label="Open tabs" style={box}>
+  return <div ref={ref} className={'menu branch-menu open-tabs' + (byPointer ? ' by-pointer' : '')} role="dialog" aria-label="Open tabs" style={box}>
     <label className="menu-search"><Icon glyph={Search} size={13} />
       <input autoFocus value={query} spellCheck={false} autoComplete="off" placeholder="Find an open tab" role="combobox" aria-label="Find an open tab" aria-expanded="true" aria-controls="open-tabs" aria-autocomplete="list"
         aria-activedescendant={current ? 'open-tab-' + tabs.findIndex(tab => tab.id === current) : undefined} onChange={event => setQuery(event.target.value)}
