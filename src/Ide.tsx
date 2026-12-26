@@ -1126,8 +1126,8 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         const show = { label: 'Show output', run: () => { if (focusModeRef.current) setFocusOutput(true); else { uncover(); showDrawer('output') } } }
         if (failed && current.action !== 'debug') {
           const name = current.kind === 'git' ? 'Git ' + current.action : current.kind === 'packages' ? 'The package change' : current.path ? fileName(current.path) : 'The process'
-          notify(current.kind === 'run' ? name + ' stopped with code ' + payload.code : name + ' didn’t work', { kind: 'warn', detail: '', actions: [show] })
-        } else if (current.kind === 'git' && current.action === 'push' && payload.code === 0) notify.done('Pushed ' + (branchRef.current ?? 'your commits') + '.', { detail: '', icon: GitBranch })
+          notify(current.kind === 'run' ? name + ' stopped with code ' + payload.code : name + ' didn’t work', { kind: 'warn', detail: '', actions: [show], about: current.action === 'push' ? 'push' : undefined })
+        } else if (current.kind === 'git' && current.action === 'push' && payload.code === 0) notify.done('Pushed ' + (branchRef.current ?? 'your commits') + '.', { detail: '', about: 'push' })
       }
       if (current.kind === 'run') {
         setDiagnostics(payload.diagnostics)
@@ -3001,6 +3001,14 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     addEventListener('keydown', keys, true)
     return () => removeEventListener('keydown', keys, true)
   })
+
+  // A push goes on out of sight: a notice says so, and becomes the one about how it ended.
+  const pushing = job?.kind === 'git' && job.action === 'push' && !jobSeen.current
+  useEffect(() => {
+    if (!pushing) return
+    notify('Pushing ' + (branchRef.current ?? 'your commits') + '…', { kind: 'busy', detail: '', about: 'push' })
+    return () => notices.drop('push')
+  }, [pushing])
 
   /** Starts a job. `prepare` runs immediately before the invoke and adds arguments computed then
    *  (a launch ticket's proof read fresh from local storage). Resolves to the error, or null. */

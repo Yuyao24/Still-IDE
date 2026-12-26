@@ -101,6 +101,81 @@ test('a push that ends out of sight is reported, one in sight isn’t', async ({
   await expect(page.locator('.drawer')).toContainText('Done')
 })
 
+test('a push that goes on out of sight says so, and the same card says how it ended', async ({ page }) => {
+  await start(page)
+  await page.keyboard.press('Control+Shift+k')
+  await page.getByRole('combobox').fill('>push')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.job)).not.toBe('')
+  await expect(toasts(page)).toHaveCount(0)
+  await page.getByRole('button', { name: /^Hide \(/ }).click()
+  await expect(toasts(page)).toContainText('Pushing')
+  // Seen again in the output, then not.
+  await page.keyboard.press('Control+j')
+  if (await page.getByRole('tab', { name: 'Output' }).isVisible()) await page.getByRole('tab', { name: 'Output' }).click()
+  await expect(toasts(page)).toHaveCount(0)
+  await page.getByRole('button', { name: /^Hide \(/ }).click()
+  await expect(toasts(page)).toContainText('Pushing')
+  const key = await toasts(page).getAttribute('data-key')
+  await page.evaluate(() => { window.emit('job-output', { id: window.job, kind: 'exit', text: '', code: 0, diagnostics: [] }); window.job = '' })
+  await expect(toasts(page)).toContainText('Pushed')
+  await expect(toasts(page)).toHaveCount(1)
+  expect(await toasts(page).getAttribute('data-key')).toBe(key)
+  await bell(page).click()
+  await expect(notes(page).getByRole('listitem')).toHaveCount(1)
+})
+
+test('notifications are all readable, close the gap one leaves, and open into the list', async ({ page }) => {
+  await start(page)
+  await page.evaluate(() => { for (const command of ['backup_write', 'history_save', 'save_file']) window.fail(command, 'No space left on device (os error 28)') })
+  await typeAtEnd(page, 'x = 1')
+  await expect(toasts(page)).toHaveCount(1)
+  await save(page)
+  await expect(toasts(page).filter({ hasText: 'couldn’t be saved' })).toHaveCount(1)
+  const count = await toasts(page).count()
+  expect(count).toBeGreaterThan(1)
+  const still = () => page.evaluate(() => Promise.all(document.getAnimations().filter(item => item.effect?.getTiming().iterations !== Infinity && Number(item.effect?.getTiming().duration) < 1000).map(item => item.finished.catch(() => {}))))
+  await still()
+  const boxes = () => toasts(page).evaluateAll(all => all.map(item => { const { top, bottom } = item.getBoundingClientRect(); return { top, bottom } }))
+  const before = await boxes()
+  for (let index = 1; index < count; index++) expect(before[index].top - before[index - 1].bottom).toBeCloseTo(8, 0)
+  // The lowest goes: the one above it is where it was at first, and glides down.
+  const [now, moving] = await page.evaluate(async () => {
+    const all = [...document.querySelectorAll<HTMLElement>('.toast:not(.is-exiting)')]
+    const above = all.at(-2)!
+    const from = above.getBoundingClientRect().bottom
+    all.at(-1)!.querySelector<HTMLElement>('.icon-btn')!.click()
+    await new Promise(requestAnimationFrame)
+    return [Math.abs(above.getBoundingClientRect().bottom - from), above.getAnimations().length]
+  })
+  expect(now).toBeLessThan(12)
+  expect(moving).toBeGreaterThan(0)
+  await still()
+  expect((await boxes()).at(-1)!.bottom).toBeCloseTo(before.at(-1)!.bottom, 0)
+  await expect(page.locator('.toast.is-exiting')).toHaveCount(0)
+  // A press on a card, but not on its buttons, opens the list: the newest at the bottom.
+  await toasts(page).last().click({ position: { x: 200, y: 12 } })
+  await expect(notes(page)).toBeVisible()
+  await expect(page.locator('.toast')).toHaveCount(0)
+  await expect(notes(page).getByRole('listitem').last()).toContainText('couldn’t be saved')
+})
+
+test('the line on a notification runs out, and waits while it is pointed at', async ({ page }) => {
+  await start(page)
+  await page.evaluate(async () => { const { notify } = await import('/src/notices.ts' as string); notify('Something happened') })
+  await expect(toasts(page)).toHaveCount(1)
+  const line = () => toasts(page).locator('.note-line i').evaluate(node => new DOMMatrix(getComputedStyle(node).transform).a)
+  await expect.poll(line).toBeLessThan(.95)
+  await toasts(page).hover()
+  const held = await line()
+  await page.waitForTimeout(500)
+  expect(await line()).toBeCloseTo(held, 1)
+  expect(await toasts(page).locator('.note-line i').evaluate(node => node.getAnimations().length)).toBe(0)
+  await page.mouse.move(5, 5)
+  await expect.poll(line).toBeLessThan(held - .05)
+  await expect(toasts(page)).toHaveCount(0, { timeout: 9000 })
+})
+
 test('tabs that don’t fit stay in reach, and same names show their folder', async ({ page }) => {
   const files = Object.fromEntries([...Array(16)].map((_, index) => ['src/part' + index + '/models.py', 'n = ' + index + '\n']))
   await start(page, {}, { ...files, 'one.py': 'one = 1\n' })

@@ -87,6 +87,7 @@ export function useExitAnimation(ref: RefObject<HTMLElement | null>, ms = 170) {
     return () => {
       const parent = node?.parentNode
       if (!node || !parent || !node.isConnected || document.documentElement.classList.contains('reduce-motion')) return
+      const scrolled = [...node.querySelectorAll('[data-scrolls]')].map(part => part.scrollTop)
       const copy = node.cloneNode(true) as HTMLElement
       copy.classList.add('is-exiting')
       copy.setAttribute('aria-hidden', 'true')
@@ -94,6 +95,8 @@ export function useExitAnimation(ref: RefObject<HTMLElement | null>, ms = 170) {
       copy.style.pointerEvents = 'none'
       parent.insertBefore(copy, node)
       copy.scrollTop = node.scrollTop
+      const parts = copy.querySelectorAll('[data-scrolls]')
+      scrolled.forEach((part, index) => { if (parts[index]) parts[index].scrollTop = part })
       setTimeout(() => copy.remove(), ms)
     }
   }, [])
