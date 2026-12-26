@@ -591,16 +591,24 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   function savedSession(): { files: string[]; selected: string; lines: Record<string, number> } | null {
     try { const value = JSON.parse(localStorage.getItem(sessionKey) ?? 'null'); return value && Array.isArray(value.files) ? value : null } catch { return null }
   }
-  const sessionLines = useRef<Record<string, number>>(savedSession()?.lines ?? {})
+  /** As it was when the project opened. */
+  const [lastSession] = useState(savedSession)
+  /** Until those files are open again, the tabs say nothing about what to reopen next time. */
+  const [sessionReady, setSessionReady] = useState(false)
+  const sessionLines = useRef<Record<string, number>>(lastSession?.lines ?? {})
   useEffect(() => { if (active && !active.diff) sessionLines.current[active.path] = cursor.line }, [active?.path, cursor.line])
-  useEffect(() => {
-    if (workspace.sample) return
+  const keepSession = useRef(() => {})
+  keepSession.current = () => {
+    if (workspace.sample || !sessionReady) return
     const files = tabs.filter(tab => !tab.diff).map(tab => tab.path)
-    const timer = setTimeout(() => {
-      try { localStorage.setItem(sessionKey, JSON.stringify({ files, selected: active && !active.diff ? active.path : files[0] ?? '', lines: Object.fromEntries(files.map(path => [path, sessionLines.current[path] ?? 1])) })) } catch { /* storage unavailable */ }
-    }, 400)
+    try { localStorage.setItem(sessionKey, JSON.stringify({ files, selected: active && !active.diff ? active.path : files[0] ?? '', lines: Object.fromEntries(files.map(path => [path, sessionLines.current[path] ?? 1])) })) } catch { /* storage unavailable */ }
+  }
+  // The files at once, as Still may be closed right after; the line only when the caret rests.
+  useEffect(() => keepSession.current(), [tabs.map(tab => tab.path).join('|'), selected, sessionReady])
+  useEffect(() => {
+    const timer = setTimeout(() => keepSession.current(), 400)
     return () => clearTimeout(timer)
-  }, [tabs.map(tab => tab.path).join('|'), selected, cursor.line])
+  }, [cursor.line])
 
   async function refreshGit(id = generation.current) {
     if (remote) return
@@ -778,7 +786,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       const readme = ['README.md', 'readme.md', 'README.txt']
       const entries = await fs.list('').catch(() => [] as Entry[])
       // Where you left off (Settings → Projects): the files that were open last time, or the README.
-      const session = settings.openOnStart === 'last' && !workspace.sample ? savedSession() : null
+      const session = settings.openOnStart === 'last' && !workspace.sample ? lastSession : null
       const resume = initial?.file ?? (session?.selected || undefined)
       const starters = ['main.py', 'app.py', 'index.js', 'main.js']
       const readmeFile = entries.filter(entry => !entry.directory && readme.includes(entry.name)).map(entry => entry.path).slice(0, 1)
@@ -794,6 +802,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       commitTabs(previous => [...available.filter(tab => !previous.some(existing => existing.id === tab.id)), ...previous])
       const preferred = resume && available.some(tab => tab.id === resume) ? resume : available.some(tab => tab.id === 'src/app.py') ? 'src/app.py' : available[0]?.id ?? ''
       setSelected(previous => previous || preferred)
+      setSessionReady(true)
       if (resume) expandParents(resume)
       await restoreBackups(id)
     })()

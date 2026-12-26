@@ -14,6 +14,8 @@ mod env_file;
 mod history;
 mod key_protect;
 mod jdebug;
+#[cfg(windows)]
+mod keyboard_focus;
 mod lsp;
 mod notebook;
 mod tests;
@@ -90,6 +92,7 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 square_corners(&window);
                 first_window::fit(&window);
+                keyboard_focus::watch(&window);
             }
             // The window starts hidden and the page shows it once it has painted in the theme's
             // colours (no white flash). If the page never does, show it anyway.
