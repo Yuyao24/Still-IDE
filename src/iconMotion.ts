@@ -30,10 +30,12 @@ const clicked = new Map<LucideIcon, Move[]>([
   ]],
 ])
 
+/** Whether movement is turned off, in Still’s settings or the system’s. */
+export const motionReduced = () => document.documentElement.classList.contains('reduce-motion') || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+
 function play(button: Element | null, moves: Move[]) {
   const svg = button?.querySelector('svg')
-  if (!svg?.animate || document.documentElement.classList.contains('reduce-motion')) return
-  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  if (!svg?.animate || motionReduced()) return
   for (const [part, frames, duration] of moves) {
     const targets = part ? svg.querySelectorAll(part.split(', ').map(item => ':scope > ' + item).join(', ')) : [svg]
     targets.forEach(target => target.animate(frames, { duration, easing: 'cubic-bezier(.65, 0, .25, 1)' }))
