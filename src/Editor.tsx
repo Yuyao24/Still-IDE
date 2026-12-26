@@ -790,7 +790,7 @@ function testGutter(run: (id: string) => void) {
 }
 
 /** The whole file's syntax tree, read in short steps so typing and scrolling go on meanwhile. Null when the text
- *  changed before it was done, or when it takes too long. */
+ *  changed or the file was closed before it was done, or when it takes too long. */
 async function wholeTree(view: EditorView) {
   const { state } = view, end = Date.now() + 10_000
   for (;;) {
@@ -802,7 +802,7 @@ async function wholeTree(view: EditorView) {
     }
     if (Date.now() > end) return null
     await new Promise(resolve => setTimeout(resolve))
-    if (view.state.doc !== state.doc) return null
+    if (view.state.doc !== state.doc || !view.dom.isConnected) return null
   }
 }
 
