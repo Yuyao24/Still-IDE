@@ -2241,7 +2241,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
         item('Push', () => gitAction('push')),
         item('Fetch', () => gitAction('fetch')),
         'separator',
-        item('Stash changes…', stashChanges, undefined, { disabled: !status.changes.length }),
+        item('Stash changes…', () => { void stashChanges() }, undefined, { disabled: !status.changes.length }),
         item('Bring back the latest stash', () => { void runStash('pop') }),
         item('Stashes…', () => { void showStashes() }),
         item('Pull requests…', () => setFullView('pulls')),
@@ -2267,12 +2267,12 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   }
 
   // ---- Git: stashes, and staging or reverting one change from the gutter ----
-  async function runStash(action: 'push' | 'pop' | 'apply' | 'drop', index?: number, message?: string) {
+  async function runStash(action: 'push' | 'pop' | 'apply' | 'drop', index?: number, message?: string, detail?: string) {
     if ((action === 'pop' || action === 'apply') && !tabsSaved('bringing back a stash')) return
     await ownChange(async () => {
       try {
         await api.stash(workspace.root, action, index, message)
-        notify.done(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.')
+        notify.done(action === 'push' ? 'Changes stashed.' : action === 'drop' ? 'Stash dropped.' : 'Stash brought back.', { detail })
       } catch (error) { notify.fail(error) }
       // After a failure too: a stash that conflicts has changed files.
       await refreshGit()
@@ -2346,9 +2346,25 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const id = generation.current
     for (const path of ['', ...latest.current.expanded]) void directory(path, id, true)
   }
-  function stashChanges() {
+  /** The files whose unsaved text a stash takes along. An ignored one is saved, but stays where it is. */
+  async function unsavedForStash() {
+    // Text still on its way from a pane counts too. (If one can't hand it over, saving says so.)
+    flushPendingFor(null)
+    const paths = tabsRef.current.filter(tab => dirty(tab) && !tab.diff && !tab.binary && !onlyGone(tab)).map(tab => tab.path)
+    if (!paths.length) return []
+    const ignored = await api.gitIgnored(workspace.root, paths).catch(() => [] as string[])
+    return paths.filter(path => !ignored.includes(path))
+  }
+  async function stashChanges() {
+    const id = generation.current
+    const unsaved = await unsavedForStash()
+    if (generation.current !== id) return
+    const one = unsaved.length === 1
+    const named = unsaved.length > 2 ? unsaved.length + ' files' : unsaved.map(fileName).join(' and ')
     setDialog({ title: 'Stash changes', description: 'Puts your uncommitted changes (new files too) aside and leaves the working tree clean. Bring them back from Git → Stashes.', input: '', placeholder: 'Half-done login form', inputLabel: 'Note (optional)', optional: true, label: 'Stash',
-      action: value => { void (async () => { if (await saveAllOrStop()) await runStash('push', undefined, value) })() } })
+      note: unsaved.length ? (one ? '1 file has unsaved text. Still saves it first' : unsaved.length + ' files have unsaved text. Still saves them first') + ', so that text goes into the stash too.' : undefined,
+      list: unsaved.length ? unsaved : undefined,
+      action: value => { void (async () => { if (await saveAllOrStop()) await runStash('push', undefined, value, unsaved.length ? 'The unsaved text in ' + named + ' is in the stash too.' : undefined) })() } })
   }
   function dropStash(entry: { index: number; message: string }, count: number) {
     setDialog({ title: 'Drop this stash?', description: 'The changes in “' + (entry.message || 'stash@{' + entry.index + '}') + '” are deleted. This can’t be undone.', label: 'Drop', danger: true,
@@ -3725,7 +3741,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     ...(keepsDeleted ? [{ id: 'deleted-files', label: 'Deleted files…', icon: History, action: () => setFullView('deleted') }] : []),
     { id: 'symbols', label: 'Go to symbol in project', shortcut: mod + '+T', icon: Search, action: () => openPalette('#') },
     ...(!remote ? [
-      { id: 'stash', label: 'Git: stash changes', icon: GitBranch, action: stashChanges },
+      { id: 'stash', label: 'Git: stash changes', icon: GitBranch, action: () => { void stashChanges() } },
       { id: 'stash-pop', label: 'Git: bring back the latest stash', icon: GitBranch, action: () => { void runStash('pop') } },
       { id: 'stashes', label: 'Git: stashes…', icon: GitBranch, action: () => { void showStashes() } },
       { id: 'pulls', label: 'Git: pull requests', icon: GitBranch, action: () => setFullView('pulls') },

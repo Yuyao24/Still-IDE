@@ -224,6 +224,7 @@ fn main() {
             git::git_stage_all,
             git::git_discard,
             git::git_stash,
+            git::git_ignored,
             git::git_apply_patch,
             git::git_remote_url,
             git::git_checkout_pr,
