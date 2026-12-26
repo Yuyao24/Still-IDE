@@ -6,7 +6,6 @@ import { type SshHost, type TrustCheck, type Workspace, home, launcher, nameHost
 import { afterReload, crash } from './crash'
 import { SettingError } from './ErrorScreen'
 import Home, { type OpenOptions } from './Home'
-import Ide from './Ide'
 import { notify, writeProblem } from './notices'
 import { Announcer, Toasts } from './NoticeList'
 import { RestartQuestion, covered, restart, type RestartWork } from './Restart'
@@ -23,6 +22,12 @@ import { AttentionPoller, DECISION_CONFIRM, attentionActions, attentionMessage, 
 const SettingsView = lazy(() => import('./SettingsView'))
 // The first-run introduction (and its replay from Home while Still is in preview).
 const Intro = lazy(() => import('./Intro'))
+
+// The project window, with the editor and every language, is most of Still's code. Home doesn't wait for it: it
+// loads right after, and a project opens once it's there.
+let Ide: typeof import('./Ide').default | null = null
+let loading: Promise<void> | null = null
+const loadIde = () => loading ??= import('./Ide').then(module => { Ide = module.default }).catch(error => { loading = null; throw error })
 
 type View = { kind: 'home' } | { kind: 'workspace'; workspace: Workspace; options?: OpenOptions; trusted: boolean }
 
@@ -85,7 +90,7 @@ export default function App() {
   const afterIntro = useRef<(() => void) | null>(null)
   const enter = useCallback(async (workspace: Workspace, options?: OpenOptions) => {
     const turn = ++opening.current
-    const check = await trust.check(workspace)
+    const [check] = await Promise.all([trust.check(workspace), loadIde()])
     if (turn !== opening.current) return
     // A single file opens without a question, and restricted: it's the file that was asked for, not its folder.
     if (check.state === 'new' && !workspace.file) setQuestion({ workspace, options, check })
@@ -102,6 +107,12 @@ export default function App() {
     }
     addEventListener('still-trust', look)
     return () => removeEventListener('still-trust', look)
+  }, [])
+
+  // Home is on screen by then: get the project window ready, so opening a project doesn't wait for it.
+  useEffect(() => {
+    const timer = setTimeout(() => { void loadIde().catch(() => {}) }, 300)
+    return () => clearTimeout(timer)
   }, [])
 
   useLayoutEffect(() => { applySettings(settings, systemDark) }, [settings, systemDark])
@@ -149,11 +160,13 @@ export default function App() {
       // Shown once, the very first time Still starts (decided from the saved settings, not the cache).
       // Nothing opens behind it: what Still was started with comes after.
       if (loaded.introSeen) start()
-      else { afterIntro.current = start; setIntro('first') }
+      // Everything is loaded before it plays, so nothing interrupts the animation.
+      else { afterIntro.current = start; await loadIde().catch(() => {}); setIntro('first') }
     })
     async function openFirst(openLastProject: boolean) {
       // Reloaded from the error screen: back to the same project, or to Home.
       const again = afterReload()
+      if (again?.workspace || openLastProject) void loadIde().catch(() => {})
       if (again) {
         const workspace = again.workspace
         if (!workspace) return
@@ -324,7 +337,7 @@ export default function App() {
     {view.kind === 'home'
       ? <Home onOpen={open} onOpenRemote={openRemote}
           onSettings={section => openSettings(section as SettingsSection | undefined)} onToggleTheme={toggleTheme} notify={notify} onIntro={() => setIntro('preview')} />
-      : <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
+      : Ide && <Ide key={(view.workspace.remote ?? 'local') + ':' + view.workspace.root} workspace={view.workspace} initial={view.options}
           onHome={() => setView({ kind: 'home' })} onSwitch={open} trusted={view.trusted}
           onSettings={openSettings} onToggleTheme={toggleTheme} notify={notify} />}
     {/* One above the other, and clear of the notifications on the right. */}

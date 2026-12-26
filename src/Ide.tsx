@@ -466,8 +466,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
   const shownTabs = panes.map(pane => tabs.find(tab => tab.id === tabOf(pane))).filter((tab): tab is Tab => Boolean(tab))
   const mode = active ? language(active.path) : null
   const runnable = Boolean(active && !active.diff && mode && (remote ? remoteRunnable : localRunnable).includes(mode))
-  const symbols = useMemo(() => active && !active.diff ? symbolsFor(active.contents, active.path) : [], [active?.path, active?.contents, active?.diff])
-  const currentSymbol = [...symbols].reverse().find(symbol => symbol.line <= cursor.line)
+  const pausedText = usePausedText(active && !active.diff ? active.id : '', active && !active.diff ? active.contents : '')
+  const symbols = useMemo(() => active && !active.diff ? symbolsFor(pausedText, active.path) : [], [active?.path, pausedText, active?.diff])
+  const currentSymbol = symbols.filter(symbol => symbol.line <= cursor.line).at(-1)
+  const conflicts = useMemo(() => conflictCount(pausedText), [pausedText])
   const problems: Diagnostic[] = useMemo(() => [
     ...diagnostics.filter(item => !live || item.path !== live.path),
     ...(live ? live.issues.map(issue => ({ path: live.path, line: issue.line, column: issue.column, severity: issue.severity === 'error' ? 'error' as const : 'warning' as const, message: issue.message })) : []),
@@ -3730,7 +3732,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
       { id: 'stashes', label: 'Git: stashes…', icon: GitBranch, action: () => { void showStashes() } },
       { id: 'pulls', label: 'Git: pull requests', icon: GitBranch, action: () => setFullView('pulls') },
       { id: 'graph', label: 'Git: commit graph', icon: GitBranch, action: () => setFullView('graph') },
-      ...(active && !active.diff && conflictCount(active.contents) ? [{ id: 'merge', label: 'Git: resolve conflicts in the merge editor', icon: GitBranch, action: () => { setMergeFor(active.id); setFullView('merge') } }] : []),
+      ...(active && !active.diff && conflicts ? [{ id: 'merge', label: 'Git: resolve conflicts in the merge editor', icon: GitBranch, action: () => { setMergeFor(active.id); setFullView('merge') } }] : []),
     ] : []),
     ...(desktop && !remote && active && !active.diff ? [{ id: 'file-history', label: 'History of this file…', icon: History, action: () => openHistory(active.path) }] : []),
     { id: 'run-config', label: 'Run configuration…', icon: Play, action: askArguments },
@@ -4318,7 +4320,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
           </div>
           {tabsOver && <button type="button" className="more-btn tab-more" aria-haspopup="dialog" aria-label={'All ' + tabs.length + ' open tabs'} title="All open tabs" onClick={event => showOpenTabs(event.currentTarget)}>{tabs.length}<Icon glyph={ChevronDown} size={12} /></button>}
           {active && <div className="tab-tools">
-            {!active.diff && conflictCount(active.contents) > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
+            {!active.diff && conflicts > 0 && <button className="text-btn merge-open" onClick={() => { setMergeFor(active.id); setFullView('merge') }} title="Resolve the conflicts side by side: yours, the result, and the incoming version">Merge editor</button>}
             {remote && <span className="crumb-host" title={workspace.hostName + ':' + workspace.root + '/' + active.path}><Icon glyph={Server} size={12} />{workspace.hostName}</span>}
             {currentSymbol && !active.diff && <button className="crumb-symbol" onClick={() => editor.current?.jump(currentSymbol.line)} title="Jump to the start of this symbol">{currentSymbol.name}</button>}
             {active.diff && !active.compare && !active.output && <span className="crumb-symbol">{active.staged ? 'Staged changes' : 'Working tree'}</span>}
@@ -4630,6 +4632,20 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
 }
 
 /** True while `open`, and for a moment after it turns false, so an island can slide away before it unmounts. */
+/** A tab's text for things that go through all of it on every change (symbols, conflicts). In a large file it
+ *  follows once the keys have paused, so typing doesn't wait for them. */
+function usePausedText(id: string, text: string) {
+  const last = useRef({ id, text })
+  const [, follow] = useState(0)
+  if (text.length < 200_000 || last.current.id !== id) last.current = { id, text }
+  useEffect(() => {
+    if (last.current.text === text) return
+    const timer = setTimeout(() => { last.current = { id, text }; follow(count => count + 1) }, 250)
+    return () => clearTimeout(timer)
+  }, [id, text])
+  return last.current.text
+}
+
 function usePresence(open: boolean, ms = 260) {
   const [present, setPresent] = useState(open)
   useEffect(() => {

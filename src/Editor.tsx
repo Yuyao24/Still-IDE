@@ -1,10 +1,10 @@
 import { type Extension, type TransactionSpec, Annotation, Compartment, EditorSelection, EditorState, Prec, RangeSet, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state'
 import { cursorDocEnd, defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, selectAll, toggleComment, undo } from '@codemirror/commands'
 import {
-  Decoration, type DecorationSet, EditorView, GutterMarker, ViewPlugin, type ViewUpdate, crosshairCursor, drawSelection, dropCursor, gutter, highlightActiveLine, highlightActiveLineGutter,
+  Decoration, type DecorationSet, EditorView, GutterMarker, ViewPlugin, type ViewUpdate, crosshairCursor, dropCursor, gutter, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, highlightTrailingWhitespace, highlightWhitespace, keymap, lineNumbers, rectangularSelection, scrollPastEnd,
 } from '@codemirror/view'
-import { HighlightStyle, Language, LanguageSupport, StreamLanguage, bracketMatching, ensureSyntaxTree, foldAll, foldGutter, foldKeymap, getIndentUnit, indentOnInput, indentUnit, syntaxHighlighting, syntaxTree, unfoldAll } from '@codemirror/language'
+import { HighlightStyle, Language, LanguageSupport, StreamLanguage, bracketMatching, ensureSyntaxTree, foldAll, foldGutter, foldKeymap, getIndentUnit, indentOnInput, indentUnit, syntaxTree, unfoldAll } from '@codemirror/language'
 import { gotoLine, highlightSelectionMatches, openSearchPanel, searchKeymap, selectNextOccurrence, selectSelectionMatches } from '@codemirror/search'
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, closeCompletion, completionStatus, hasNextSnippetField, moveCompletionSelection, startCompletion } from '@codemirror/autocomplete'
 import { lintGutter, lintKeymap, linter, type Diagnostic as EditorDiagnostic } from '@codemirror/lint'
@@ -36,6 +36,8 @@ import { properties } from '@codemirror/legacy-modes/mode/properties'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { scopedOccurrences } from './occurrences'
 import { expandSnippetBefore, smartCompletions, sourceColumn } from './completion'
+import { caret } from './caret'
+import { highlighting } from './highlight'
 import { smartTyping } from './smart'
 import { spellCheck, spellHook } from './spell'
 import { builtInRefactors, runRefactor } from './refactor'
@@ -374,7 +376,7 @@ function configure(options: EditorOptions, path: string): Extension {
     options.closeBrackets !== false ? [closeBrackets(), keymap.of(closeBracketsKeymap)] : [],
     options.scrollPastEnd ? scrollPastEnd() : [],
     options.folding !== false ? foldGutter({ markerDOM: open => { const marker = document.createElement('span'); marker.className = 'cm-fold-marker' + (open ? ' open' : ''); return marker } }) : [],
-    drawSelection({ cursorBlinkRate: options.cursorBlink === false ? 0 : 1100 }),
+    caret(options.cursorBlink !== false),
     options.blameColumn ? blameGutter : [],
     mode(path)?.load() ?? [],
   ]
@@ -787,11 +789,28 @@ function testGutter(run: (id: string) => void) {
   })]
 }
 
+/** The whole file's syntax tree, read in short steps so typing and scrolling go on meanwhile. Null when the text
+ *  changed before it was done, or when it takes too long. */
+async function wholeTree(view: EditorView) {
+  const { state } = view, end = Date.now() + 10_000
+  for (;;) {
+    const tree = ensureSyntaxTree(state, state.doc.length, 12)
+    if (tree) {
+      // What was read here also colours the code, sooner than CodeMirror would by itself.
+      if (syntaxTree(view.state) !== tree) view.dispatch({})
+      return tree
+    }
+    if (Date.now() > end) return null
+    await new Promise(resolve => setTimeout(resolve))
+    if (view.state.doc !== state.doc) return null
+  }
+}
+
 /** Lezer marks code it can't parse with error nodes; show them as syntax errors. */
-function syntaxErrors(state: EditorState): EditorDiagnostic[] {
+async function syntaxErrors(view: EditorView): Promise<EditorDiagnostic[]> {
   // A partial tree ends with made-up errors where parsing stopped; report nothing until the whole
   // file is parsed (the linter runs again when the background parser finishes).
-  const tree = ensureSyntaxTree(state, state.doc.length, 1500)
+  const { state } = view, tree = await wholeTree(view)
   if (!tree) return []
   const found: EditorDiagnostic[] = []
   tree.iterate({
@@ -810,7 +829,7 @@ function syntaxErrors(state: EditorState): EditorDiagnostic[] {
 function setup(): Extension {
   return [
     highlightSpecialChars(), history(), dropCursor(), EditorState.allowMultipleSelections.of(true),
-    indentOnInput(), syntaxHighlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
+    indentOnInput(), highlighting(syntax), bracketMatching(), completionKeys, rectangularSelection(),
     crosshairCursor(), look, fadingScrollbars, remeasure, caretGuard, codeWidth,
     keymap.of([
       { key: 'F2', run: view => serverCommands.rename(view) || renameOccurrences(view) },
@@ -1127,7 +1146,7 @@ async function runChecks(view: EditorView, props: Props): Promise<EditorDiagnost
           add({ from, to, severity: issue.severity, message: issue.message, source: 'python' })
         }
       } catch { /* the checker is optional */ }
-    } else if (!fromServer) found.push(...syntaxErrors(state))
+    } else if (!fromServer) found.push(...await syntaxErrors(view))
   }
   if (view.state.doc === doc) props.onIssues?.(found.map(item => {
     const line = doc.lineAt(item.from)
