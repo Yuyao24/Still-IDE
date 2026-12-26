@@ -105,6 +105,7 @@ test('typing in a large file waits for nothing that goes through all of it', asy
   await page.addInitScript(files => localStorage.setItem('still.preview.files', files), await page.evaluate(() => localStorage.getItem('still.preview.files')!))
   await page.goto('/')
   await page.getByText('Orbit Lab').first().click()
+  await expect(page.locator('.tab').first()).toBeVisible()
   await openFile(page, 'large.py')
   // The mistake on the last line is found, though the file is read in steps.
   await page.locator('.cm-content').last().focus()
