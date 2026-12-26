@@ -84,6 +84,8 @@ export interface DialogState {
   action: (value: string) => void
   /** A second choice beside Cancel (e.g. "Just move" next to "Move and update imports"). */
   secondary?: { label: string; action: () => void }
+  /** A second paragraph that stands out more: what this does to the person's work right now. */
+  note?: string
   /** Lines listed under the description (the files a change touches). */
   list?: string[]
 }
@@ -104,6 +106,7 @@ export function Dialog({ dialog, close }: { dialog: DialogState; close: () => vo
       <div className="side-head border-b border-line"><h2 className="font-medium">{dialog.title}</h2><IconButton glyph={X} label="Close dialog" onClick={close} /></div>
       <div className="p-3">
         {dialog.description && <p className="mb-2 text-muted">{dialog.description}</p>}
+        {dialog.note && <p className="mb-2 text-ink">{dialog.note}</p>}
         {dialog.list && <ul className="dialog-list">{dialog.list.slice(0, 8).map(item => <li key={item}>{item}</li>)}{dialog.list.length > 8 && <li className="text-muted">and {dialog.list.length - 8} more</li>}</ul>}
         {dialog.input !== undefined && <input className="field" aria-label={dialog.inputLabel ?? 'Workspace-relative file path'} value={value} onChange={event => setValue(event.target.value)} autoFocus
           placeholder={dialog.placeholder ?? 'src/example.py'} spellCheck={false} onFocus={event => {

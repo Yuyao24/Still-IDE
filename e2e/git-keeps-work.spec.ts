@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { content, disk, expectText, start, typeAtEnd } from './desktop'
+import { content, disk, expectText, start, tab, typeAtEnd } from './desktop'
 
 // Git actions that replace files wait for unsaved work, and say what became of the person's commits.
 // (What the Rust side keeps is tested in src-tauri/src/git.rs.)
@@ -65,4 +65,41 @@ test('a stash that conflicts says so, and the open file shows both versions', as
   await expect(page.locator('.toast').getByText('The stash conflicts with your files in a.py.')).toBeVisible()
   await expectText(page, '<<<<<<< Updated upstream\n')
   await expect(content(page)).toBeVisible()
+})
+
+const stashDialog = async (page: Page) => { await palette(page, 'Git: stash changes'); return page.getByRole('dialog', { name: 'Stash changes' }) }
+
+test('stashing names the files whose unsaved text goes along, before and after', async ({ page }) => {
+  await typeAtEnd(page, 'mine')
+  await tab(page, 'b.py').click()
+  await typeAtEnd(page, 'mine too')
+  const dialog = await stashDialog(page)
+  await expect(dialog).toContainText('2 files have unsaved text. Still saves them first, so that text goes into the stash too.')
+  await expect(dialog.getByRole('listitem')).toHaveText(['b.py', 'a.py'])
+  // Cancelling neither saves nor stashes.
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  expect(await calls(page, 'save_file') + await calls(page, 'git_stash')).toBe(0)
+  await (await stashDialog(page)).getByRole('button', { name: 'Stash', exact: true }).click()
+  await expect(page.locator('.toast', { hasText: 'Changes stashed.' })).toContainText('The unsaved text in b.py and a.py is in the stash too.')
+  expect((await disk(page))['a.py']).toContain('mine')
+})
+
+test('a stash with everything saved says nothing about unsaved text', async ({ page }) => {
+  const dialog = await stashDialog(page)
+  await expect(dialog).toContainText('Puts your uncommitted changes')
+  await expect(dialog).not.toContainText('unsaved')
+  await dialog.getByRole('button', { name: 'Stash', exact: true }).click()
+  await expect(page.locator('.toast', { hasText: 'Changes stashed.' })).not.toContainText('unsaved')
+})
+
+test('an ignored file with unsaved text isn’t said to be in the stash', async ({ page }) => {
+  await page.evaluate(() => { window.replies = { git_ignored: () => ['a.py'] } })
+  await typeAtEnd(page, 'mine')
+  await tab(page, 'b.py').click()
+  await typeAtEnd(page, 'mine too')
+  const dialog = await stashDialog(page)
+  await expect(dialog).toContainText('1 file has unsaved text. Still saves it first')
+  await expect(dialog.getByRole('listitem')).toHaveText(['b.py'])
+  await dialog.getByRole('button', { name: 'Stash', exact: true }).click()
+  await expect(page.locator('.toast', { hasText: 'Changes stashed.' })).toContainText('The unsaved text in b.py is in the stash too.')
 })

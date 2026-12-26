@@ -498,6 +498,8 @@ export const api = {
   branches: (rootPath: string) => invoke<Branches>('git_branches', { rootPath }),
   checkout: (rootPath: string, branch: string, create: boolean) => invoke<void>('git_checkout', { rootPath, branch, create }),
   stash: (rootPath: string, action: 'push' | 'pop' | 'apply' | 'drop' | 'list', index?: number, message?: string) => invoke<{ index: number; message: string; when: string }[]>('git_stash', { rootPath, action, index: index ?? null, message: message ?? null }),
+  /** Which of these files Git ignores, so a stash doesn't take them. */
+  gitIgnored: (rootPath: string, paths: string[]) => invoke<string[]>('git_ignored', { rootPath, paths }),
   applyPatch: (rootPath: string, patch: string, cached: boolean, reverse = false) => invoke<void>('git_apply_patch', { rootPath, patch, cached, reverse }),
   remoteUrl: (rootPath: string) => invoke<string>('git_remote_url', { rootPath }),
   /** `keep`: which side to take, once Still has asked (`switched` was false). */
