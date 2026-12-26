@@ -5,10 +5,9 @@
 import { RangeSetBuilder, StateEffect, type Extension, type Text } from '@codemirror/state'
 import { Decoration, EditorView, ViewPlugin, hoverTooltip, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import { type SpellVariant, followWriting } from './writing'
 
 interface Checker { correct(word: string): boolean; suggest(word: string): string[]; add(word: string): unknown }
-/** Which English: British and American both count as correct (the default), or just one of them. */
-export type SpellVariant = 'both' | 'uk' | 'us'
 type Dictionary = 'us' | 'uk'
 const checkers: Partial<Record<Dictionary, Checker>> = {}
 const loading: Partial<Record<Dictionary, Promise<Checker>>> = {}
@@ -34,7 +33,7 @@ function loadOne(id: Dictionary): Promise<Checker> {
 function load() { return Promise.all(wanted().map(loadOne)) }
 
 /** British, American or both; open files check again with the new choice. */
-export function setSpellVariant(next: SpellVariant) {
+function setSpellVariant(next: SpellVariant) {
   if (next === variant) return
   variant = next
   known.clear()
@@ -42,11 +41,13 @@ export function setSpellVariant(next: SpellVariant) {
 }
 
 /** Words you added (Settings keeps them); they count as correct everywhere. */
-export function setSpellWords(words: string[]) {
+function setSpellWords(words: string[]) {
   added = new Set(words.map(word => word.toLowerCase()))
   known.clear()
   for (const checker of Object.values(checkers)) for (const word of added) checker.add(word)
 }
+
+followWriting(({ spellVariant, spellWords }) => { setSpellWords(spellWords); setSpellVariant(spellVariant) })
 
 function isCorrect(word: string) {
   if (!ready()) return true
