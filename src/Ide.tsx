@@ -570,7 +570,7 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     const back = () => {
       if (Date.now() - last < 4000) return
       last = Date.now()
-      void refreshFiles(); void refreshGit()
+      void refreshFiles(undefined, undefined, true); void refreshGit()
     }
     addEventListener('focus', back)
     return () => removeEventListener('focus', back)
@@ -651,9 +651,10 @@ export default function Ide({ workspace, initial, trusted, onHome, onSwitch, onS
     } catch (error) { if (generation.current === id && !quiet) notify.fail(error) }
   }
 
-  async function refreshFiles(folders: Iterable<string> = latest.current.expanded, id = generation.current) {
+  /** `quiet`: nobody asked for it, so a folder in the project that can't be listed isn't reported (again). */
+  async function refreshFiles(folders: Iterable<string> = latest.current.expanded, id = generation.current, quiet = false) {
     try {
-      await Promise.all(['', ...folders].map(path => directory(path, id)))
+      await Promise.all(['', ...folders].map(path => directory(path, id, quiet && path !== '')))
       if (!remote) { const result = await fs.files(); if (generation.current === id) setFiles(onlyLoose(result)) }
     } catch (error) { if (generation.current === id) notify.fail(error) }
   }
